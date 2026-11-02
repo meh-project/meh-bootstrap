@@ -92,7 +92,7 @@ belong to different repositories and identify different commits.
 
 - A fresh Git archive containing only standalone bootstrap sources built v0,
   v1, v2 and v3 in a temporary directory. PATH contained CMake, LLVM and system
-  tools, with no installed Meh executable. Every source/std-lib argument was
+  tools, with no installed Meh executable. Every source/stdlib argument was
   frozen and local to the archive; the build required no live compiler or live
   standard-library source tree.
 - All seven standalone regressions passed: frozen file hashes/manifests,
@@ -129,5 +129,28 @@ belong to different repositories and identify different commits.
   calls predate extraction; the discrepancy remains in compiler `TODO.md`.
   No runtime policy or historical source was altered to suppress that failure.
 
-Clean build verification from the annotated standalone tag follows release
-creation and is recorded in the subsequent verification entry.
+## Clean annotated-tag verification — 2 November 2026
+
+A fresh detached checkout of standalone `v0.74.2`, commit
+`b0377008a77ee5fad926c5a4491a0068f4b1b254`, rebuilt the full v0/v1/v2/v3 chain
+successfully. It used no installed Meh tools on PATH, an empty plugin directory,
+a disposable installation-prefix setting, fresh build/cache directories and
+only its frozen compiler/stdlib inputs. The checkout remained clean after the
+build and tests.
+
+All seven CTests passed (25.45s). All three self-hosted generations had no shared
+Meh runtime or stdlib dependencies. The final executable reported
+`mehc (v0.74.2)`; a copied executable compiled and ran the collection fixture
+against the frozen v3 stdlib, and the tagged compiler type-checked the live
+class-defaults fixture. The executable from this clean tagged build is promoted
+to the standalone repository's ignored `mehc`. Verification logs and hashes are
+retained under ignored `build/release-v0.74.2/`.
+
+Additional current-runtime cross-assembly checks passed for Darwin, Linux,
+FreeBSD, NetBSD and OpenBSD on x86-64 and arm64, reusing one freshly built object
+inspector. These checks do not claim execution on those guest platforms.
+
+The compiler repository's requested `.bench-work/` cleanup removed its contents
+and three existing registered worktrees through Git. Temporary acceptance
+installations and test binaries were removed after verification. No personal
+installation or remote repository was changed.
