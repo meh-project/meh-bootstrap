@@ -82,3 +82,52 @@ the failures.
 
 These observations came from the retained previous probe logs; full independent
 standalone and installation acceptance is recorded below after completion.
+
+## v0.74.2 acceptance — 2 November 2026
+
+Accepted on Darwin 25.6.0 / arm64, LLVM/Clang 23.1.4, CMake and OpenSSL 4.1.0.
+The latest bootstrap-chain release is **v0.74.2**. Both this release and the
+compiler's v3 source extraction have annotated tags with that name; the tags
+belong to different repositories and identify different commits.
+
+- A fresh Git archive containing only standalone bootstrap sources built v0,
+  v1, v2 and v3 in a temporary directory. PATH contained CMake, LLVM and system
+  tools, with no installed Meh executable. Every source/std-lib argument was
+  frozen and local to the archive; the build required no live compiler or live
+  standard-library source tree.
+- All seven standalone regressions passed: frozen file hashes/manifests,
+  collection/string and map/set/string `continue`, generation ordering and
+  missing source/stdlib pairs, failed-generation promotion, command-scoped v3
+  settings, CMake host/probe policy and OpenSSL peer identity.
+  The isolated collection test first exposed `/tmp` versus `/private/tmp`
+  aliases; seed detection now uses compiler identity, and that test passed
+  after the correction. Frozen compiler/library code was not changed.
+- The exact sibling workflow (`../meh-bootstrap/start.sh`, then
+  `../meh-bootstrap/mehc install --prefix <isolated-prefix>`) built and installed
+  a temporary compiler checkout at integration commit `5c5ed513`. Installed
+  `mehc`, `mehshape`, `meh-tools`, `mld` and `mob` executed their help entry
+  points. Installed `mehc` compiled and ran a program importing `strings`
+  against its installed stdlib, and type-checked the class-defaults fixture.
+- `otool -L` showed no shared Meh runtime or stdlib dependency in the promoted
+  v3 executable. A copy of that executable, without library sidecars, compiled
+  and ran the collection fixture using explicit frozen stdlib sources.
+  Static bootstrap executables may still use host operating-system libraries.
+- Three current compiler generations were built from unchanged compiler
+  sources with fresh caches and both static-library flags. The second and third
+  normalised Mach-O SHA-256 hashes matched:
+  `e447b3037142d48a74d19d768b6949ab410ea204b6ebc596a87c4da892c42c7b`.
+  Build times were 109s, 119s and 94s. The third compiler depended only on
+  `libSystem.B.dylib`.
+- Compiler path/version independence and checkout-stdlib precedence regressions
+  passed. The BSD QEMU, Linux QEMU and VPS preflight regressions passed with
+  mocked transport; this verifies packaging/control flow, not guest execution.
+  Explicit `MEH_COMPILER_ROOT` configured 87 CTests and its external-root path
+  regression passed without an internal bootstrap directory.
+- Installed `meh-tools audit-runtime-symbols --check` succeeded using the
+  external v0 manifest and runtime. The separate native runtime audit stopped
+  at its existing Darwin `_sigaction` prohibition. Both the check and assembly
+  calls predate extraction; the discrepancy remains in compiler `TODO.md`.
+  No runtime policy or historical source was altered to suppress that failure.
+
+Clean build verification from the annotated standalone tag follows release
+creation and is recorded in the subsequent verification entry.

@@ -29,7 +29,7 @@ when the two checkouts are elsewhere. Explicit compiler overrides still apply.
 Frozen sources must not track live development. Preserve the next verified
 source/stdlib pair before compatibility breaks, including manifests and platform
 assets. See [SNAPSHOT.md](SNAPSHOT.md) for source commits and acceptance evidence.
-The latest accepted release will be recorded there after verification.
+The latest accepted bootstrap-chain release is **v0.74.2**.
 
 Run standalone regressions after `start.sh`:
 
