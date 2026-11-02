@@ -1,0 +1,99 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64RawValueCode(width:int64, storing:bool, value:arm64.Register, address:arm64.Register, offset:int64, s:Arm64State) Arm64Code
+{
+	code, err = arm64RawAccessCode(width, storing, value, address, offset)
+	if err != nil
+	{
+		s.error = err.str() + " (width " + width.str() + ", offset " + offset.str() + ")"
+		if len(s.sourcePath) > 0 { s.error += " at " + s.sourcePath + ":" + s.sourceLine.str() }
+		ret new Arm64Code
+	}
+	ret code
+}
+
+fn arm64RawMoveCode(destination:int64) Arm64Code
+{
+	i = new arm64.Instruction; i.opcode = arm64.ORRReg
+	i.rd = arm64.GPR(destination, 64); i.rn = arm64.ZR(64); i.rm = arm64.GPR(0, 64)
+	ret arm64CodeInstructions([i])
+}
+
+fn arm64RawAddressCode(base:int64, stackOffset:bool, s:Arm64State) Arm64Code
+{
+	code = arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), base, s)
+	if stackOffset { arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(10, 64), arm64.SP(64), base + 8, s)) }
+	add = new arm64.Instruction; add.opcode = arm64.ADDReg
+	add.rd = arm64.GPR(9, 64); add.rn = arm64.GPR(9, 64); add.rm = arm64.GPR(10, 64)
+	arm64CodeAppend(code, arm64CodeInstructions([add]))
+	ret code
+}
+
+// Fold the same encodable offsets and non-clobbering store values as before.
+// A nil result means the caller must use the dynamic address path.
+fn arm64RawConstantAccessCode(n:Node, width:int64, storing:bool, s:Arm64State, depth:int64) Arm64Code
+{
+	if s.tsan or n.parts[1].kind != N.IntLit { ret nil }
+	offset = n.parts[1].value
+	if offset < 0 or offset % width != 0 or offset / width > 4095 { ret nil }
+	if storing
+	{
+		value = n.parts[2]
+		if value.kind != N.IntLit and
+			!(value.kind == N.Name and arm64IntegerType(arm64LocalNodeType(value, s))) { ret nil }
+	}
+	code = arm64ExpressionCode(n.parts[0], s, depth + 1)
+	address = int64(0)
+	if storing
+	{
+		arm64CodeAppend(code, arm64RawMoveCode(9))
+		arm64CodeAppend(code, arm64ExpressionCode(n.parts[2], s, depth + 1))
+		address = 9
+	}
+	bits = int64(64); if width < 8 { bits = 32 }
+	arm64CodeAppend(code, arm64RawValueCode(width, storing, arm64.GPR(0, bits), arm64.GPR(address, 64), offset, s))
+	ret code
+}
+
+// Explicit-width ordinary and volatile accesses share the established ordered
+// address/offset/value evaluation, including structured instrumentation.
+fn arm64RawScalarAccessCode(n:Node, width:int64, storing:bool, s:Arm64State, depth:int64) Arm64Code
+{
+	constant = arm64RawConstantAccessCode(n, width, storing, s, depth)
+	if constant != nil { ret constant }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	code = arm64ExpressionCode(n.parts[0], s, depth + 1)
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s))
+	arm64CodeAppend(code, arm64ExpressionCode(n.parts[1], s, depth + 1))
+	value = int64(0)
+	if storing
+	{
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + 8, s))
+		arm64CodeAppend(code, arm64ExpressionCode(n.parts[2], s, depth + 1))
+		arm64CodeAppend(code, arm64RawMoveCode(11))
+		arm64CodeAppend(code, arm64RawAddressCode(base, true, s))
+		arm64CodeAppend(code, arm64TsanWriteCode(width, arm64.GPR(9, 64), 1, s))
+		value = 11
+	}
+	else
+	{
+		arm64CodeAppend(code, arm64RawMoveCode(10))
+		arm64CodeAppend(code, arm64RawAddressCode(base, false, s))
+		arm64CodeAppend(code, arm64TsanReadCode(width, arm64.GPR(9, 64), s))
+	}
+	bits = int64(64); if width < 8 { bits = 32 }
+	arm64CodeAppend(code, arm64RawValueCode(width, storing, arm64.GPR(value, bits), arm64.GPR(9, 64), 0, s))
+	ret code
+}
+
+// Match the immediate address forms accepted by the existing assembler path.
+fn arm64ImmediateAddressCode(destination:arm64.Register, source:arm64.Register, offset:int64, s:Arm64State) Arm64Code
+{
+	immediate = offset; shift = int64(0)
+	if offset > 4095 and offset % 4096 == 0 { immediate = offset / 4096; shift = 12 }
+	i = arm64StackImmediate(arm64.ADDImm, destination, source, immediate, shift)
+	_, err = arm64.Encode(i); if err != nil { s.error = err.str(); ret new Arm64Code }
+	ret arm64CodeInstructions([i])
+}

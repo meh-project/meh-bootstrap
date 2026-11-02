@@ -1,0 +1,271 @@
+@mod mehc
+@dot compiler
+
+// Untagged data arms have no active ownership to track. Record arms use
+// inline storage, restricted to the shared flat numeric representation.
+fn arm64DataUnion(info:StructInfo, s:Arm64State) bool
+{
+	if info == nil or !info.isUnion { ret false }
+	for field = info.fields
+	{
+		if !arm64ValueType(field.typ) and !arm64ScalarFloatType(field.typ) and !UnionInlineRecord(field.typ, s.structInfos) { ret false }
+	}
+	ret true
+}
+
+fn arm64UnionValueType(t:SType, s:Arm64State) bool
+{
+	ret arm64PlainStructType(t, s) and arm64ClassInfo(t, s).isUnion
+}
+
+fn arm64UnionRecordArm(n:Node, s:Arm64State) bool
+{
+	if n == nil or n.kind != N.Member or len(n.parts) != 1 { ret false }
+	unionType = arm64ExprType(n.parts[0], s)
+	info = arm64ClassInfo(unionType, s)
+	if info == nil or !info.isUnion { ret false }
+	index = arm64ClassField(unionType, n.text, s)
+	ret index >= 0 and index < len(info.fields) and UnionInlineRecord(info.fields[index].typ, s.structInfos)
+}
+
+fn arm64MaterializeNestedUnionField(parent:Node, fieldIndex:int64, childType:SType, s:Arm64State, depth:int64) string
+{
+	parentType = arm64ExprType(parent, s)
+	parentOffset = UnionInlineRecordFieldOffset(parentType, fieldIndex, s.structInfos)
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = arm64Expr(parent, s, depth + 1) + "  str x0, [sp, #" + base.str() + "]\n"
+	assembly += arm64ZeroStruct(childType, s)
+	childSlot = base + 8
+	assembly += "  str x0, [sp, #" + childSlot.str() + "]\n"
+	childInfo = arm64ClassInfo(childType, s)
+	for i = 0; i < len(childInfo.fields); i += 1
+	{
+		field = childInfo.fields[i]
+		fieldOffset = UnionInlineRecordFieldOffset(childType, i, s.structInfos)
+		sourceOffset = parentOffset + fieldOffset
+		assembly += "  ldr x9, [sp, #" + base.str() + "]\n"
+		if sourceOffset > 0 { assembly += "  add x9, x9, #" + sourceOffset.str() + "\n" }
+		width = field.typ.width / 8
+		if s.tsanUserFunction
+		{
+			assembly += "  add x13, x9, #0\n" + arm64TsanReadHook(width, "x13", s)
+			assembly += "  ldr x9, [sp, #" + base.str() + "]\n"
+			if sourceOffset > 0 { assembly += "  add x9, x9, #" + sourceOffset.str() + "\n" }
+		}
+		if width == 1 { assembly += "  ldrb w0, [x9]\n" }
+		else if width == 2 { assembly += "  ldrh w0, [x9]\n" }
+		else if width == 4 { assembly += "  ldr w0, [x9]\n" }
+		else { assembly += "  ldr x0, [x9]\n" }
+		assembly += arm64Normalise(field.typ)
+		destinationOffset = arm64ClassFieldOffset(childInfo, i, s)
+		assembly += "  ldr x9, [sp, #" + childSlot.str() + "]\n"
+		if width == 1 { assembly += "  strb w0, [x9, #" + destinationOffset.str() + "]\n" }
+		else if width == 2 { assembly += "  strh w0, [x9, #" + destinationOffset.str() + "]\n" }
+		else if width == 4 { assembly += "  str w0, [x9, #" + destinationOffset.str() + "]\n" }
+		else { assembly += "  str x0, [x9, #" + destinationOffset.str() + "]\n" }
+	}
+	ret assembly + "  ldr x0, [sp, #" + childSlot.str() + "]\n"
+}
+
+fn arm64FreeUnion(n:Node, s:Arm64State, depth:int64) string
+{
+	source = n.parts[0]
+	binding = source
+	for binding.kind == N.Group and len(binding.parts) == 1 { binding = binding.parts[0] }
+	t = arm64ExprType(source, s)
+	local = binding.kind == N.Name and s.localTypes[binding.text] != nil
+	globalKey = arm64GlobalKey(binding, s)
+	assembly = arm64Expr(source, s, depth + 1)
+	// A field read is a value expression, so destroying it consumes a private
+	// copy. A named binding transfers its storage and clears its cleanup slot.
+	if !local and globalKey == "" { assembly += arm64OwnStruct(source, t, s, depth + 1) }
+	assembly += arm64ReleaseStruct(t, s)
+	if local { assembly += "  str xzr, [sp, #" + (arm64Slot(s, binding.text) * 8).str() + "]\n" }
+	else if globalKey != "" { assembly += "  mov x0, #0\n" + arm64GlobalStore(globalKey, t, s) }
+	ret assembly
+}
+
+fn arm64UnionSize(info:StructInfo, s:Arm64State) int64
+{
+	size:int64 = 1
+	for field = info.fields
+	{
+		width = arm64StorageSize(field.typ, s)
+		inlineSize = UnionInlineRecordSize(field.typ, s.structInfos)
+		if inlineSize > width { width = inlineSize }
+		if width > size { size = width }
+	}
+	ret size
+}
+
+// Union equality compares stored bits, including floating NaN payloads and the
+// sign of zero. Comparing each overlapping field numerically would differ.
+fn arm64UnionEquals(info:StructInfo, symbol:string, s:Arm64State) string
+{
+	load = "ldr x"
+	size = arm64UnionSize(info, s)
+	if size == 1 { load = "ldrb w" }
+	else if size == 2 { load = "ldrh w" }
+	else if size == 4 { load = "ldr w" }
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + symbol + ":\n"
+	if size <= 8
+	{
+		ret assembly + "  " + load + "9, [x0]\n  " + load + "10, [x1]\n  cmp x9, x10\n  cset x0, eq\n  ret\n"
+	}
+	for offset = 0; offset < size; offset += 8
+	{
+		assembly += "  ldr x9, [x0, #" + offset.str() + "]\n  ldr x10, [x1, #" + offset.str() + "]\n  cmp x9, x10\n  b.ne " + symbol + ".different\n"
+	}
+	ret assembly + "  mov x0, #1\n  ret\n" + symbol + ".different:\n  mov x0, #0\n  ret\n"
+}
+
+// x0 holds a record value and the caller's saved slot owns the union target.
+// The flat arm contains only complete numeric words, so copying in place is
+// safe even when the source is another arm at the same union address.
+fn arm64StoreUnionRecord(source:Node, t:SType, s:Arm64State, destinationSlot:int64) string
+{
+	assembly = "  mov x14, x0\n  ldr x9, [sp, #" + destinationSlot.str() + "]\n"
+	info = arm64ClassInfo(t, s)
+	if UnionInlineRecordNestedSupported(t, s.structInfos)
+	{
+		childType = info.fields[0].typ
+		childInfo = arm64ClassInfo(childType, s)
+		parentOffset = UnionInlineRecordFieldOffset(t, 0, s.structInfos)
+		assembly += "  str x14, [sp, #" + (destinationSlot + 24).str() + "]\n"
+		assembly += "  str xzr, [sp, #" + (destinationSlot + 56).str() + "]\n"
+		for i = 0; i < len(childInfo.fields); i += 1
+		{
+			field = childInfo.fields[i]
+			fieldOffset = UnionInlineRecordFieldOffset(childType, i, s.structInfos)
+			if arm64UnionRecordArm(source, s)
+			{
+				sourceOffset = parentOffset + fieldOffset
+				assembly += "  ldr x14, [sp, #" + (destinationSlot + 24).str() + "]\n"
+				if sourceOffset > 0 { assembly += "  add x14, x14, #" + sourceOffset.str() + "\n" }
+			}
+			else
+			{
+				childOffset = arm64ClassFieldOffset(info, 0, s)
+				leafOffset = arm64ClassFieldOffset(childInfo, i, s)
+				assembly += "  ldr x14, [sp, #" + (destinationSlot + 24).str() + "]\n  ldr x14, [x14, #" + childOffset.str() + "]\n"
+				assembly += "  add x15, sp, #" + (destinationSlot + 56).str() + "\n  cmp x14, #0\n  csel x14, x14, x15, ne\n"
+				if leafOffset > 0 { assembly += "  add x14, x14, #" + leafOffset.str() + "\n" }
+			}
+			width = field.typ.width / 8
+			if s.tsanUserFunction
+			{
+				assembly += "  add x13, x14, #0\n" + arm64TsanReadHook(width, "x13", s)
+				assembly += "  ldr x14, [sp, #" + (destinationSlot + 24).str() + "]\n"
+				if arm64UnionRecordArm(source, s)
+				{
+					sourceOffset = parentOffset + fieldOffset
+					if sourceOffset > 0 { assembly += "  add x14, x14, #" + sourceOffset.str() + "\n" }
+				}
+				else
+				{
+					childOffset = arm64ClassFieldOffset(info, 0, s)
+					leafOffset = arm64ClassFieldOffset(childInfo, i, s)
+					assembly += "  ldr x14, [x14, #" + childOffset.str() + "]\n"
+					assembly += "  add x15, sp, #" + (destinationSlot + 56).str() + "\n  cmp x14, #0\n  csel x14, x14, x15, ne\n"
+					if leafOffset > 0 { assembly += "  add x14, x14, #" + leafOffset.str() + "\n" }
+				}
+			}
+			if width == 1 { assembly += "  ldrb w0, [x14]\n" }
+			else if width == 2 { assembly += "  ldrh w0, [x14]\n" }
+			else if width == 4 { assembly += "  ldr w0, [x14]\n" }
+			else { assembly += "  ldr x0, [x14]\n" }
+			assembly += arm64Normalise(field.typ) + "  str x0, [sp, #" + (destinationSlot + 8 + i * 8).str() + "]\n"
+		}
+		size = UnionInlineRecordSize(t, s.structInfos)
+		for offset = 0; offset < size; offset += 8 { assembly += "  ldr x9, [sp, #" + destinationSlot.str() + "]\n  str xzr, [x9, #" + offset.str() + "]\n" }
+		for i = 0; i < len(childInfo.fields); i += 1
+		{
+			field = childInfo.fields[i]
+			offset = parentOffset + UnionInlineRecordFieldOffset(childType, i, s.structInfos)
+			width = field.typ.width / 8
+			assembly += "  ldr x0, [sp, #" + (destinationSlot + 8 + i * 8).str() + "]\n"
+			if s.tsanUserFunction { assembly += arm64TsanWriteFieldHook(width, offset, 1, s) }
+			assembly += "  ldr x9, [sp, #" + destinationSlot.str() + "]\n"
+			if width == 1 { assembly += "  strb w0, [x9, #" + offset.str() + "]\n" }
+			else if width == 2 { assembly += "  strh w0, [x9, #" + offset.str() + "]\n" }
+			else if width == 4 { assembly += "  str w0, [x9, #" + offset.str() + "]\n" }
+			else { assembly += "  str x0, [x9, #" + offset.str() + "]\n" }
+		}
+		if arm64OwnedStruct(source, s) { assembly += "  ldr x0, [sp, #" + (destinationSlot + 24).str() + "]\n" + arm64ReleaseStruct(t, s) }
+		ret assembly
+	}
+	if len(info.fields) == 1 and (info.fields[0].typ.kind == TK.Int or info.fields[0].typ.kind == TK.UInt) and info.fields[0].typ.width < 64
+	{
+		fieldType = info.fields[0].typ
+		width = fieldType.width / 8
+		if s.tsanUserFunction { assembly += "  add x13, x14, #0\n" + arm64TsanReadHook(width, "x13", s) }
+		if fieldType.width == 8 { assembly += "  ldrb w0, [x14]\n" }
+		else if fieldType.width == 16 { assembly += "  ldrh w0, [x14]\n" }
+		else { assembly += "  ldr w0, [x14]\n" }
+		if fieldType.kind == TK.Int
+		{
+			if fieldType.width == 8 { assembly += "  sxtb x0, w0\n" }
+			else if fieldType.width == 16 { assembly += "  sxth x0, w0\n" }
+			else { assembly += "  sxtw x0, w0\n" }
+		}
+		assembly += arm64TsanWriteFieldHook(8, 0, 1, s) + "  str x0, [x9]\n"
+		if arm64OwnedStruct(source, s) { assembly += "  mov x0, x14\n" + arm64ReleaseStruct(t, s) }
+		ret assembly
+	}
+	if len(info.fields) == 2 and ((info.fields[0].typ.kind == TK.Int or info.fields[0].typ.kind == TK.UInt) and info.fields[0].typ.width < 64 or (info.fields[1].typ.kind == TK.Int or info.fields[1].typ.kind == TK.UInt) and info.fields[1].typ.width < 64)
+	{
+		// Stage both values before clearing the destination: the source may be
+		// the same inline arm, and its padding must be canonical zeroes.
+		assembly += "  str x14, [sp, #" + (destinationSlot + 24).str() + "]\n"
+		for i = 0; i < 2; i += 1
+		{
+			field = info.fields[i]
+			fieldType = field.typ
+			offset = UnionInlineRecordFieldOffset(t, i, s.structInfos)
+			width = fieldType.width / 8
+			if s.tsanUserFunction
+			{
+				assembly += "  ldr x13, [sp, #" + (destinationSlot + 24).str() + "]\n  add x13, x13, #" + offset.str() + "\n" + arm64TsanReadHook(width, "x13", s)
+			}
+			assembly += "  ldr x14, [sp, #" + (destinationSlot + 24).str() + "]\n"
+			if width == 1 { assembly += "  ldrb w0, [x14, #" + offset.str() + "]\n" }
+			else if width == 2 { assembly += "  ldrh w0, [x14, #" + offset.str() + "]\n" }
+			else if width == 4 { assembly += "  ldr w0, [x14, #" + offset.str() + "]\n" }
+			else { assembly += "  ldr x0, [x14, #" + offset.str() + "]\n" }
+			assembly += "  str x0, [sp, #" + (destinationSlot + 8 + i * 8).str() + "]\n"
+		}
+		size = UnionInlineRecordSize(t, s.structInfos)
+		for offset = 0; offset < size; offset += 8
+		{
+			assembly += "  ldr x9, [sp, #" + destinationSlot.str() + "]\n  str xzr, [x9, #" + offset.str() + "]\n"
+		}
+		for i = 0; i < 2; i += 1
+		{
+			fieldType = info.fields[i].typ
+			offset = UnionInlineRecordFieldOffset(t, i, s.structInfos)
+			width = fieldType.width / 8
+			assembly += "  ldr x0, [sp, #" + (destinationSlot + 8 + i * 8).str() + "]\n"
+			if s.tsanUserFunction { assembly += arm64TsanWriteFieldHook(width, offset, 1, s) }
+			assembly += "  ldr x9, [sp, #" + destinationSlot.str() + "]\n"
+			if width == 1 { assembly += "  strb w0, [x9, #" + offset.str() + "]\n" }
+			else if width == 2 { assembly += "  strh w0, [x9, #" + offset.str() + "]\n" }
+			else if width == 4 { assembly += "  str w0, [x9, #" + offset.str() + "]\n" }
+			else { assembly += "  str x0, [x9, #" + offset.str() + "]\n" }
+		}
+		if arm64OwnedStruct(source, s) { assembly += "  ldr x0, [sp, #" + (destinationSlot + 24).str() + "]\n" + arm64ReleaseStruct(t, s) }
+		ret assembly
+	}
+	for offset = 0; offset < UnionInlineRecordSize(t, s.structInfos); offset += 8
+	{
+		if s.tsanUserFunction
+		{
+			assembly += "  add x13, x14, #" + offset.str() + "\n" + arm64TsanReadHook(8, "x13", s)
+		}
+		assembly += "  ldr x0, [x14, #" + offset.str() + "]\n" + arm64TsanWriteFieldHook(8, offset, 1, s)
+		assembly += "  str x0, [x9, #" + offset.str() + "]\n"
+	}
+	// A temporary's boxed storage was copied into the inline arm. It must be
+	// destroyed even in manual code, where this operation consumes that value.
+	if arm64OwnedStruct(source, s) { assembly += "  mov x0, x14\n" + arm64ReleaseStruct(t, s) }
+	ret assembly
+}

@@ -1,0 +1,90 @@
+@mod mehc
+@dot compiler
+
+fn arm64StructEqualsSymbol(name:string) string
+{
+	ret "_meh.equal." + arm64LabelComponent(name)
+}
+
+fn arm64UseStructEquals(t:SType, s:Arm64State)
+{
+	info = arm64ClassInfo(t, s)
+	name = arm64StructName(t, s)
+	if s.usedStructEquals[name] { ret }
+	s.usedStructEquals[name] = true
+	for field = info.fields
+	{
+		if arm64PlainStructType(field.typ, s) { arm64UseStructEquals(field.typ, s) }
+	}
+}
+
+// Operand copies preserve values when a later operand replaces their owner.
+fn arm64StructComparison(n:Node, t:SType, s:Arm64State, depth:int64) string
+{
+	arm64UseStructEquals(t, s)
+	if len(s.error) > 0 { ret "" }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = arm64Expr(n.parts[0], s, depth + 1) + arm64OwnStruct(n.parts[0], t, s, depth + 1)
+	assembly += "  str x0, [sp, #" + base.str() + "]\n"
+	assembly += arm64Expr(n.parts[1], s, depth + 1) + arm64OwnStruct(n.parts[1], t, s, depth + 1)
+	assembly += "  str x0, [sp, #" + (base + 8).str() + "]\n  mov x1, x0\n  ldr x0, [sp, #" + base.str() + "]\n  bl " + arm64StructEqualsSymbol(arm64StructName(t, s)) + "\n"
+	// Manual code still owns its values; comparison-created copies always expire.
+	releaseLeft = s.currentSignature.ownership != "manual" or !arm64OwnedStruct(n.parts[0], s)
+	releaseRight = s.currentSignature.ownership != "manual" or !arm64OwnedStruct(n.parts[1], s)
+	if releaseLeft or releaseRight
+	{
+		assembly += "  str x0, [sp, #" + (base + 16).str() + "]\n"
+		if releaseLeft { assembly += "  ldr x0, [sp, #" + base.str() + "]\n" + arm64ReleaseStruct(t, s) }
+		if releaseRight { assembly += "  ldr x0, [sp, #" + (base + 8).str() + "]\n" + arm64ReleaseStruct(t, s) }
+		assembly += "  ldr x0, [sp, #" + (base + 16).str() + "]\n"
+	}
+	if n.text == "!=" { assembly += "  eor x0, x0, #1\n" }
+	ret assembly
+}
+
+fn arm64StructEquals(s:Arm64State) string
+{
+	pieces = new([]string)
+	for name, used = s.usedStructEquals
+	{
+		if !used { continue }
+		info = s.structInfos[name]
+		symbol = arm64StructEqualsSymbol(name)
+		if info.isVariant
+		{
+			append(pieces, arm64VariantEquals(info, symbol))
+			continue
+		}
+		if info.isUnion
+		{
+			append(pieces, arm64UnionEquals(info, symbol, s))
+			continue
+		}
+		assembly = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + symbol + ":\n  stp x0, x1, [sp, #-32]!\n  str x30, [sp, #16]\n"
+		for i = 0; i < len(info.fields); i += 1
+		{
+			t = info.fields[i].typ
+			offset = arm64ClassFieldOffset(info, i, s).str()
+			assembly += "  ldp x9, x10, [sp]\n"
+			if arm64ScalarFloatType(t)
+			{
+				assembly += "  ldr d0, [x9, #" + offset + "]\n  ldr d1, [x10, #" + offset + "]\n  fcmp d0, d1\n"
+			}
+			else
+			{
+				load = "ldr x"
+				if arm64StorageSize(t, s) == 1 { load = "ldrb w" }
+				else if arm64StorageSize(t, s) == 2 { load = "ldrh w" }
+				else if arm64StorageSize(t, s) == 4 { load = "ldr w" }
+				assembly += "  " + load + "0, [x9, #" + offset + "]\n  " + load + "1, [x10, #" + offset + "]\n"
+				if t.kind == TK.Str { assembly += "  bl _mehfn.strCmp\n  cmp w0, #0\n" }
+				else if arm64PlainStructType(t, s) { assembly += "  bl " + arm64StructEqualsSymbol(arm64StructName(t, s)) + "\n  cmp x0, #1\n" }
+				else { assembly += "  cmp x0, x1\n" }
+			}
+			assembly += "  b.ne " + symbol + ".false\n"
+		}
+		assembly += "  mov x0, #1\n  b " + symbol + ".done\n" + symbol + ".false:\n  mov x0, #0\n" + symbol + ".done:\n  ldr x30, [sp, #16]\n  add sp, sp, #32\n  ret\n"
+		append(pieces, assembly)
+	}
+	ret Join(pieces, "")
+}

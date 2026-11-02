@@ -1,0 +1,60 @@
+@mod mehc
+@dot compiler
+
+// Signed constant-division recurrence from Hacker's Delight, Chapter 10.
+// Unsigned state represents the fixed-width bit patterns throughout.
+fn arm64SignedDivisionMagic(divisor:int64) int64, int64
+{
+	if divisor < 2 { ret 0, -1 }
+	d = uint64(divisor)
+	two63 = uint64(0x8000000000000000)
+	bound = two63 - uint64(1) - two63 % d
+	boundQuotient = two63 / bound
+	boundRemainder = two63 % bound
+	divisorQuotient = two63 / d
+	divisorRemainder = two63 % d
+	precision:int64 = 63
+	for precision < 126
+	{
+		precision += 1
+		boundQuotient <<= 1
+		boundRemainder <<= 1
+		if boundRemainder >= bound { boundQuotient += uint64(1); boundRemainder -= bound }
+		divisorQuotient <<= 1
+		divisorRemainder <<= 1
+		if divisorRemainder >= d { divisorQuotient += uint64(1); divisorRemainder -= d }
+		delta = d - divisorRemainder
+		if boundQuotient > delta or (boundQuotient == delta and boundRemainder != uint64(0))
+		{
+			ret int64(divisorQuotient + uint64(1)), precision - 64
+		}
+	}
+	ret 0, -1
+}
+
+fn arm64SignedConstantDivision(op:string, signed:bool, n:Node, s:Arm64State) string
+{
+	if s.ubsan or !signed or len(n.parts) != 2 or n.parts[1].kind != N.IntLit or n.parts[1].value < 2 { ret "" }
+	divisor = n.parts[1].value
+	assembly = ""
+	if (uint64(divisor) & (uint64(divisor) - uint64(1))) == uint64(0)
+	{
+		shift:int64 = 0
+		value = uint64(divisor)
+		for value > uint64(1) { value >>= 1; shift += 1 }
+		assembly = "  asr x10, x9, #63\n  and x10, x10, #" + (divisor - 1).str() + "\n"
+		assembly += "  add x10, x9, x10\n  asr x10, x10, #" + shift.str() + "\n"
+	}
+	else
+	{
+		magic, shift = arm64SignedDivisionMagic(divisor)
+		if shift < 0 { ret "" }
+		assembly = arm64PutIntRegister(magic, "x10") + "  smulh x10, x9, x10\n"
+		if magic < 0 { assembly += "  add x10, x10, x9\n" }
+		if shift > 0 { assembly += "  asr x10, x10, #" + shift.str() + "\n" }
+		assembly += "  add x10, x10, x10, lsr #63\n"
+	}
+	if op == "/" { ret assembly + "  mov x0, x10\n" }
+	// x0 still holds the literal divisor; x9 still holds the dividend.
+	ret assembly + "  msub x0, x10, x0, x9\n"
+}

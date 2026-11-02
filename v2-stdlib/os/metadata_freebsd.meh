@@ -1,0 +1,96 @@
+@mod os
+
+
+// FreeBSD's 64-bit ABI stat layout places mode at 24, mtime at 64 and size at
+// 112. ARM64 struct dirent records place d_reclen at 16, d_namlen at 20 and
+// the name at 24 (the amd64 layout is not byte-compatible).
+fn osStatMetadata(path:string) int64, int64, int64, error
+{
+	data = rawAlloc(512)
+	result = syscall(SyscallFstatat, uint(AtFdcwd), syscallStringData(path), data, 0, 0, 0)
+	if result < 0
+	{
+		e = syscallError(result)
+		rawFree(data)
+		ret 0, 0, 0, e
+	}
+	mode = rawLoad32(data, 24)
+	mtime = rawLoad64(data, 64)
+	size = rawLoad64(data, 112)
+	rawFree(data)
+	ret size, mtime, mode, nil
+}
+
+fn osStatIdentity(path:string) int64, int64, int64, error
+{
+	data = rawAlloc(512)
+	result = syscall(SyscallFstatat, uint(AtFdcwd), syscallStringData(path), data, 0, 0, 0)
+	if result < 0
+	{
+		errno = -result
+		rawFree(data)
+		ret 0, 0, errno, syscallError(result)
+	}
+	device = rawLoad64(data, 0)
+	inode = rawLoad64(data, 8)
+	rawFree(data)
+	ret device, inode, 0, nil
+}
+
+fn osReadDirectory(path:string) []string, error
+{
+	fd, e = OpenFd(path, "r", 0)
+	if e != nil
+	{
+		ret new([]string), e
+	}
+	buffer = rawAlloc(8192)
+	position = rawAlloc(8)
+	rawStore64(position, 0, 0)
+	names = new([]string)
+	for
+	{
+		count = syscall(SyscallGetdirentries64, uint(fd), buffer, 8192, position, 0, 0)
+		if count < 0
+		{
+			Close(fd)
+			rawFree(position)
+			rawFree(buffer)
+			ret new([]string), syscallError(count)
+		}
+		if count == 0 { break }
+		offset:int64 = 0
+		for offset < count
+		{
+			record = rawLoad16(buffer, offset + 16)
+			if record < 24 or offset + record > count
+			{
+				Close(fd)
+				rawFree(position)
+				rawFree(buffer)
+				ret new([]string), error("invalid freebsd directory entry")
+			}
+			nameLength = rawLoad16(buffer, offset + 20)
+			if nameLength > 0 and offset + 24 + nameLength <= count
+			{
+				nameBytes = bytes(nameLength)
+				items = rawLoadPtr(rawAddr(nameBytes), 24)
+				for j = 0; j < nameLength; j += 1
+				{
+					rawStore8(items, j, rawLoad8(buffer, offset + 24 + j))
+				}
+				name = str(nameBytes, 0, nameLength)
+				if name != "." and name != ".."
+				{
+					append(names, name)
+				}
+			}
+			offset += record
+		}
+	}
+	ce = Close(fd)
+	rawFree(position)
+	rawFree(buffer)
+	if ce != nil { ret new([]string), ce }
+	ret names, nil
+}

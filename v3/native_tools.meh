@@ -1,0 +1,119 @@
+@mod mehc
+@dot os
+@dot strings
+@inc appletools
+
+// requiredExecutable resolves one argv element, preserving spaces and wrapper
+// names. Compatibility is checked by the actual compile or link operation;
+// version output is not a capability protocol.
+fn requiredExecutable(name:string, override:string, target:string) string
+{
+	selected = override
+	if len(selected) == 0 { selected = name }
+	path = selected
+	if !Contains(selected, "/") { path = findPathTool(selected) }
+	if len(path) == 0 or !IsExecutable(path)
+	{
+		diagnosticMessage("error: missing or non-executable tool '" + selected + "' for target '" + target + "'")
+		diagnosticExit(1)
+	}
+	absolute, err = AbsPath(path)
+	if err == nil { path = absolute }
+	ret path
+}
+
+// nativeCompiler uses the target's existing Clang-style compile arguments.
+// Explicit tools may be compatible wrappers and need no particular branding.
+fn nativeCompiler(o:BuildOptions, cpp:bool) string
+{
+	name = "clang"
+	override = o.cc
+	variable = "CC"
+	if cpp { name = "clang++"; override = o.cxx; variable = "CXX" }
+	if len(override) == 0 { override, _ = Getenv(variable) }
+	if len(override) == 0
+	{
+		if isAppleHost() { override = "/usr/bin/" + name }
+		else { override = llvmToolPath(name) }
+	}
+	ret requiredExecutable(name, override, selectedTarget(o))
+}
+
+// Native Clang uses -isysroot for Darwin SDK headers and frameworks. In
+// particular, it takes precedence over a compiler's built-in SDK setting.
+fn nativeSysrootArguments(o:BuildOptions, triple:string) []string
+{
+	if isAppleHost() and isAppleTarget(triple)
+	{
+		root = o.sysroot
+		if len(root) == 0
+		{
+			selector, _ = Getenv("SDKROOT"); if len(selector) == 0 { selector = "macosx" }
+			developer, e = appletools.DeveloperDirectory()
+			if e != nil { diagnosticMessage("error: " + e.str()); diagnosticExit(1) }
+			value, e = appletools.SDKDirectory(developer, selector)
+			if e != nil { diagnosticMessage("error: " + e.str()); diagnosticExit(1) }
+			root = value
+		}
+		ret ["-isysroot", root]
+	}
+	if len(o.sysroot) > 0 { ret ["--sysroot=" + o.sysroot] }
+	ret new([]string)
+}
+
+fn markNativeCompilers(o:BuildOptions, assets:[]AssemblyDirective)
+{
+	o.nativeC = len(o.libraryNativeSources) > 0
+	o.nativeCpp = false
+	o.nativeAsm = false
+	for asset = assets
+	{
+		if asset.kind == "c" or asset.kind == "objc" { o.nativeC = true }
+		if asset.kind == "cpp" or asset.kind == "objcpp" { o.nativeCpp = true }
+		if asset.kind == "asm" { o.nativeAsm = true }
+	}
+}
+
+// executableIdentity includes wrapper contents as well as its resolved path.
+// Do not demand --version: compatible linkers may not implement it.
+fn executableIdentity(path:string) string
+{
+	digest, err = executableContentHash(path)
+	if err != nil
+	{
+		diagnosticMessage("error: could not read selected tool '" + path + "': " + err.str())
+		diagnosticExit(1)
+	}
+	ret cacheField(path) + cacheField(digest)
+}
+
+// Preserve cacheHashField's length-prefixed content hash while streaming
+// executables larger than Readfile's general-purpose input limit.
+fn executableContentHash(path:string) string, error
+{
+	metadata, statError = Stat(path); if statError != nil { ret "", statError }
+	size = metadata[0]; if size < 0 { ret "", error("negative executable size") }
+	file, openError = Open(path, "r"); if openError != nil { ret "", openError }
+	hash = hashStrAppend(5381, size.str() + ":"); total:int64 = 0
+	for
+	{
+		buffer = bytes(65536); count, readError = file.read(buffer)
+		if readError != nil { file.close(); ret "", readError }
+		if count == 0 { break }
+		if count < 0 or count > len(buffer) or count > size - total { file.close(); ret "", error("executable size changed while hashing") }
+		hash = hashStrAppend(hash, str(buffer, 0, count)); total += count
+	}
+	closeError = file.close(); if closeError != nil { ret "", closeError }
+	if total != size { ret "", error("executable size changed while hashing") }
+	ret hash.str(), nil
+}
+
+fn nativeCompilerIdentity(o:BuildOptions) string
+{
+	if isDarwinArm64ObjectOnly(o) { ret "" }
+	identity = ""
+	if o.nativeC or len(o.libraryNativeSources) > 0 { identity += cacheField("c") + executableIdentity(nativeCompiler(o, false)) }
+	if o.nativeCpp { identity += cacheField("c++") + executableIdentity(nativeCompiler(o, true)) }
+	if o.nativeAsm and usesDirectDarwinLink(o) { identity += cacheField("assembly") + executableIdentity(appleUtility("as", o)) }
+	ret identity
+}

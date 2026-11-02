@@ -1,0 +1,101 @@
+@mod mehc
+@dot compiler
+@dot strings
+
+fn arm64MehABIExtern(sig:FnSig) bool
+{
+	ret sig != nil and sig.isExtern and HasPrefix(sig.abiSymbol, "meh.abi.")
+}
+
+fn arm64MehABITransfersParameter(sig:FnSig, index:int64) bool
+{
+	ret arm64MehABIExtern(sig) and sig.ownership != "manual" and index < len(sig.params) and sig.params[index].ownership != "borrow:" and !arm64BorrowedResultParameter(sig, index)
+}
+
+// Raw LLVM Meh arguments flatten interfaces into individual pointer words.
+// Supported scalar C arguments share these registers and packed stack slots;
+// private direct calls keep interfaces together and use word stack slots.
+class Arm64MehABIArguments
+{
+	locations:[]int64
+	types:[]SType
+	stackBytes:int64
+	fn init(params:[]SType)
+	{
+		self.locations = new([]int64)
+		self.types = new([]SType)
+		integerRegister = int64(0)
+		floatRegister = int64(0)
+		for t = params
+		{
+			if arm64PairTupleLayout(t) and integerRegister == 7 { integerRegister += 1 }
+			for word = 0; word < arm64ABIWords(t); word += 1
+			{
+				register = integerRegister
+				floating = arm64ScalarFloatType(t)
+				if floating { register = floatRegister; floatRegister += 1 }
+				else { integerRegister += 1 }
+				location = register * 8
+				if floating { location += 64 }
+				if register >= 8
+				{
+					size = int64(8)
+					if t.kind == TK.Bool { size = 1 }
+					self.stackBytes = (self.stackBytes + size - 1) / size * size
+					location = -self.stackBytes - 1
+					self.stackBytes += size
+				}
+				append(self.locations, location)
+				append(self.types, t)
+			}
+		}
+	}
+
+	fn load(base:int64) string
+	{
+		assembly = ""
+		for index, location = self.locations
+		{
+			t = self.types[index]
+			if location >= 0
+			{
+				register = "x" + (location / 8).str()
+				if location >= 64 { register = "d" + ((location - 64) / 8).str() }
+				// Register arguments only read the pack. Keep the access SP-relative
+				// so allocation can distinguish it from an escaping stack address.
+				assembly += arm64LoadStackWord(register, base + index * 8)
+			}
+			else
+			{
+				source = arm64StackAddress("x9", base + index * 8)
+				assembly += source + "  ldr x9, [x9]\n" + arm64StackAddress("x10", -location - 1)
+				store = "str x9"
+				if t.kind == TK.Bool { store = "strb w9" }
+				assembly += "  " + store + ", [x10]\n"
+			}
+		}
+		ret assembly
+	}
+
+	// Capture every incoming register before staging split aggregates or calling
+	// a private body. Negative locations address the caller's packed stack.
+	fn store(registerBase:int64, argumentBase:int64, frame:int64) string
+	{
+		assembly = ""
+		for register = 0; register < 8; register += 1
+		{
+			assembly += arm64StackAddress("x9", registerBase + register * 8) + "  str x" + register.str() + ", [x9]\n"
+			assembly += arm64StackAddress("x9", registerBase + 64 + register * 8) + "  str d" + register.str() + ", [x9]\n"
+		}
+		for index, location = self.locations
+		{
+			offset = registerBase + location
+			if location < 0 { offset = frame - location - 1 }
+			load = "ldr x10"
+			if self.types[index].kind == TK.Bool { load = "ldrb w10" }
+			assembly += arm64StackAddress("x9", offset) + "  " + load + ", [x9]\n"
+			assembly += arm64StackAddress("x9", argumentBase + index * 8) + "  str x10, [x9]\n"
+		}
+		ret assembly
+	}
+}

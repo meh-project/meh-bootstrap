@@ -1,0 +1,126 @@
+@mod mehc
+@dot compiler
+@dot strings
+
+fn arm64LibraryRecordSymbol(t:SType, s:Arm64State, toC:bool) string
+{
+	direction = "from.c."
+	if toC { direction = "to.c." }
+	ret "_meh.library." + direction + arm64LabelComponent(arm64StructName(t, s))
+}
+
+// Each record shape shares a pair of local helpers across public wrappers.
+fn arm64LibraryRecordConverter(t:SType, s:Arm64State, toC:bool) string
+{
+	info = arm64ClassInfo(t, s)
+	layout = LibraryRecordLayout(info, s.structInfos)
+	symbol = arm64LibraryRecordSymbol(t, s, toC)
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + symbol + ":\n  stp x0, x30, [sp, #-32]!\n"
+	if toC
+	{
+		assembly += "  str x1, [sp, #16]\n  str x2, [sp, #24]\n  cbz x0, L" + symbol + ".zero\n"
+	}
+	else
+	{
+		assembly += "  str x1, [sp, #24]\n" + arm64PutInt(arm64ClassSize(info, s)) + "  bl _mehfn.runtimeRawAlloc\n  str x0, [sp, #16]\n"
+	}
+	for index, field = info.fields
+	{
+		ft = field.typ
+		privateOffset = arm64ClassFieldOffset(info, index, s)
+		cOffset = layout.offsets[index]
+		if arm64PlainStructType(ft, s)
+		{
+			assembly += "  ldr x0, [sp]\n"
+			if toC
+			{
+				assembly += "  ldr x0, [x0, #" + privateOffset.str() + "]\n  ldr x1, [sp, #16]\n  add x1, x1, #" + cOffset.str() + "\n"
+			}
+			else { assembly += "  add x0, x0, #" + cOffset.str() + "\n" }
+			if toC { assembly += "  ldr x2, [sp, #24]\n" }
+			else { assembly += "  ldr x1, [sp, #24]\n" }
+			assembly += "  bl " + arm64LibraryRecordSymbol(ft, s, toC) + "\n"
+			if !toC { assembly += "  ldr x9, [sp, #16]\n  str x0, [x9, #" + privateOffset.str() + "]\n" }
+			continue
+		}
+		if ft.kind == TK.Interface
+		{
+			interfaceOffset = privateOffset
+			if toC
+			{
+				interfaceOffset = cOffset
+				assembly += "  ldr x9, [sp]\n  ldp x0, x1, [x9, #" + privateOffset.str() + "]\n  ldr x9, [sp, #16]\n  stp x0, x1, [x9, #" + cOffset.str() + "]\n"
+			}
+			else
+			{
+				assembly += "  ldr x9, [sp]\n  ldp x0, x1, [x9, #" + cOffset.str() + "]\n  ldr x9, [sp, #16]\n  stp x0, x1, [x9, #" + privateOffset.str() + "]\n"
+			}
+			done = "L" + symbol + ".retain." + index.str()
+			// The pair is already stored in the destination. Retain only its
+			// object; ordinary function scratch slots are outside this frame.
+			assembly += "  ldr x9, [sp, #24]\n  cbz x9, " + done + "\n  ldr x9, [sp, #16]\n  ldr x0, [x9, #" + interfaceOffset.str() + "]\n  bl _mehfn.retain\n" + done + ":\n"
+			continue
+		}
+		load = "ldr x0"
+		store = "str x0"
+		sourceOffset = cOffset
+		destinationOffset = privateOffset
+		size = arm64StorageSize(ft, s)
+		if toC
+		{
+			sourceOffset = privateOffset
+			destinationOffset = cOffset
+			if size == 1 { load = "ldrb w0" }
+			else if size == 2 { load = "ldrh w0" }
+			else if size == 4 { load = "ldr w0" }
+			if ft.kind == TK.Bool { store = "strb w0" }
+		}
+		else
+		{
+			if ft.kind == TK.Bool { load = "ldrb w0" }
+			if size == 1 { store = "strb w0" }
+			else if size == 2 { store = "strh w0" }
+			else if size == 4 { store = "str w0" }
+		}
+		assembly += "  ldr x9, [sp]\n  " + load + ", [x9, #" + sourceOffset.str() + "]\n" + arm64Normalise(ft)
+		assembly += "  ldr x9, [sp, #16]\n  " + store + ", [x9, #" + destinationOffset.str() + "]\n"
+		if arm64StringType(ft) or arm64ClassType(ft, s)
+		{
+			done = "L" + symbol + ".retain." + index.str()
+			retain = "_mehfn.strRetain"
+			if arm64ClassType(ft, s) { retain = "_mehfn.retain" }
+			assembly += "  ldr x9, [sp, #24]\n  cbz x9, " + done + "\n  bl " + retain + "\n" + done + ":\n"
+		}
+	}
+	if toC
+	{
+		assembly += "  b L" + symbol + ".done\nL" + symbol + ".zero:\n  ldr x1, [sp, #16]\n" + arm64PutInt(layout.size)
+		assembly += "L" + symbol + ".clear:\n  strb wzr, [x1], #1\n  subs x0, x0, #1\n  b.ne L" + symbol + ".clear\nL" + symbol + ".done:\n"
+	}
+	else { assembly += "  ldr x0, [sp, #16]\n" }
+	ret assembly + "  ldr x30, [sp, #8]\n  add sp, sp, #32\n  ret\n"
+}
+
+fn arm64CollectLibraryRecordConverters(t:SType, s:Arm64State, seen:map[string]bool, pieces:[]string)
+{
+	if !arm64PlainStructType(t, s) { ret }
+	name = arm64StructName(t, s)
+	if seen[name] { ret }
+	seen[name] = true
+	for field = arm64ClassInfo(t, s).fields { arm64CollectLibraryRecordConverters(field.typ, s, seen, pieces) }
+	append(pieces, arm64LibraryRecordConverter(t, s, false))
+	append(pieces, arm64LibraryRecordConverter(t, s, true))
+}
+
+fn arm64LibraryRecordConverters(s:Arm64State) string
+{
+	pieces = new([]string)
+	seen = new(map[string]bool)
+	for name, _ = s.libraryExports
+	{
+		sig = s.signatures[name]
+		for t = sig.params { arm64CollectLibraryRecordConverters(t, s, seen, pieces) }
+		for t = sig.results { arm64CollectLibraryRecordConverters(t, s, seen, pieces) }
+	}
+	ret Join(pieces, "")
+}

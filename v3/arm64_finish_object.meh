@@ -1,0 +1,93 @@
+@mod mehc
+@dot compiler
+@dot os
+
+// Complete native objects through the common asset, linker and debug policy.
+fn arm64FinishObject(plan:Arm64ModulePlan, o:BuildOptions, tmp:string, obj:string, outPath:string, assets:[]AssemblyDirective, assemblyNeedsRuntime:bool) int64
+{
+	s = plan.state; a = plan.analyzer; items = plan.items; libraryItems = plan.libraryItems; triple = plan.triple
+	if isDarwinArm64ObjectOnly(o) { ret 0 }
+	// Ownership calls can require runtime support without an allocating expression.
+	if !o.libraryWholeObject and assemblyNeedsRuntime and len(o.externalRuntimePath) == 0 and !o.staticRuntime
+	{
+		runtime, _ = findInstalledMehLibraries(dirOf(outPath), o, false)
+		if len(runtime) > 0 { o.externalRuntimePath = runtime }
+	}
+	if s.libraryMode
+	{
+		rc = buildArm64Library(a, libraryItems, s, o, triple, tmp, obj, outPath, assets, assemblyNeedsRuntime, collectLinks(items))
+		if rc != 0 or !o.sharedLibrary { ret rc }
+		ret arm64FinaliseImage(outPath, o)
+	}
+	nativeObjects = new([]string)
+	if len(assets) > 0
+	{
+		bridge = new IrGen
+		bridge.structs = a.structs
+		bridge.functions = a.functions
+		nativeStarted = TracePhaseBegin(outPath, "arm64-native-sources")
+		objects, nativeOK = buildLibraryNativeObjects(o, triple, tmp, 0, [obj], assets, bridge.bridgeHeader(a.functions))
+		if !nativeOK
+		{
+			TracePhaseEnd(outPath, "arm64-native-sources", nativeStarted, false)
+			ret 1
+		}
+		TracePhaseEnd(outPath, "arm64-native-sources", nativeStarted, true)
+		nativeObjects = objects
+	}
+	// dsymutil may need foreign objects as well as the primary Meh object.
+	// Keep them available until debug generation and final image processing end.
+	defer { for object = nativeObjects { Remove(object) } }
+	args, linkArgumentError = arm64ExecutableLinkArguments(o, triple, obj, nativeObjects, collectLinks(items), a.dynlibPaths(), outPath, assemblyNeedsRuntime, s.tsan)
+	if linkArgumentError != nil
+	{
+		Remove(outPath)
+		diagnosticMessage("error: " + linkArgumentError.str())
+		ret 1
+	}
+	printVerbose(o, args)
+	linkStarted = TracePhaseBegin(outPath, "arm64-link")
+	so, se, code, err = runSelectedDarwinLink(o, args)
+	if len(err) > 0 or code != "0"
+	{
+		diagnosticMessage("error: Darwin/arm64 direct backend link failed")
+		showOut(so, se)
+		Remove(outPath)
+		TracePhaseEnd(outPath, "arm64-link", linkStarted, false)
+		ret 1
+	}
+	linkedData, readErr = ReadfileBytes(outPath)
+	if readErr != nil or !linkedImageMatchesTarget(linkedData, triple, false)
+	{
+		diagnosticMessage("error: linked output has incompatible format, machine or image type for target '" + triple + "'")
+		Remove(outPath)
+		TracePhaseEnd(outPath, "arm64-link", linkStarted, false)
+		ret 1
+	}
+	TracePhaseEnd(outPath, "arm64-link", linkStarted, true)
+	ret arm64FinaliseImage(outPath, o)
+}
+
+// Keep debug maps available until the companion is generated, then apply
+// identical stripping/signing order to native executables and shared libraries.
+fn arm64FinaliseImage(outPath:string, o:BuildOptions) int64
+{
+	if arm64DebugBundle(outPath, o) != 0 { ret 1 }
+	if !stripBinary(outPath, o)
+	{
+		Remove(outPath)
+		ret 1
+	}
+	if !signInternalDarwinImage(o, outPath)
+	{
+		Remove(outPath)
+		ret 1
+	}
+	if usesInternalDarwinLink(o) and Chmod(outPath, 0o755) != nil
+	{
+		diagnosticMessage("error: setting executable permissions failed")
+		Remove(outPath)
+		ret 1
+	}
+	ret 0
+}

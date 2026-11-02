@@ -1,0 +1,47 @@
+@mod mehc
+@dot compiler
+
+// Index evaluation may replace the slot or field that owns the receiver.
+fn arm64ListOperationOwned(receiver:Node, s:Arm64State) bool
+{
+	t = arm64ExprType(receiver, s)
+	ret s.currentSignature != nil and s.currentSignature.ownership != "manual" and arm64ReferenceListType(t) and arm64CollectionReleasable(t, s)
+}
+
+fn arm64OwnedListRead(n:Node, s:Arm64State) bool
+{
+	ret n.kind == N.Index and len(n.parts) == 2 and arm64ListOperationOwned(n.parts[0], s)
+}
+
+fn arm64CleanupListReceiver(n:Node, s:Arm64State, depth:int64) string
+{
+	if !arm64OwnedListRead(n, s) { ret "" }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	ret "  ldr x0, [sp, #" + base.str() + "]\n" + arm64ReleaseCollection(arm64ExprType(n.parts[0], s), s)
+}
+
+fn arm64FinishListRead(n:Node, t:SType, s:Arm64State, depth:int64) string
+{
+	assembly = ""
+	if arm64SupportedPairTuple(t, s) and arm64ManagedPairTuple(t, s)
+	{
+		if !arm64OwnedListRead(n, s) { ret assembly }
+		base = (s.scratchBase + depth * s.scratchStride) * 8
+		assembly += "  str x0, [sp, #" + (base + 40).str() + "]\n  str x1, [sp, #" + (base + 48).str() + "]\n" + arm64RetainPairTuple(t, s)
+		assembly += arm64CleanupListReceiver(n, s, depth)
+		ret assembly + "  ldr x0, [sp, #" + (base + 40).str() + "]\n  ldr x1, [sp, #" + (base + 48).str() + "]\n"
+	}
+	if arm64PlainStructType(t, s) { assembly += arm64CopyStruct(t, s, depth + 1) }
+	if !arm64OwnedListRead(n, s) { ret assembly }
+	if arm64StringType(t) { assembly += arm64RetainString(s, depth + 1) }
+	else if arm64CollectionReleasable(t, s) { assembly += arm64RetainCollection(t, s, depth + 1) }
+	else if arm64ClassReleasable(t, s) { assembly += arm64RetainClass(s, depth + 1) }
+	else if arm64InterfaceReferenceType(t, s) { assembly += arm64RetainInterface(s, depth + 1) }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly += "  str x0, [sp, #" + (base + 40).str() + "]\n"
+	if t.kind == TK.Interface { assembly += "  str x1, [sp, #" + (base + 48).str() + "]\n" }
+	assembly += arm64CleanupListReceiver(n, s, depth)
+	assembly += "  ldr x0, [sp, #" + (base + 40).str() + "]\n"
+	if t.kind == TK.Interface { assembly += "  ldr x1, [sp, #" + (base + 48).str() + "]\n" }
+	ret assembly
+}

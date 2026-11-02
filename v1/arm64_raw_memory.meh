@@ -1,0 +1,118 @@
+@mod mehc
+@dot compiler
+
+// Parsed nodes remain alive throughout emission, so identity separates calls
+// even when they share a source line or are used inside different scopes.
+fn arm64RawLoadKey(n:Node) uint64
+{
+	unsafe { ret rawAddr(n) }
+}
+
+// Native handles have explicit owners; a raw slot only stores their pointer.
+fn arm64RawUnmanagedType(t:SType) bool
+{
+	ret t != nil and (arm64IntegerType(t) or arm64ScalarFloatType(t) or t.kind == TK.Bool or t.kind == TK.Buffer or t.kind == TK.Chan or arm64SyncType(t))
+}
+
+fn arm64RawReferenceType(t:SType, s:Arm64State) bool
+{
+	ret arm64StringType(t) or arm64ClassReleasable(t, s) or arm64InterfaceReferenceType(t, s) or arm64PlainStructType(t, s) or arm64CollectionReleasable(t, s)
+}
+
+fn arm64RawRetain(t:SType, s:Arm64State, depth:int64) string
+{
+	if arm64StringType(t) { ret arm64RetainString(s, depth) }
+	if arm64PlainStructType(t, s) { ret arm64CopyStruct(t, s, depth) }
+	if arm64CollectionReleasable(t, s) { ret arm64RetainCollection(t, s, depth) }
+	if arm64InterfaceReferenceType(t, s)
+	{
+		s.ownedInterfaceTypes[arm64InterfaceName(t, s)] = true
+		ret arm64RetainInterface(s, depth)
+	}
+	ret arm64RetainClass(s, depth)
+}
+
+fn arm64RawRelease(t:SType, s:Arm64State) string
+{
+	if arm64InterfaceReferenceType(t, s) { ret arm64ReleaseInterfaceMatch(s) }
+	ret arm64ReleaseReference(t, s)
+}
+
+// Generic raw access follows the native LLVM value layout: numeric words are
+// eight bytes, including rounded Float32 values; booleans occupy one byte.
+fn arm64RawMemoryCall(n:Node, s:Arm64State, depth:int64) string
+{
+	storing = n.text == "rawStore"
+	count = int64(2)
+	if storing { count = 3 }
+	if len(n.parts) != count
+	{
+		s.error = n.text + " requires an address and offset" + " at " + s.sourcePath + ":" + n.line.str()
+		ret ""
+	}
+	t = arm64ExprType(n, s)
+	if storing { t = arm64ExprType(n.parts[2], s) }
+	if !arm64RawUnmanagedType(t) and !arm64RawReferenceType(t, s)
+	{
+		s.error = n.text + " requires a supported concrete value type in the Darwin/arm64 direct backend at " + s.sourcePath + ":" + n.line.str()
+		ret ""
+	}
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = arm64Expr(n.parts[0], s, depth + 1) + "  str x0, [sp, #" + base.str() + "]\n"
+	assembly += arm64Expr(n.parts[1], s, depth + 1) + "  str x0, [sp, #" + (base + 8).str() + "]\n"
+	if storing
+	{
+		if arm64InterfaceReferenceType(t, s) { assembly += arm64InterfaceValue(n.parts[2], t, s, depth + 1) }
+		else { assembly += arm64Expr(n.parts[2], s, depth + 1) }
+		assembly += arm64Normalise(t)
+	}
+	assembly += "  ldr x9, [sp, #" + base.str() + "]\n  ldr x10, [sp, #" + (base + 8).str() + "]\n  add x9, x9, x10\n"
+	if arm64RawReferenceType(t, s)
+	{
+		pair = arm64InterfaceReferenceType(t, s)
+		width = int64(8)
+		words = int64(1)
+		if pair { width = 16; words = 2 }
+		if !storing
+		{
+			assembly += arm64TsanReadHook(width, "x9", s)
+			assembly += "  ldr x0, [x9]\n"
+			if pair { assembly += "  ldr x1, [x9, #8]\n" }
+			ret assembly + arm64RawRetain(t, s, depth + 1)
+		}
+		// The slot acquires its reference or private record copy before
+		// releasing the old value or input. Preserve pointers across calls.
+		assembly += "  str x0, [sp, #" + (base + 16).str() + "]\n  str x9, [sp, #" + (base + 32).str() + "]\n"
+		if pair { assembly += "  str x1, [sp, #" + (base + 24).str() + "]\n" }
+		assembly += arm64RawRetain(t, s, depth + 1)
+		assembly += "  ldr x9, [sp, #" + (base + 32).str() + "]\n"
+		assembly += arm64TsanReadHook(width, "x9", s) + "  ldr x10, [x9]\n"
+		if pair { assembly += "  ldr x11, [x9, #8]\n" }
+		assembly += arm64TsanWriteHook(width, "x9", words, s)
+		assembly += "  str x0, [x9]\n"
+		if pair { assembly += "  str x1, [x9, #8]\n" }
+		if arm64PlainStructType(t, s) or s.currentSignature == nil or s.currentSignature.ownership != "manual"
+		{
+			assembly += "  mov x0, x10\n"
+			if pair { assembly += "  mov x1, x11\n" }
+			assembly += arm64RawRelease(t, s)
+		}
+		assembly += "  ldr x0, [sp, #" + (base + 16).str() + "]\n"
+		if pair { assembly += "  ldr x1, [sp, #" + (base + 24).str() + "]\n" }
+		ret assembly + arm64ReleaseStringTemporary(n.parts[2], s) + arm64ReleaseClassTemporary(n.parts[2], s) + arm64ReleaseInterfaceTemporary(n.parts[2], s) + arm64ReleaseCollectionTemporary(n.parts[2], s)
+	}
+	if storing
+	{
+		width = int64(8)
+		if t.kind == TK.Bool { width = 1 }
+		if t.kind == TK.Bool { ret assembly + arm64TsanWriteHook(width, "x9", 1, s) + "  strb w0, [x9]\n" }
+		if arm64ScalarFloatType(t) { ret assembly + arm64TsanWriteHook(width, "x9", 1, s) + "  str d0, [x9]\n" }
+		ret assembly + arm64TsanWriteHook(width, "x9", 1, s) + "  str x0, [x9]\n"
+	}
+	width = int64(8)
+	if t.kind == TK.Bool { width = 1 }
+	assembly += arm64TsanReadHook(width, "x9", s)
+	if t.kind == TK.Bool { ret assembly + "  ldrb w0, [x9]\n  and x0, x0, #1\n" }
+	if arm64ScalarFloatType(t) { ret assembly + "  ldr d0, [x9]\n" }
+	ret assembly + "  ldr x0, [x9]\n" + arm64Normalise(t)
+}

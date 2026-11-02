@@ -1,0 +1,457 @@
+@mod runtime
+
+// Process policy is implemented in Meh. Process creation, pipe setup, waiting
+// and stream capture all use the platform raw syscall layer.
+
+// ProcessWaitNoHang requests a non-blocking process wait.
+const ProcessWaitNoHang:uint64 = 1
+const ProcessWaitStopped:uint64 = 2
+const ProcessWaitContinued:uint64 = 8
+// ProcessWaitStillRunning identifies a standard-library constant.
+const ProcessWaitStillRunning:int64 = -1
+// ProcessCaptureLimit identifies a standard-library constant.
+const ProcessCaptureLimit:int64 = 67108864
+// ProcessPollInput identifies a standard-library constant.
+const ProcessPollInput:int64 = 1
+// ProcessPollError identifies a standard-library constant.
+const ProcessPollError:int64 = 8
+// ProcessPollHangup identifies a standard-library constant.
+const ProcessPollHangup:int64 = 16
+// ProcessPollInvalid identifies a standard-library constant.
+const ProcessPollInvalid:int64 = 32
+
+// Runs a process and returns [exit status, elapsed nanoseconds, peak RSS KiB].
+// wait4 writes the platform rusage record directly into raw storage; only the
+// ru_maxrss offset and its conversion to KiB are platform-specific.
+fn runtimeRunMeasured(args:[]string, timeoutMs:int64) []int64, error
+{
+	descriptors, spawnError = syscallProcessSpawn(args, false)
+	if spawnError != nil
+	{
+		ret new([]int64), spawnError
+	}
+	pid = descriptors[0]
+	status = rawAlloc(8)
+	usage = rawAlloc(160)
+	start = nano()
+	exitcode:int64 = -1
+	timedOut = false
+	if timeoutMs <= 0
+	{
+		for
+		{
+			result = syscall(SyscallWait4, uint(pid), status, ProcessWaitNoHang, usage, 0, 0)
+			if result == pid
+			{
+				exitcode = processExitStatus(int(rawLoad32(status, 0)))
+				break
+			}
+			if result < 0
+			{
+				rawFree(status)
+				rawFree(usage)
+				ret new([]int64), syscallError(result)
+			}
+			sleep(2)
+		}
+	}
+	else
+	{
+		startedMs = clock()
+		for
+		{
+			result = syscall(SyscallWait4, uint(pid), status, ProcessWaitNoHang, usage, 0, 0)
+			if result == pid
+			{
+				exitcode = processExitStatus(int(rawLoad32(status, 0)))
+				break
+			}
+			if result < 0
+			{
+				rawFree(status)
+				rawFree(usage)
+				ret new([]int64), syscallError(result)
+			}
+			if clock() - startedMs >= timeoutMs
+			{
+				killResult = syscall(SyscallKill, uint(pid), 9, 0, 0, 0, 0)
+				if killResult < 0
+				{
+					rawFree(status)
+					rawFree(usage)
+					ret new([]int64), syscallError(killResult)
+				}
+				waitResult = syscall(SyscallWait4, uint(pid), status, 0, usage, 0, 0)
+				timedOut = true
+				exitcode = -1
+				if waitResult < 0
+				{
+					rawFree(status)
+					rawFree(usage)
+					ret new([]int64), syscallError(waitResult)
+				}
+				break
+			}
+			sleep(2)
+		}
+	}
+	elapsed = nano() - start
+	if elapsed < 0
+	{
+		elapsed = 0
+	}
+	rss:int64 = 0
+	if timedOut == false
+	{
+		rss = int(rawLoad64(usage, ProcessUsageRssOffset)) / ProcessUsageRssDivisor
+	}
+	rawFree(status)
+	rawFree(usage)
+	ret [exitcode, elapsed, rss], nil
+}
+
+fn processWaitRaw(pid:int64, nohang:bool) int64
+{
+	status = rawAlloc(8)
+	flags:uint64 = 0
+	if nohang
+	{
+		flags = ProcessWaitNoHang
+	}
+	result = syscall(SyscallWait4, uint(pid), status, flags, 0, 0, 0)
+	if result < 0
+	{
+		rawFree(status)
+		// Keep the nonblocking sentinel distinct from a negative errno. The
+		// public API collapses both into -1, but timeout polling must retry
+		// only the former.
+		ret result - 1
+	}
+	if result == 0 and nohang
+	{
+		rawFree(status)
+		ret ProcessWaitStillRunning
+	}
+	value = int(rawLoad32(status, 0))
+	rawFree(status)
+	// Encode a successful raw wait status so status zero is not confused with
+	// wait4(WNOHANG)'s still-running result.
+	ret value + 1
+}
+
+// processWaitEvent returns a raw wait status plus one. Zero is reserved for
+// no-hang polling with no available state; negative values are errno values.
+fn processWaitEvent(pid:int64, flags:uint64) int64
+{
+	if (flags & ProcessWaitContinued) != 0 { flags = (flags & ~ProcessWaitContinued) | WaitContinuedFlag }
+	status = rawAlloc(8)
+	result = syscall(SyscallWait4, uint(pid), status, flags, 0, 0, 0)
+	if result < 0
+	{
+		rawFree(status)
+		ret result
+	}
+	if result == 0
+	{
+		rawFree(status)
+		ret 0
+	}
+	value = int(rawLoad32(status, 0))
+	rawFree(status)
+	if value == WaitContinuedStatus { value = 0xffff }
+	ret value + 1
+}
+
+fn processExitStatus(status:int64) int64
+{
+	if (status & 0x7f) == 0
+	{
+		ret (status >> 8) & 255
+	}
+	if (status & 0x7f) != 0
+	{
+		ret 128 + (status & 127)
+	}
+	ret 0
+}
+
+fn processWait(pid:int64) int64
+{
+	for
+	{
+		status = processWaitRaw(pid, true)
+		if status > 0
+		{
+			ret processExitStatus(status - 1)
+		}
+		if status < ProcessWaitStillRunning
+		{
+			ret -1
+		}
+		sleep(2)
+	}
+}
+
+fn processWaitTimeout(pid:int64, timeoutMs:int64) int64
+{
+	if timeoutMs <= 0
+	{
+		ret processWait(pid)
+	}
+	started = clock()
+	for
+	{
+		status = processWaitRaw(pid, true)
+		if status > 0
+		{
+			ret processExitStatus(status - 1)
+		}
+		if status < ProcessWaitStillRunning or clock() - started >= timeoutMs
+		{
+			ret -1
+		}
+		sleep(2)
+	}
+}
+
+fn processCaptureAbort(pid:int64, outFd:int64, errFd:int64, failure:error) []string, error
+{
+	if outFd >= 0
+	{
+		syscallClose(outFd)
+	}
+	if errFd >= 0
+	{
+		syscallClose(errFd)
+	}
+	killResult = syscall(SyscallKill, uint(pid), 9, 0, 0, 0, 0)
+	if killResult >= 0 { processWait(pid) }
+	else { processWaitRaw(pid, true) }
+	ret new([]string), failure
+}
+
+fn processCaptureClose(fd:int64) error
+{
+	if fd < 0
+	{
+		ret nil
+	}
+	ret syscallClose(fd)
+}
+
+// Captures both child streams without allowing either pipe to fill. Polling,
+// output caps and wait policy remain ordinary Meh code.
+fn runtimeRunCapture(args:[]string) []string, error
+{
+	result, e = runtimeRunCaptureProgress(args, "")
+	ret result, e
+}
+
+// runtimeRunCaptureProgress is the capture path with an optional periodic
+// status line for long-running toolchain commands.  The child remains fully
+// drained, so the status path cannot hide linker diagnostics or deadlock on a
+// full stderr pipe.
+fn runtimeRunCaptureProgress(args:[]string, progress:string) []string, error
+{
+	forward, forwardOutput = envGet("MEHK_FORWARD_STDERR")
+	plain, plainOutput = envGet("MEHK_PLAIN_OUTPUT")
+	orchestrator, isOrchestrator = envGet("MEHK_ORCHESTRATOR")
+	descriptors, spawnError = syscallProcessSpawn(args, true)
+	if spawnError != nil
+	{
+		ret new([]string), spawnError
+	}
+	if len(descriptors) < 3
+	{
+		ret new([]string), error("os: process capture returned invalid descriptors")
+	}
+	pid = descriptors[0]
+	outFd = descriptors[1]
+	errFd = descriptors[2]
+	out = bytesNew(0)
+	err = bytesNew(0)
+	outOpen = true
+	errOpen = true
+	buffer = bytesNew(4096)
+	mask = ProcessPollInput | ProcessPollError | ProcessPollHangup | ProcessPollInvalid
+	spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+	spinnerIndex:int64 = 0
+	plainProgress = plainOutput and plain == "1"
+	terminalProgress = syscallHostIsatty(2) or (isOrchestrator and orchestrator == "1")
+	showProgress = len(progress) > 0 and (!plainProgress or (isOrchestrator and orchestrator == "1"))
+	progressLineActive = false
+	if showProgress
+	{
+		if terminalProgress
+		{
+			_, _ = syscallWriteStr(2, "\r\e[2K" + spinner[spinnerIndex])
+			progressLineActive = true
+		}
+		else
+		{
+			_, _ = syscallWriteStr(2, progress + "\n")
+		}
+	}
+	nextProgress = nano() + 250000000
+	for outOpen or errOpen
+	{
+		outEvents:int64 = 0
+		errEvents:int64 = 0
+		pollError:error = nil
+		if outOpen and errOpen
+		{
+			outEvents, errEvents, pollError = syscallPollTwo(outFd, errFd, 25)
+		}
+		else if outOpen
+		{
+			outEvents, _, pollError = syscallPollTwo(outFd, -1, 25)
+		}
+		else
+		{
+			_, errEvents, pollError = syscallPollTwo(-1, errFd, 25)
+		}
+		if pollError != nil
+		{
+			failed, failure = processCaptureAbort(pid, outFd, errFd, pollError)
+			ret failed, failure
+		}
+		if showProgress and nano() >= nextProgress
+		{
+			if terminalProgress
+			{
+				_, _ = syscallWriteStr(2, "\r\e[2K" + spinner[spinnerIndex])
+				progressLineActive = true
+			}
+			else
+			{
+				_, _ = syscallWriteStr(2, progress + "\n")
+			}
+			spinnerIndex = (spinnerIndex + 1) % len(spinner)
+			nextProgress = nano() + 250000000
+		}
+		if outOpen and (outEvents & mask) != 0
+		{
+			n:int64 = 0
+			readError:error = nil
+			outLength = len(out)
+			if outLength < ProcessCaptureLimit
+			{
+				capacity = rawLoad64(rawAddr(out), 16)
+				if outLength >= capacity
+				{
+					bytesGrow(rawAddr(out), outLength)
+					capacity = rawLoad64(rawAddr(out), 16)
+				}
+				readCount = capacity - outLength
+				remaining = ProcessCaptureLimit - outLength
+				if readCount > remaining
+				{
+					readCount = remaining
+				}
+				n, readError = syscallReadInto(outFd, rawLoadPtr(rawAddr(out), 24) + uint(outLength), readCount)
+			}
+			else
+			{
+				bytesSetlen(rawAddr(buffer), 4096)
+				n, readError = syscallRead(outFd, buffer)
+			}
+			if readError != nil
+			{
+				failed, failure = processCaptureAbort(pid, outFd, errFd, readError)
+				ret failed, failure
+			}
+			if n > 0 and outLength < ProcessCaptureLimit
+			{
+				rawStore64(rawAddr(out), 8, outLength + n)
+			}
+			if n <= 0
+			{
+				closeError = processCaptureClose(outFd)
+				if closeError != nil
+				{
+					failed, failure = processCaptureAbort(pid, -1, errFd, closeError)
+					ret failed, failure
+				}
+				outFd = -1
+				outOpen = false
+			}
+		}
+		if errOpen and (errEvents & mask) != 0
+		{
+			n:int64 = 0
+			errData:uint = 0
+			readError:error = nil
+			errLength = len(err)
+			if errLength < ProcessCaptureLimit
+			{
+				capacity = rawLoad64(rawAddr(err), 16)
+				if errLength >= capacity
+				{
+					bytesGrow(rawAddr(err), errLength)
+					capacity = rawLoad64(rawAddr(err), 16)
+				}
+				readCount = capacity - errLength
+				remaining = ProcessCaptureLimit - errLength
+				if readCount > remaining
+				{
+					readCount = remaining
+				}
+				errData = rawLoadPtr(rawAddr(err), 24) + uint(errLength)
+				n, readError = syscallReadInto(errFd, errData, readCount)
+			}
+			else
+			{
+				bytesSetlen(rawAddr(buffer), 4096)
+				errData = rawLoadPtr(rawAddr(buffer), 24)
+				n, readError = syscallRead(errFd, buffer)
+			}
+			if readError != nil
+			{
+				failed, failure = processCaptureAbort(pid, outFd, errFd, readError)
+				ret failed, failure
+			}
+			if n > 0 and forwardOutput
+			{
+				if progressLineActive
+				{
+					// Forwarded child output must start on a fresh line rather
+					// than being appended to the live spinner.
+					_, _ = syscallWriteStr(2, "\r\e[2K")
+					progressLineActive = false
+				}
+				_ = syscall(SyscallWrite, uint(2), errData, uint(n), 0, 0, 0)
+			}
+			if n > 0 and errLength < ProcessCaptureLimit
+			{
+				rawStore64(rawAddr(err), 8, errLength + n)
+			}
+			if n <= 0
+			{
+				closeError = processCaptureClose(errFd)
+				if closeError != nil
+				{
+					failed, failure = processCaptureAbort(pid, outFd, -1, closeError)
+					ret failed, failure
+				}
+				errFd = -1
+				errOpen = false
+			}
+		}
+	}
+	status = processWait(pid)
+	if status < 0
+	{
+		ret new([]string), error("os: process wait failed")
+	}
+	if progressLineActive
+	{
+		// The caller may write its next status immediately after the child
+		// exits, so clear the spinner before returning.
+		_, _ = syscallWriteStr(2, "\r\e[2K")
+	}
+	result = new([]string)
+	append(result, str(out, 0, len(out)))
+	append(result, str(err, 0, len(err)))
+	append(result, status.str())
+	ret result, nil
+}

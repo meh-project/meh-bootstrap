@@ -1,0 +1,21 @@
+@mod mehc
+@dot compiler
+@inc arm64obj
+
+// arm64EmptyListData constructs an immortal, mutable empty list header, matching
+// LLVM's default global list value and the byte-list backing storage layout.
+fn arm64EmptyListData(label:string, t:SType) arm64obj.OutputSection
+{
+	data = new arm64obj.OutputSection("__DATA", "__data"); data.alignment = 3
+	append(data.items, arm64obj.Label(label))
+	header = bytes(24)
+	// Immortal reference count, zero length and zero capacity.
+	header[0] = byte(255); header[1] = byte(255); header[2] = byte(255); header[3] = byte(127)
+	append(data.items, arm64obj.Data(header))
+	append(data.items, arm64obj.Address(8, new arm64obj.Expression(label + ".items", 0)))
+	element = arm64ListElement(t)
+	if element.kind == TK.UInt and element.width == 8 { append(data.items, arm64obj.Data(bytes(16))) }
+	append(data.items, arm64obj.Label(label + ".items"))
+	append(data.items, arm64obj.Data(bytes(1)))
+	ret data
+}

@@ -1,0 +1,102 @@
+@mod mehc
+@dot compiler
+
+fn arm64EmitLocalDeclaration(n:Node, t:SType, slot:int64, s:Arm64State)
+{
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	if s.statementBindings
+	{
+		binding = s.localDeclarations[arm64StatementKey(n)]
+		if binding != nil { s.locals = binding.before.locals; s.localTypes = binding.before.types }
+	}
+	arm64EmitLocalDeclarationValue(n, t, slot, s)
+	s.locals = parentLocals
+	s.localTypes = parentTypes
+}
+
+fn arm64EmitLocalDeclarationValue(n:Node, t:SType, slot:int64, s:Arm64State)
+{
+	if t == nil
+	{
+		s.error = "Darwin/arm64 direct backend is missing type information for local '" + n.text + "' at " + s.sourcePath + ":" + n.line.str()
+		ret
+	}
+	cachedRegister = s.scalarRegisters[n.text]
+	if len(cachedRegister) > 0 and t.kind == TK.Int and t.width == 64
+	{
+		if len(n.parts) == 0 { s.out += "  mov " + cachedRegister + ", #0\n" }
+		else { s.out += arm64Expr(n.parts[0], s, 1) + arm64Normalise(t) + "  mov " + cachedRegister + ", x0\n" }
+		ret
+	}
+	if t.kind == TK.Str and s.privateStrings[n.text] and len(n.parts) == 1 and arm64StringAppendChain(n.parts[0], n.text)
+	{
+		s.out += arm64PrivateStringValue(n.parts[0], n.text, s, 1) + "  str x0, [sp, #" + (slot * 8).str() + "]\n"
+		ret
+	}
+	if len(n.parts) == 0
+	{
+		if arm64WideTupleWords(t) > 0
+		{
+			for word = 0; word < arm64WideTupleWords(t); word += 1 { s.out += "  str xzr, [sp, #" + ((slot + word) * 8).str() + "]\n" }
+			ret
+		}
+		if arm64SupportedPairTuple(t, s) { s.out += "  str xzr, [sp, #" + (slot * 8).str() + "]\n  str xzr, [sp, #" + ((slot + 1) * 8).str() + "]\n" }
+		else if t.kind == TK.Interface { s.out += "  mov x0, #0\n  mov x1, #0\n" + arm64StoreInterfaceSlot(s, slot) }
+		else if t.kind == TK.Str { s.out += arm64StringValue("", s) + arm64StoreStringSlot(s, slot) }
+		else if arm64ScalarFloatType(t) { s.out += "  fmov d0, xzr\n" + arm64StoreFloatLocal(n.text, slot, s) }
+		else if arm64StringType(t) { s.out += "  mov x0, #0\n" + arm64StoreStringSlot(s, slot) }
+		else if arm64PlainStructType(t, s) { s.out += arm64NewStruct(n, t, s, 1) + arm64StoreReferenceSlot(s, slot) }
+		else if s.referenceSlots[slot] != nil { s.out += "  mov x0, #0\n" + arm64StoreReferenceSlot(s, slot) }
+		else { s.out = s.out + "  str xzr, [sp, #" + (slot * 8).str() + "]\n" }
+		ret
+	}
+	if arm64WideTupleWords(t) > 0
+	{
+		if !arm64CanAssign(t, n.parts[0], s) { s.error = "incompatible tuple value for local '" + n.text + "' at " + s.sourcePath + ":" + n.line.str(); ret }
+		s.out += arm64AssignWideTuple(n.parts[0], t, slot, s)
+		if s.currentSignature != nil and s.currentSignature.ownership == "manual" and arm64ManualTupleTakeSource(n.parts[0], s) { s.manualOwnedTupleLocals[n.text] = true }
+		if arm64ManualOwnedMapWideRead(n.parts[0], t, s) { s.manualOwnedTupleLocals[n.text] = true }
+		ret
+	}
+	if arm64SupportedPairTuple(t, s)
+	{
+		if !arm64CanAssign(t, n.parts[0], s)
+		{
+			s.error = "incompatible tuple value for local '" + n.text + "' at " + s.sourcePath + ":" + n.line.str()
+			ret
+		}
+		s.out += arm64Expr(n.parts[0], s, 1) + arm64OwnPairTuple(n.parts[0], t, s) + arm64StorePairTupleSlot(t, slot, s)
+		if s.currentSignature != nil and s.currentSignature.ownership == "manual" and arm64ManualTupleTakeSource(n.parts[0], s) { s.manualOwnedTupleLocals[n.text] = true }
+		if arm64ManualOwnedMapPairRead(n.parts[0], t, s) { s.manualOwnedTupleLocals[n.text] = true }
+		ret
+	}
+	if t.kind == TK.Interface
+	{
+		s.out += arm64AssignInterface(n.parts[0], t, slot, s, 1)
+		ret
+	}
+	if n.parts[0].kind == N.NilLit
+	{
+		s.out = s.out + "  mov x0, #0\n"
+	}
+	else if arm64ListTypeFor(t, s) and n.parts[0].kind == N.List
+	{
+		s.out = s.out + arm64ListLiteral(n.parts[0], t, s, 1)
+	}
+	else if arm64ListTypeFor(t, s) and n.parts[0].kind == N.New
+	{
+		s.out = s.out + arm64ListEmpty(t, s) + arm64TrackPoolValue(n.parts[0], t, s, 1)
+	}
+	else
+	{
+		s.out += arm64Expr(n.parts[0], s, 1)
+		if arm64ScalarFloatType(t) { s.out += arm64ConvertResult(t, arm64ExprType(n.parts[0], s)) }
+	}
+	ownedClass = ""
+	if n.text2 != "manual-defer-cell-alias" { ownedClass = arm64OwnClass(n.parts[0], t, s, 1) }
+	s.out += arm64OwnString(n.parts[0], t, s, 1) + arm64OwnCollection(n.parts[0], t, s, 1) + ownedClass + arm64OwnStruct(n.parts[0], t, s, 1)
+	if !arm64ListTypeFor(t, s) { s.out = s.out + arm64Normalise(t) }
+	if arm64ScalarFloatType(t) { s.out += arm64StoreFloatLocal(n.text, slot, s) }
+	else { s.out += arm64StoreStringSlot(s, slot) }
+}

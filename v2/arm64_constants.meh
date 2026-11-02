@@ -1,0 +1,69 @@
+@mod mehc
+
+// A logical immediate repeats a rotated, nonempty run of ones in a
+// power-of-two element. Reduce repeated halves, then check either the ones
+// or their complement for a contiguous run (covering runs across bit zero).
+fn arm64LogicalImmediate(bits:uint64) bool
+{
+	if bits == 0 or bits == ~uint64(0) { ret false }
+	element = bits
+	mask = ~uint64(0)
+	for width = 32; width >= 2; width /= 2
+	{
+		halfMask = (uint64(1) << width) - 1
+		if (element >> width) != (element & halfMask) { break }
+		element &= halfMask
+		mask = halfMask
+	}
+	low = element & (~element + 1)
+	if ((element + low) & element) == 0 { ret true }
+	complement = ~element & mask
+	low = complement & (~complement + 1)
+	ret ((complement + low) & complement) == 0
+}
+
+fn arm64PutIntRegister(value:int64, register:string) string
+{
+	bits = uint64(value)
+	if bits == 0 { ret "  mov " + register + ", #0\n" }
+	if bits <= 65535 { ret "  movz " + register + ", #" + bits.str() + "\n" }
+	inverted:uint64 = ~bits
+	if inverted <= 65535 { ret "  movn " + register + ", #" + inverted.str() + "\n" }
+	zeroCost:int64 = 0
+	oneCost:int64 = 0
+	for i = 0; i < 4; i += 1
+	{
+		chunk = (bits >> (i * 16)) & uint64(65535)
+		if chunk != 0 { zeroCost += 1 }
+		if chunk != 65535 { oneCost += 1 }
+	}
+	invert = oneCost < zeroCost
+	if zeroCost > 1 and oneCost > 1 and arm64LogicalImmediate(bits)
+	{
+		ret "  orr " + register + ", xzr, #" + bits.str() + "\n"
+	}
+	fill:uint64 = 0
+	verb = "movz"
+	if invert { fill = 65535; verb = "movn" }
+	assembly = ""
+	started = false
+	for i = 0; i < 4; i += 1
+	{
+		chunk = (bits >> (i * 16)) & uint64(65535)
+		if !started
+		{
+			if chunk == fill and i < 3 { continue }
+			immediate = chunk
+			if invert { immediate = ~chunk & uint64(65535) }
+			assembly = "  " + verb + " " + register + ", #" + immediate.str()
+			if i > 0 { assembly += ", lsl #" + (i * 16).str() }
+			assembly += "\n"
+			started = true
+		}
+		else if chunk != fill
+		{
+			assembly += "  movk " + register + ", #" + chunk.str() + ", lsl #" + (i * 16).str() + "\n"
+		}
+	}
+	ret assembly
+}

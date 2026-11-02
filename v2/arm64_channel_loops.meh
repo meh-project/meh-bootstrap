@@ -1,0 +1,53 @@
+@mod mehc
+@dot compiler
+
+// Receive through stable storage before transferring ownership into the scoped
+// binding. A closed channel reports false and supplies a zero value.
+fn arm64EmitChannelIteration(n:Node, s:Arm64State, epilogue:string)
+{
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	channel = n.parts[0].parts[0]
+	channelType = arm64ExprType(channel, s)
+	element = arm64ChannelElement(channelType, s)
+	assembly = arm64Expr(channel, s, 1)
+	scope = s.blockScopes[n.text2]
+	if scope == nil { s.error = "Darwin/arm64 direct backend is missing channel loop locals at " + s.sourcePath + ":" + n.line.str(); ret }
+	s.locals = scope.locals
+	s.localTypes = scope.types
+	channelSlot = arm64Slot(s, n.text2) * 8
+	valueSlot = arm64Slot(s, n.parts[0].text) * 8
+	base = (s.scratchBase + s.scratchStride) * 8
+	startLabel = arm64Label(s)
+	endLabel = arm64Label(s)
+	s.usesCoroutines = true
+	s.out += assembly + "  str x0, [sp, #" + channelSlot.str() + "]\n" + startLabel + ":\n"
+	s.out += "  ldr x0, [sp, #" + channelSlot.str() + "]\n  str x0, [sp, #" + base.str() + "]\n" + arm64ChannelTransferAcquireElement(base, element, s)
+	s.out += arm64ChannelTransferReceive(base, element, s)
+	if arm64WideChannelTuple(element, s)
+	{
+		for word = 0; word < arm64WideTupleWords(element); word += 1 { s.out += "  ldr x0, [sp, #" + (base + 40 + word * 8).str() + "]\n  str x0, [sp, #" + (valueSlot + word * 8).str() + "]\n" }
+	}
+	else if arm64ManagedChannelPairTuple(element, s)
+	{
+		s.out += "  ldr x0, [sp, #" + (base + 16).str() + "]\n  ldr x1, [sp, #" + (base + 24).str() + "]\n" + arm64PairTupleNormalise(element) + "  stp x0, x1, [sp, #" + valueSlot.str() + "]\n"
+	}
+	else if arm64ScalarChannelTuple(element, s)
+	{
+		s.out += "  ldr x0, [sp, #" + (base + 16).str() + "]\n  ldr x1, [sp, #" + (base + 24).str() + "]\n" + arm64PairTupleNormalise(element) + "  stp x0, x1, [sp, #" + valueSlot.str() + "]\n"
+	}
+	else { s.out += "  ldr x0, [sp, #" + (base + 16).str() + "]\n  str x0, [sp, #" + valueSlot.str() + "]\n" }
+	if arm64InterfaceReferenceType(element, s)
+	{
+		s.out += "  ldr x1, [sp, #" + (base + 24).str() + "]\n  str x1, [sp, #" + (valueSlot + 8).str() + "]\n"
+	}
+	s.out += "  ldr w0, [sp, #" + (base + 32).str() + "]\n  cbz w0, " + endLabel + "\n"
+	if arm64IntegerType(element) or element.kind == TK.Bool
+	{
+		s.out += "  ldr x0, [sp, #" + valueSlot.str() + "]\n" + arm64Normalise(element) + "  str x0, [sp, #" + valueSlot.str() + "]\n"
+	}
+	arm64EmitCollectionLoopBody(n, scope, parentLocals, channelSlot / 8, s, epilogue, endLabel, startLabel)
+	s.out += "  b " + startLabel + "\n" + endLabel + ":\n" + arm64ClearStringSlot(s, valueSlot / 8)
+	s.locals = parentLocals
+	s.localTypes = parentTypes
+}

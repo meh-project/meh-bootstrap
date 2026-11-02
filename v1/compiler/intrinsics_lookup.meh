@@ -1,0 +1,11 @@
+@mod compiler
+
+// FindIntrinsicSpec returns the generated runtime contract for an intrinsic.
+fn FindIntrinsicSpec(name:string) IntrinsicSpec
+{
+	for spec = intrinsicSpecs()
+	{
+		if spec.name == name { ret spec }
+	}
+	ret nil
+}

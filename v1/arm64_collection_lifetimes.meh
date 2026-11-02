@@ -1,0 +1,329 @@
+@mod mehc
+@dot compiler
+
+fn arm64CollectionType(t:SType) bool
+{
+	ret t != nil and (arm64ReferenceListType(t) or arm64MapType(t) or arm64SetType(t))
+}
+
+fn arm64OwnedCollection(n:Node, s:Arm64State) bool
+{
+	// The built-in argv expression constructs a fresh managed list on every
+	// read. Local, global and constant names keep their ordinary ownership.
+	if n.kind == N.Name and n.text == "argv" and s.localTypes[n.text] == nil and len(arm64GlobalKey(n, s)) == 0 and len(arm64ConstantKey(n, s)) == 0 { ret true }
+	if arm64OwnershipBuiltin(n) { ret true }
+	if n.kind == N.Call and n.text == "rawWrap" { ret true }
+	if n.kind == N.Call and n.text == "rawLoad" and arm64CollectionType(arm64ExprType(n, s)) { ret true }
+	if n.kind == N.MatchExpr { ret true }
+	if arm64ChannelReceive(n, s) or arm64OwnedClassField(n, s) { ret true }
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64OwnedCollection(n.parts[0], s) }
+	if arm64MapReadOwned(n, s) or arm64OwnedListRead(n, s) { ret true }
+	if n.kind == N.New or n.kind == N.List or n.kind == N.Slice { ret true }
+	if n.kind == N.Call and n.text == "set" { ret true }
+	if n.kind == N.Call and (n.text == "bytes" or n.text == "strbytes") { ret true }
+	if n.kind == N.Call or n.kind == N.MemberCall or n.kind == N.CallIndirect
+	{
+		sig = arm64CallSignature(n, s)
+		ret sig != nil and (len(sig.resultNames) != 1 or !HasPrefix(sig.resultNames[0], "borrow(")) or arm64OwnedBorrowedCollectionResult(n, sig, s)
+	}
+	ret false
+}
+
+fn arm64OwnedBorrowedCollectionResult(n:Node, sig:FnSig, s:Arm64State) bool
+{
+	if sig == nil or len(sig.results) != 1 or !arm64CollectionType(sig.results[0]) or sig.borrowResultParameter < 0 { ret false }
+	index = sig.borrowResultParameter
+	functionCall = arm64FunctionInvokeCall(n, s)
+	if functionCall != nil { n = functionCall }
+	if n.kind == N.Call
+	{
+		arguments = arm64DirectCallPartArguments(n, s)
+		if index < len(arguments) { ret arm64OwnedCollection(arguments[index], s) or arm64CollectionArgumentReference(arguments[index], sig.params[index], sig, index, s) }
+	}
+	if n.kind == N.MemberCall
+	{
+		if arm64InterfaceInfo(arm64ExprType(n.parts[0], s), s) == nil { index -= 1 }
+		arguments = arm64InterfaceCallExtraArguments(n, s)
+		if index >= 0 and index < len(arguments) { ret arm64OwnedCollection(arguments[index], s) or arm64CollectionArgumentReference(arguments[index], sig.params[sig.borrowResultParameter], sig, sig.borrowResultParameter, s) }
+	}
+	ret false
+}
+
+fn arm64ConsumesCollectionParameter(sig:FnSig, index:int64, s:Arm64State) bool
+{
+	ret sig != nil and (sig.ownership != "manual" or index < len(sig.params) and sig.params[index].ownership == "take:") and !arm64CExtern(sig) and (index < len(sig.params) and sig.params[index].ownership == "take:" or !arm64CollectionParametersBorrowed(sig, s)) and index < len(sig.params) and
+		arm64CollectionReleasable(sig.params[index], s) and sig.params[index].ownership != "borrow:" and !arm64BorrowedResultParameter(sig, index)
+}
+
+fn arm64CollectionParametersBorrowed(sig:FnSig, s:Arm64State) bool
+{
+	for method = s.borrowCollectionParameters { if method == sig { ret true } }
+	ret false
+}
+
+// Borrowed fields and indexed values need a call reference while later
+// arguments can replace their owner. Consuming parameters already acquire one.
+fn arm64CollectionArgumentReference(n:Node, t:SType, sig:FnSig, index:int64, s:Arm64State) bool
+{
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64CollectionArgumentReference(n.parts[0], t, sig, index, s) }
+	if sig == nil or arm64CExtern(sig) or s.currentSignature != nil and s.currentSignature.ownership == "manual" { ret false }
+	if n.kind == N.Name or n.kind == N.NilLit or arm64ConsumesCollectionParameter(sig, index, s) { ret false }
+	ret arm64CollectionReleasable(t, s) and t.ownership != "take:"
+}
+
+fn arm64RetainCollection(t:SType, s:Arm64State, depth:int64) string
+{
+	symbol = "_mehfn.listRetain"
+	if arm64MapType(t) { symbol = "_mehfn.mapRetain" }
+	if arm64SetType(t) { symbol = "_mehfn.setRetain" }
+	offset = (s.scratchBase + depth * s.scratchStride) * 8
+	ret "  str x0, [sp, #" + offset.str() + "]\n  bl " + symbol + "\n  ldr x0, [sp, #" + offset.str() + "]\n"
+}
+
+// Field copies own a reference independently of the source local or field.
+fn arm64OwnCollection(n:Node, t:SType, s:Arm64State, depth:int64) string
+{
+	if !arm64CollectionType(t) or arm64OwnedCollection(n, s) { ret "" }
+	ret arm64RetainCollection(t, s, depth)
+}
+
+fn arm64CollectionReleasable(t:SType, s:Arm64State) bool
+{
+	if !arm64CollectionType(t) { ret false }
+	value, known = s.collectionReleasable[t.name]
+	if known { ret value }
+	value = arm64CollectionFieldsReleasable(t, s, new([]string))
+	s.collectionReleasable[t.name] = value
+	ret value
+}
+
+// Share the class traversal's visited names: a class may contain collections
+// of its own type without causing infinite recursion during code generation.
+fn arm64CollectionFieldsReleasable(t:SType, s:Arm64State, visited:[]string) bool
+{
+	if arm64SetType(t) { ret arm64SetSupported(t, s) }
+	if arm64MapType(t)
+	{
+		key = arm64MapKeyFor(t, s)
+		value = arm64MapValueFor(t, s)
+		ret (arm64ValueType(key) or arm64ScalarFloatType(key) or arm64StringType(key)) and (arm64ValueType(value) or arm64ScalarFloatType(value) or arm64StringType(value) or value.kind == TK.Buffer or arm64SyncType(value) or arm64MapTupleValueSupported(value, s) or arm64InterfaceReferenceType(value, s) or arm64ChannelFieldsReleasable(value, s, visited) or arm64CollectionFieldsReleasable(value, s, visited) or arm64ClassFieldsReleasable(value, s, visited) or arm64PlainStructFieldsReleasable(value, s, visited))
+	}
+	if !arm64ReferenceListType(t) { ret false }
+	element = arm64ListElementFor(t, s)
+	tupleElement = arm64ListTupleElement(element, s)
+	ret tupleElement or element.kind == TK.Buffer or arm64SyncType(element) or arm64ValueType(element) or arm64ScalarFloatType(element) or arm64StringType(element) or arm64InterfaceListElement(element, s) or arm64ChannelFieldsReleasable(element, s, visited) or arm64CollectionFieldsReleasable(element, s, visited) or arm64ClassFieldsReleasable(element, s, visited) or arm64PlainStructFieldsReleasable(element, s, visited)
+}
+
+// List tuple elements are individually boxed so list storage stays word-sized.
+fn arm64ReleaseTupleListBox(t:SType, s:Arm64State) string
+{
+	assembly = "  str x30, [sp, #-16]!\n  str x0, [sp, #8]\n"
+	if arm64SupportedPairTuple(t, s)
+	{
+		assembly += "  ldr x9, [sp, #8]\n  ldp x0, x1, [x9]\n" + arm64ReleasePairTuple(t, s)
+	}
+	assembly += "  ldr x0, [sp, #8]\n  bl _mehfn.runtimeRawFree\n  ldr x30, [sp], #16\n"
+	ret assembly
+}
+
+// Lists pass an element word; maps pass the address of a stored element.
+fn arm64CollectionCallback(t:SType, s:Arm64State, slot:bool) string
+{
+	arm64UseClassDealloc(t, s)
+	key = arm64TypeKey(t)
+	found = false
+	for registered = s.collectionCallbacks { if arm64TypeKey(registered) == key { found = true; break } }
+	if !found { append(s.collectionCallbacks, t) }
+	suffix = ""
+	if slot { suffix = ".slot" }
+	ret "_meh.collection.release" + arm64LabelComponent(key) + suffix
+}
+
+fn arm64CollectionCallbacks(s:Arm64State) string
+{
+	pieces = new([]string)
+	// Emitting one callback can register its nested element callback.
+	for i = 0; i < len(s.collectionCallbacks); i += 1
+	{
+		t = s.collectionCallbacks[i]
+		symbol = arm64CollectionCallback(t, s, false)
+		cleanup = ""
+		if t.kind == TK.Tuple { cleanup = arm64ReleaseTupleListBox(t, s) }
+		else if t.kind == TK.Buffer { cleanup = "  bl _mehfn.bufferFree\n" }
+		else if t.kind == TK.Mutex { cleanup = "  bl _mehfn.mtxFree\n" }
+		else if t.kind == TK.WaitGroup { cleanup = "  bl _mehfn.wgFree\n" }
+		else if arm64StringType(t) { cleanup = "  bl _mehfn.strRelease\n" }
+		else if arm64InterfaceListElement(t, s) { cleanup = arm64ReleaseInterfaceBox(s) }
+		else if arm64ClassType(t, s) { cleanup = arm64ReleaseClass(t, s) }
+		else if arm64PlainStructType(t, s) { cleanup = arm64ReleaseStruct(t, s) }
+		else if t.kind == TK.Chan { cleanup = arm64ReleaseChannel(t, s) }
+		else { cleanup = arm64ReleaseCollection(t, s) }
+		append(pieces, ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + symbol + ".slot:\n  ldr x0, [x0]\n  b " + symbol + "\n.p2align 2\n" + symbol + ":\n  str x30, [sp, #-16]!\n" + cleanup + "  ldr x30, [sp], #16\n  ret\n")
+		if t.kind == TK.Tuple and arm64ManagedPairTuple(t, s)
+		{
+			mapSlotCleanup = "  str x30, [sp, #-16]!\n  str x0, [sp, #8]\n  ldr x9, [sp, #8]\n  ldr x0, [x9]\n  ldr x1, [x9, #8]\n" + arm64ReleasePairTuple(t, s) + "  ldr x30, [sp], #16\n  ret\n"
+			append(pieces, ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + arm64MapTupleSlotCallback(t, s) + ":\n" + mapSlotCleanup)
+		}
+		else if t.kind == TK.Tuple and (arm64MapTupleValueSupported(t, s) or arm64ManagedChannelWideTuple(t, s))
+		{
+			words = arm64WideTupleWords(t)
+			frame = (words + 1 + 1) / 2 * 16
+			mapSlotCleanup = "  sub sp, sp, #" + frame.str() + "\n  str x30, [sp, #" + (frame - 8).str() + "]\n"
+			mapSlotCleanup += "  mov x9, x0\n"
+			for word = 0; word < words; word += 1 { mapSlotCleanup += "  ldr x10, [x9, #" + (word * 8).str() + "]\n  str x10, [sp, #" + (word * 8).str() + "]\n" }
+			mapSlotCleanup += arm64ReleaseTupleSlot(t, 0, s) + "  ldr x30, [sp, #" + (frame - 8).str() + "]\n  add sp, sp, #" + frame.str() + "\n  ret\n"
+			append(pieces, ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + arm64MapTupleSlotCallback(t, s) + ":\n" + mapSlotCleanup)
+		}
+	}
+	ret Join(pieces, "")
+}
+
+// x0 holds the field value. List callbacks receive the element word, whereas
+// maps already carry the slot callbacks registered by mapNew.
+fn arm64ReleaseCollection(t:SType, s:Arm64State) string
+{
+	if arm64SetType(t) { ret "  bl _mehfn.setRelease\n" }
+	if arm64MapType(t) { ret "  bl _mehfn.mapRelease\n" }
+	element = arm64ListElementFor(t, s)
+	if element.kind == TK.UInt and element.width == 8 { ret "  bl _mehfn.bytesRelease\n" }
+	callback = "  mov x1, #0\n"
+	if arm64StringType(element) { callback = "  adrp x1, _mehfn.strRelease@PAGE\n  add x1, x1, _mehfn.strRelease@PAGEOFF\n" }
+	else if arm64CollectionReleasable(element, s) or arm64ClassReleasable(element, s) or arm64InterfaceListElement(element, s) or arm64PlainStructType(element, s) or arm64ListTupleElement(element, s) or element.kind == TK.Chan
+	{
+		symbol = arm64CollectionCallback(element, s, false)
+		callback = "  adrp x1, " + symbol + "@PAGE\n  add x1, x1, " + symbol + "@PAGEOFF\n"
+	}
+	ret callback + "  bl _mehfn.listRelease\n"
+}
+
+fn arm64StoreCollectionField(n:Node, t:SType, s:Arm64State, offset:int64, depth:int64) string
+{
+	base = s.scratchBase * 8
+	assembly = arm64OwnCollection(n.parts[1], t, s, depth)
+	assembly += "  ldr x9, [sp, #" + base.str() + "]\n" + arm64TsanWriteFieldHook(8, offset, 1, s)
+	assembly += "  ldr x10, [x9, #" + offset.str() + "]\n  str x0, [x9, #" + offset.str() + "]\n"
+	if (s.currentSignature.ownership != "manual" or arm64ManualDeferCellField(n, s)) and arm64CollectionReleasable(t, s) { assembly += "  mov x0, x10\n" + arm64ReleaseCollection(t, s) }
+	ret assembly
+}
+
+// Borrowed parameter slots become owners only when assigned a replacement.
+// The runtime flag keeps untouched parameters out of overwrite/return cleanup.
+fn arm64ReleaseReference(t:SType, s:Arm64State) string
+{
+	if arm64StringType(t) { ret "  bl _mehfn.strRelease\n" }
+	if arm64PlainStructType(t, s) { ret arm64ReleaseStruct(t, s) }
+	if arm64ClassType(t, s) { ret arm64ReleaseClass(t, s) }
+	ret arm64ReleaseCollection(t, s)
+}
+
+fn arm64StoreReferenceSlot(s:Arm64State, slot:int64) string
+{
+	t = s.referenceSlots[slot]
+	if t != nil and t.kind == TK.Interface { ret arm64StoreInterfaceSlot(s, slot) }
+	offset = (slot * 8).str()
+	assembly = "  ldr x10, [sp, #" + offset + "]\n  str x0, [sp, #" + offset + "]\n"
+	flag, borrowed = s.borrowedReferenceSlots[slot]
+	done = ""
+	if borrowed
+	{
+		done = arm64Label(s)
+		assembly += "  ldr x11, [sp, #" + (flag * 8).str() + "]\n  mov x12, #1\n  str x12, [sp, #" + (flag * 8).str() + "]\n  cbz x11, " + done + "\n"
+	}
+	assembly += "  mov x0, x10\n" + arm64ReleaseReference(t, s)
+	if borrowed { assembly += done + ":\n" }
+	ret assembly + "  ldr x0, [sp, #" + offset + "]\n"
+}
+
+fn arm64MarkReferenceSlotOwned(s:Arm64State, slot:int64) string
+{
+	flag, borrowed = s.borrowedReferenceSlots[slot]
+	if !borrowed { ret "" }
+	ret "  mov x11, #1\n  str x11, [sp, #" + (flag * 8).str() + "]\n"
+}
+
+fn arm64ClearReferenceSlot(s:Arm64State, slot:int64) string
+{
+	if s.referenceSlots[slot] == nil { ret "" }
+	offset = (slot * 8).str()
+	assembly = ""
+	flag, borrowed = s.borrowedReferenceSlots[slot]
+	done = ""
+	if borrowed
+	{
+		done = arm64Label(s)
+		assembly += "  ldr x11, [sp, #" + (flag * 8).str() + "]\n  cbz x11, " + done + "\n  str xzr, [sp, #" + (flag * 8).str() + "]\n"
+	}
+	if arm64ManagedWideTuple(s.referenceSlots[slot], s) { assembly += arm64ClearWideTupleSlot(s.referenceSlots[slot], slot, s) }
+	else if arm64ManagedPairTuple(s.referenceSlots[slot], s)
+	{
+		assembly += "  ldr x0, [sp, #" + offset + "]\n  ldr x1, [sp, #" + ((slot + 1) * 8).str() + "]\n"
+		assembly += "  str xzr, [sp, #" + offset + "]\n  str xzr, [sp, #" + ((slot + 1) * 8).str() + "]\n" + arm64ReleasePairTuple(s.referenceSlots[slot], s)
+	}
+	else if s.referenceSlots[slot].kind == TK.Interface { assembly += arm64ClearInterfaceMatchSlot(s, slot) }
+	else { assembly += "  ldr x0, [sp, #" + offset + "]\n  str xzr, [sp, #" + offset + "]\n" + arm64ReleaseReference(s.referenceSlots[slot], s) }
+	if borrowed { assembly += done + ":\n" }
+	ret assembly
+}
+
+fn arm64ReleaseCollectionTemporary(n:Node, s:Arm64State) string
+{
+	if s.currentSignature != nil and s.currentSignature.ownership == "manual" { ret "" }
+	t = arm64ExprType(n, s)
+	if !arm64CollectionReleasable(t, s) or !arm64OwnedCollection(n, s) { ret "" }
+	ret arm64ReleaseCollection(t, s)
+}
+
+// Preserve both the collection and its length across temporary destruction.
+fn arm64CollectionLength(n:Node, s:Arm64State, depth:int64) string
+{
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	empty = arm64Label(s)
+	done = arm64Label(s)
+	assembly = arm64Expr(n, s, depth + 1) + "  str x0, [sp, #" + base.str() + "]\n"
+	if arm64SetType(arm64ExprType(n, s)) { assembly += "  bl _mehfn.setLen\n" }
+	else if arm64MapType(arm64ExprType(n, s)) { assembly += "  bl _mehfn.mapLen\n" }
+	else
+	{
+		assembly += "  cbz x0, " + empty + "\n"
+		if arm64ListTypeFor(arm64ExprType(n, s), s) and s.tsanUserFunction { assembly += "  add x13, x0, #8\n" + arm64TsanReadHook(8, "x13", s) + "  ldr x0, [x13]\n" }
+		else { assembly += "  ldr x0, [x0, #8]\n" }
+		assembly += "  b " + done + "\n" + empty + ":\n  mov x0, #0\n" + done + ":\n"
+	}
+	cleanup = arm64ReleaseCollectionTemporary(n, s)
+	if len(cleanup) > 0 { assembly += "  str x0, [sp, #" + (base + 8).str() + "]\n  ldr x0, [sp, #" + base.str() + "]\n" + cleanup + "  ldr x0, [sp, #" + (base + 8).str() + "]\n" }
+	ret assembly
+}
+
+// A nil list has the same zero capacity as an allocated empty list.
+fn arm64CollectionCapacity(n:Node, s:Arm64State, depth:int64) string
+{
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	empty = arm64Label(s)
+	done = arm64Label(s)
+	assembly = arm64Expr(n, s, depth + 1) + "  str x0, [sp, #" + base.str() + "]\n  cbz x0, " + empty + "\n"
+	if arm64ListTypeFor(arm64ExprType(n, s), s) and s.tsanUserFunction { assembly += "  add x13, x0, #16\n" + arm64TsanReadHook(8, "x13", s) + "  ldr x0, [x13]\n" }
+	else { assembly += "  ldr x0, [x0, #16]\n" }
+	assembly += "  b " + done + "\n" + empty + ":\n  mov x0, #0\n" + done + ":\n"
+	cleanup = arm64ReleaseCollectionTemporary(n, s)
+	if len(cleanup) > 0 { assembly += "  str x0, [sp, #" + (base + 8).str() + "]\n  ldr x0, [sp, #" + base.str() + "]\n" + cleanup + "  ldr x0, [sp, #" + (base + 8).str() + "]\n" }
+	ret assembly
+}
+
+fn arm64FreeCollection(n:Node, s:Arm64State, depth:int64) string
+{
+	t = arm64ExprType(n.parts[0], s)
+	if !arm64MapType(t) and !arm64CollectionReleasable(t, s)
+	{
+		s.error = "Darwin/arm64 direct backend cannot free collection '" + t.name + "' at " + s.sourcePath + ":" + s.sourceLine.str()
+		ret ""
+	}
+	assembly = arm64Expr(n.parts[0], s, depth + 1) + arm64ReleaseCollection(t, s)
+	if n.parts[0].kind == N.Name and s.localTypes[n.parts[0].text] != nil
+	{
+		slot = arm64Slot(s, n.parts[0].text)
+		assembly += "  str xzr, [sp, #" + (slot * 8).str() + "]\n"
+		flag, borrowed = s.borrowedReferenceSlots[slot]
+		if borrowed { assembly += "  str xzr, [sp, #" + (flag * 8).str() + "]\n" }
+	}
+	ret assembly
+}

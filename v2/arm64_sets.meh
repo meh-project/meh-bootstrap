@@ -1,0 +1,123 @@
+@mod mehc
+@dot compiler
+
+fn arm64SetType(t:SType) bool
+{
+	ret t != nil and t.kind == TK.Set and HasPrefix(t.name, "set:")
+}
+
+fn arm64SetElement(t:SType, s:Arm64State) SType
+{
+	if !arm64SetType(t) { ret new SType(TK.Invalid, 0, "") }
+	ret arm64DeclaredType(Substring(t.name, 4, len(t.name) - 4), s)
+}
+
+fn arm64SetSupported(t:SType, s:Arm64State) bool
+{
+	element = arm64SetElement(t, s)
+	ret arm64ValueType(element) or arm64ScalarFloatType(element) or arm64StringType(element)
+}
+
+fn arm64SetLiteralType(n:Node, s:Arm64State) SType
+{
+	element = new SType(TK.Int, 64, "")
+	if len(n.parts) > 0 { element = arm64ExprType(n.parts[0], s) }
+	ret new SType(TK.Set, 0, "set:" + arm64TypeKey(element))
+}
+
+fn arm64SetLiteral(n:Node, s:Arm64State, depth:int64) string
+{
+	t = arm64SetLiteralType(n, s)
+	element = arm64SetElement(t, s)
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = arm64SetNew(t, s) + "  str x0, [sp, #" + base.str() + "]\n"
+	for value = n.parts
+	{
+		if !arm64CanPassArgument(element, value, s) { s.error = "Darwin/arm64 direct backend requires matching set literal elements at " + s.sourcePath + ":" + s.sourceLine.str(); ret "" }
+		assembly += arm64Expr(value, s, depth + 1) + arm64Normalise(element) + arm64OwnString(value, element, s, depth + 1)
+		if arm64ScalarFloatType(element) { assembly += arm64ConvertResult(element, arm64ExprType(value, s)) }
+		register = "x0"
+		if arm64ScalarFloatType(element) { register = "d0" }
+		assembly += "  str " + register + ", [sp, #" + (base + 8).str() + "]\n  ldr x0, [sp, #" + base.str() + "]\n" + arm64StackAddress("x1", base + 8) + "  bl _mehfn.setAdd\n"
+	}
+	ret assembly + "  ldr x0, [sp, #" + base.str() + "]\n"
+}
+
+fn arm64SetNew(t:SType, s:Arm64State) string
+{
+	if !arm64SetSupported(t, s) { s.error = "Darwin/arm64 direct backend requires integer, boolean, float32/float64 or string set elements at " + s.sourcePath + ":" + s.sourceLine.str(); ret "" }
+	element = arm64SetElement(t, s)
+	assembly = arm64PutInt(arm64StorageSize(element, s)) + "  mov x1, #0\n  mov x2, #0\n"
+	if element.kind == TK.Str { assembly += "  mov x1, #1\n" }
+	if arm64StringType(element)
+	{
+		symbol = arm64CollectionCallback(element, s, true)
+		assembly += "  adrp x2, " + symbol + "@PAGE\n  add x2, x2, " + symbol + "@PAGEOFF\n"
+	}
+	ret assembly + "  bl _mehfn.setNew\n"
+}
+
+fn arm64SetCall(n:Node, s:Arm64State, depth:int64) string
+{
+	if n.text == "len" { ret arm64CollectionLength(n.parts[0], s, depth) }
+	t = arm64ExprType(n.parts[0], s)
+	element = arm64SetElement(t, s)
+	if !arm64SetSupported(t, s) or len(n.extra) != 1 or !arm64CanPassArgument(element, n.extra[0], s)
+	{
+		s.error = "Darwin/arm64 direct backend requires a compatible single-word set argument at " + s.sourcePath + ":" + s.sourceLine.str()
+		ret ""
+	}
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = arm64Expr(n.parts[0], s, depth + 1) + "  str x0, [sp, #" + base.str() + "]\n"
+	assembly += arm64Expr(n.extra[0], s, depth + 1) + arm64Normalise(element)
+	if arm64ScalarFloatType(element) { assembly += arm64ConvertResult(element, arm64ExprType(n.extra[0], s)) }
+	if n.text == "add" { assembly += arm64OwnString(n.extra[0], element, s, depth + 1) }
+	register = "x0"
+	if arm64ScalarFloatType(element) { register = "d0" }
+	assembly += "  str " + register + ", [sp, #" + (base + 8).str() + "]\n  ldr x0, [sp, #" + base.str() + "]\n" + arm64StackAddress("x1", base + 8)
+	symbol = "_mehfn.setAdd"
+	if n.text == "contains" { symbol = "_mehfn.setHas" }
+	else if n.text == "delete" { symbol = "_mehfn.setDelete" }
+	assembly += "  bl " + symbol + "\n  str x0, [sp, #" + (base + 16).str() + "]\n"
+	if n.text != "add" and arm64StringType(element) and arm64OwnedString(n.extra[0], s)
+	{
+		assembly += "  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.strRelease\n"
+	}
+	cleanup = arm64ReleaseCollectionTemporary(n.parts[0], s)
+	if len(cleanup) > 0 { assembly += "  ldr x0, [sp, #" + base.str() + "]\n" + cleanup }
+	assembly += "  ldr x0, [sp, #" + (base + 16).str() + "]\n"
+	if n.text == "contains" { assembly += "  cmp x0, #0\n  cset x0, ne\n" }
+	ret assembly
+}
+
+fn arm64EmitSetIteration(n:Node, s:Arm64State, epilogue:string)
+{
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	t = arm64ExprType(n.parts[0].parts[0], s)
+	element = arm64SetElement(t, s)
+	assembly = arm64Expr(n.parts[0].parts[0], s, 1) + arm64OwnCollection(n.parts[0].parts[0], t, s, 1)
+	scope = s.blockScopes[n.text2]
+	if scope == nil { s.error = "Darwin/arm64 direct backend is missing set loop locals at " + s.sourcePath + ":" + n.line.str(); ret }
+	s.locals = scope.locals
+	s.localTypes = scope.types
+	setSlot = arm64Slot(s, n.text2) * 8
+	cursorSlot = arm64Slot(s, n.text2 + ".index") * 8
+	valueSlot = arm64Slot(s, n.parts[0].text) * 8
+	startLabel = arm64Label(s)
+	endLabel = arm64Label(s)
+	s.out += assembly + arm64StoreStringSlot(s, setSlot / 8)
+	s.out += "  str xzr, [sp, #" + cursorSlot.str() + "]\n" + startLabel + ":\n"
+	s.out += arm64ClearStringSlot(s, valueSlot / 8) + "  str xzr, [sp, #" + valueSlot.str() + "]\n  ldr x0, [sp, #" + setSlot.str() + "]\n"
+	s.out += arm64StackAddress("x1", cursorSlot) + arm64StackAddress("x2", valueSlot) + "  bl _mehfn.setIter\n  cbz x0, " + endLabel + "\n"
+	if !arm64ScalarFloatType(element)
+	{
+		s.out += "  ldr x0, [sp, #" + valueSlot.str() + "]\n" + arm64Normalise(element)
+		if arm64StringType(element) { s.out += arm64RetainString(s, 1) }
+		s.out += "  str x0, [sp, #" + valueSlot.str() + "]\n"
+	}
+	arm64EmitCollectionLoopBody(n, scope, parentLocals, setSlot / 8, s, epilogue, endLabel, startLabel)
+	s.out += "  b " + startLabel + "\n" + endLabel + ":\n" + arm64ClearStringSlot(s, setSlot / 8)
+	s.locals = parentLocals
+	s.localTypes = parentTypes
+}

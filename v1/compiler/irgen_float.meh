@@ -1,0 +1,49 @@
+@mod compiler
+
+// llvmFloat normalises a float literal's source text into a form LLVM's
+// like "1e3" (no dot) or ".5" (leading dot) is not a valid LLVM double
+// literal; "1.5e3" and "5.0" are.
+fn llvmFloat(text:string) string
+{
+	bs = strbytes(text)
+	n = len(bs)
+	exp = -1
+	for i = 0; i < n; i += 1
+	{
+		if bs[i] == 101 or bs[i] == 69
+		{
+			exp = i
+			break
+		}
+	}
+	mant = text
+	expPart = ""
+	if exp >= 0
+	{
+		mant = str(bs, 0, exp)
+		expPart = str(bs, exp, n - exp)
+	}
+	mb = strbytes(mant)
+	hasDot = false
+	for i = 0; i < len(mb); i += 1
+	{
+		if mb[i] == 46
+		{
+			hasDot = true
+			break
+		}
+	}
+	if !hasDot
+	{
+		ret mant + ".0" + expPart
+	}
+	if mb[0] == 46
+	{
+		ret "0" + mant + expPart
+	}
+	if len(mb) > 1 and mb[0] == 45 and mb[1] == 46
+	{
+		ret "-0" + str(mb, 1, len(mb) - 1) + expPart
+	}
+	ret mant + expPart
+}

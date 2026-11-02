@@ -1,0 +1,112 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64AssignmentValueRegister(t:SType) arm64.Register
+{
+	if arm64ScalarFloatType(t) { ret arm64.SIMD(0, 64) }
+	ret arm64.GPR(0, 64)
+}
+
+fn arm64EmitTuplePairAssignment(n:Node, s:Arm64State)
+{
+	if !arm64TuplePairMultiAssign(n, s) { ret }
+	base = s.scratchBase * 8
+	valueType = arm64ExprType(n.parts[0], s)
+	manualMove = arm64ManualOwnedTupleLocal(n.parts[0], s)
+	borrowedSource = arm64ManualBorrowedPairParameter(n.parts[0], s)
+	code = arm64CodeJoin([arm64ExpressionCode(n.parts[0], s, 1), arm64OwnPairTupleCode(n.parts[0], valueType, s)])
+	arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s), arm64RawValueCode(8, true, arm64.GPR(1, 64), arm64.SP(64), base + 8, s)]))
+	for i = 0; i < 2; i += 1
+	{
+		name = n.extra[i].text
+		if name == "_"
+		{
+			element = arm64ResolvedPairTupleElement(valueType, i, s)
+			if !borrowedSource and arm64ManagedTupleLane(element, s) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + i * 8, s), arm64ReleaseReferenceCode(element, s)])) }
+			continue
+		}
+		t = s.localTypes[name]
+		if t == nil { t = s.globalTypes[name] }
+		element = arm64ResolvedPairTupleElement(valueType, i, s)
+		if borrowedSource and arm64ManagedTupleLane(element, s) and s.localTypes[name] == nil
+		{
+			s.error = "Darwin/arm64 direct backend does not support escaping borrowed managed tuple parameters to globals at " + s.sourcePath + ":" + arm64TupleSourceLine(n.parts[0], s).str()
+			ret
+		}
+		valid = t != nil and arm64ResultAssignable(t, element, s)
+		if t == nil or !valid
+		{
+			s.error = "Darwin/arm64 direct backend requires compatible tuple destinations at " + s.sourcePath + ":" + n.line.str()
+			ret
+		}
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64AssignmentValueRegister(element), arm64.SP(64), base + i * 8, s), arm64NormaliseCode(t), arm64ConvertResultCode(t, element)]))
+		if s.localTypes[name] != nil
+		{
+			if borrowedSource and arm64ManagedTupleLane(element, s) { s.manualBorrowedTupleLanes[name] = true }
+			if arm64ScalarFloatType(t) { arm64CodeAppend(code, arm64FloatLocalStoreCode(name, arm64Slot(s, name), s)) }
+			else if arm64StringType(t) { arm64CodeAppend(code, arm64StoreStringSlotCode(s, arm64Slot(s, name))) }
+			else if s.referenceSlots[arm64Slot(s, name)] != nil { arm64CodeAppend(code, arm64StoreReferenceSlotCode(s, arm64Slot(s, name))) }
+			else { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), arm64Slot(s, name) * 8, s)) }
+		}
+		else { key = arm64GlobalKey(n.extra[i], s); arm64CodeAppend(code, arm64StoreOwnedGlobalCode(key, t, s)); s.usedGlobals[key] = true }
+	}
+	if manualMove
+	{
+		sourceSlot = arm64Slot(s, n.parts[0].text)
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), sourceSlot * 8, s), arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), (sourceSlot + 1) * 8, s)]))
+	}
+	arm64AppendCode(s, code)
+}
+
+// Evaluate and acquire every right-hand value before replacing any target.
+fn arm64EmitValueAssignment(n:Node, values:[]Node, s:Arm64State)
+{
+	if arm64TuplePairMultiAssign(n, s) { arm64EmitTuplePairAssignment(n, s); ret }
+	if len(values) != len(n.extra) { s.error = "Darwin/arm64 direct backend requires matching multi-assignment values at " + s.sourcePath + ":" + n.line.str(); ret }
+	base = s.scratchBase * 8
+	code = new Arm64Code
+	types = new([]SType)
+	for i = 0; i < len(values); i += 1
+	{
+		name = n.extra[i].text
+		t = s.localTypes[name]
+		if name == "_"
+		{
+			append(types, arm64ExprType(values[i], s))
+			if values[i].kind == N.Call or values[i].kind == N.MemberCall or values[i].kind == N.CallIndirect { arm64CodeAppend(code, arm64DiscardCallCode(values[i], s)) }
+			else { arm64CodeAppend(code, arm64CodeJoin([arm64ExpressionCode(values[i], s, 1), arm64ReleaseStringTemporaryCode(values[i], s), arm64ReleaseCollectionTemporaryCode(values[i], s), arm64ReleaseClassTemporaryCode(values[i], s)])) }
+			if len(s.error) > 0 { ret }
+			continue
+		}
+		if t == nil { t = s.globalTypes[name] }
+		if !arm64LocalValueType(t, s) or arm64ABIWords(t) != 1
+		{
+			s.error = "Darwin/arm64 direct backend requires single-word values in ordinary multi-assignment to '" + name + "' of type '" + arm64TypeKey(t) + "' at " + s.sourcePath + ":" + n.line.str()
+			ret
+		}
+		if name != "_" and s.localTypes[name] == nil and !arm64GlobalValueType(t, s) { s.error = arm64GlobalDiagnostic(name, s); ret }
+		if !arm64CanAssign(t, values[i], s)
+		{
+			s.error = "incompatible multi-assignment value for '" + name + "' at " + s.sourcePath + ":" + n.line.str() + " in Darwin/arm64 direct backend"
+			ret
+		}
+		append(types, t)
+		arm64CodeAppend(code, arm64StoreCallArgumentCode(values[i], t, s, 1, base + i * 8))
+		if arm64StringType(t) or arm64CollectionType(t) or arm64ClassType(t, s) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + i * 8, s), arm64OwnStringCode(values[i], t, s, 1), arm64OwnCollectionCode(values[i], t, s, 1), arm64OwnClassCode(values[i], t, s, 1)])) }
+		if arm64PlainStructType(t, s) { arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + i * 8, s), arm64OwnStructCode(values[i], t, s, 1), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + i * 8, s)])) }
+		if len(s.error) > 0 { ret }
+	}
+	for i = 0; i < len(values); i += 1
+	{
+		name = n.extra[i].text
+		if name == "_" { continue }
+		t = types[i]
+		register = arm64AssignmentValueRegister(t)
+		arm64CodeAppend(code, arm64RawValueCode(8, false, register, arm64.SP(64), base + i * 8, s))
+		if s.localTypes[name] != nil and (arm64StringType(t) or arm64CollectionType(t) or arm64ClassType(t, s) or arm64PlainStructType(t, s)) { arm64CodeAppend(code, arm64StoreStringSlotCode(s, arm64Slot(s, name))) }
+		else if s.localTypes[name] != nil { arm64CodeAppend(code, arm64RawValueCode(8, true, register, arm64.SP(64), arm64Slot(s, name) * 8, s)) }
+		else { arm64CodeAppend(code, arm64StoreOwnedGlobalCode(name, t, s)); s.usedGlobals[name] = true }
+	}
+	arm64AppendCode(s, code)
+}

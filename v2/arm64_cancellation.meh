@@ -1,0 +1,121 @@
+@mod mehc
+@dot compiler
+
+// Reuse the direct backend's ordinary cleanup inventory. Borrowed parameters
+// keep their existing ownership flags; zeroed scope slots are safe to revisit.
+fn arm64PrepareCancellationFrame(sig:FnSig, s:Arm64State)
+{
+	s.cancellationFrameSlot = -1
+	s.cancellationSlots = new([]int64)
+	if !s.usesCoroutines or sig.module == "runtime" or sig.ownership == "manual" { ret }
+	for slot = 0; slot < s.localCount; slot += 1
+	{
+		if s.stringSlots[slot] or s.referenceSlots[slot] != nil { append(s.cancellationSlots, slot) }
+	}
+	if len(s.cancellationSlots) == 0 { ret }
+	s.cancellationFrameSlot = s.localCount
+	s.localCount += 1 + len(s.cancellationSlots) * 3
+}
+
+fn arm64CancellationSlotCallback(t:SType, s:Arm64State) string
+{
+	if t.kind == TK.Interface
+	{
+		s.usesInterfaceChannels = true
+		ret "_meh.channel.release_interface"
+	}
+	if t.kind != TK.Tuple { ret arm64CollectionCallback(t, s, true) }
+	// Tuple locals support nested lanes beyond the channel/map callback ABI.
+	// Copy them into this callback's ordinary stack before releasing leaves.
+	name = "Lmeh_cancel_tuple." + s.nextLabel.str()
+	s.nextLabel += 1
+	words = arm64ABIWords(t)
+	frame = (words + 3) / 2 * 16
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + name + ":\n" + arm64CoroutineStackCheck(frame, s) + arm64StackAdjust(frame, true)
+	assembly += "  str x29, [sp, #" + (frame - 16).str() + "]\n  str x30, [sp, #" + (frame - 8).str() + "]\n" + arm64StackAddress("x29", frame - 16)
+	assembly += "  mov x9, x0\n"
+	for word = 0; word < words; word += 1
+	{
+		assembly += "  ldr x10, [x9, #" + (word * 8).str() + "]\n  str x10, [sp, #" + (word * 8).str() + "]\n"
+	}
+	assembly += arm64ReleaseTupleSlot(t, 0, s)
+	assembly += "  ldr x29, [sp, #" + (frame - 16).str() + "]\n  ldr x30, [sp, #" + (frame - 8).str() + "]\n" + arm64StackAdjust(frame, false) + "  ret\n"
+	append(s.coroutineWrappers, assembly)
+	ret name
+}
+
+fn arm64RegisterCancellationFrame(s:Arm64State) string
+{
+	if s.cancellationFrameSlot < 0 { ret "" }
+	types = new([]SType)
+	flags = new([]int64)
+	for slot = s.cancellationSlots
+	{
+		t = s.referenceSlots[slot]
+		if t == nil { t = new SType(TK.Str, 0, "") }
+		append(types, t)
+		flag, borrowed = s.borrowedReferenceSlots[slot]
+		if !borrowed { flag = -1 }
+		append(flags, flag)
+	}
+	ret arm64CancellationTable(s.cancellationFrameSlot * 8, s.cancellationSlots, types, flags, s.frameSize, s)
+}
+
+fn arm64CancellationTable(base:int64, slots:[]int64, types:[]SType, flags:[]int64, frame:int64, s:Arm64State) string
+{
+	assembly = arm64PutInt(len(slots)) + "  str x0, [sp, #" + base.str() + "]\n"
+	for index, slot = slots
+	{
+		t = types[index]
+		callback = arm64CancellationSlotCallback(t, s)
+		entry = base + 8 + index * 24
+		assembly += arm64PutInt(slot * 8 - base) + "  str x0, [sp, #" + entry.str() + "]\n"
+		assembly += "  adrp x0, " + callback + "@PAGE\n  add x0, x0, " + callback + "@PAGEOFF\n  str x0, [sp, #" + (entry + 8).str() + "]\n"
+		flagOffset = int64(0)
+		if flags[index] >= 0 { flagOffset = flags[index] * 8 - base }
+		assembly += arm64PutInt(flagOffset) + "  str x0, [sp, #" + (entry + 16).str() + "]\n"
+	}
+	assembly += arm64PutInt(base - (frame - 16))
+	assembly += "  adrp x1, _mehfn.coroFrameRelease@PAGE\n  add x1, x1, _mehfn.coroFrameRelease@PAGEOFF\n  bl _mehfn.coroFrameRegister\n"
+	ret assembly
+}
+
+fn arm64ForgetCancellationFrame(s:Arm64State) string
+{
+	if s.cancellationFrameSlot < 0 { ret "" }
+	ret arm64PutInt(s.cancellationFrameSlot * 8 - (s.frameSize - 16)) + "  bl _mehfn.coroFrameForget\n"
+}
+
+fn arm64RegisterBorrowedArgumentTemporaries(arguments:[]Node, sig:FnSig, s:Arm64State, depth:int64, prefixWords:int64) string
+{
+	if s.cancellationTemporaryStride == 0 { ret "" }
+	owners = arm64BorrowedArgumentOwners(arguments, sig, s, depth, prefixWords)
+	if len(owners.offsets) == 0 { ret "" }
+	slots = new([]int64)
+	flags = new([]int64)
+	base = (s.cancellationTemporaryBase + depth * s.cancellationTemporaryStride) * 8
+	assembly = ""
+	for index, offset = owners.offsets
+	{
+		append(slots, offset / 8)
+		flag = base / 8 + 1 + len(owners.offsets) * 3 + index
+		append(flags, flag)
+		assembly += "  str xzr, [sp, #" + (flag * 8).str() + "]\n"
+	}
+	ret assembly + arm64CancellationTable(base, slots, owners.types, flags, s.frameSize, s)
+}
+
+// Later argument expressions may park before the callee receives anything.
+// Activate each owner as soon as its argument has acquired a stable slot.
+fn arm64ActivateBorrowedArgumentTemporary(arguments:[]Node, sig:FnSig, s:Arm64State, depth:int64, prefixWords:int64, offset:int64) string
+{
+	if s.cancellationTemporaryStride == 0 { ret "" }
+	owners = arm64BorrowedArgumentOwners(arguments, sig, s, depth, prefixWords)
+	for index, ownedOffset = owners.offsets
+	{
+		if offset != ownedOffset { continue }
+		flag = s.cancellationTemporaryBase + depth * s.cancellationTemporaryStride + 1 + len(owners.offsets) * 3 + index
+		ret "  mov x9, #1\n  str x9, [sp, #" + (flag * 8).str() + "]\n"
+	}
+	ret ""
+}

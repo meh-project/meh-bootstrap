@@ -1,0 +1,101 @@
+@mod os
+
+fn osStatMetadata(path:string) int64, int64, int64, error
+{
+	data = rawAlloc(256)
+	result = syscall(SyscallStatx, uint(AtFdcwd), syscallStringData(path), 0, uint(StatxBasicStats), data, 0)
+	if result < 0
+	{
+		e = syscallError(result)
+		rawFree(data)
+		ret 0, 0, 0, e
+	}
+	mode = rawLoad32(data, StatxModeOffset) % 65536
+	size = rawLoad64(data, StatxSizeOffset)
+	mtime = rawLoad64(data, StatxMtimeOffset)
+	rawFree(data)
+	ret size, mtime, mode, nil
+}
+
+fn osStatIdentity(path:string) int64, int64, int64, error
+{
+	data = rawAlloc(256)
+	result = syscall(SyscallStatx, uint(AtFdcwd), syscallStringData(path), 0, uint(StatxBasicStats), data, 0)
+	if result < 0
+	{
+		errno = -result
+		rawFree(data)
+		ret 0, 0, errno, syscallError(result)
+	}
+	device = int(rawLoad32(data, 136)) * 4294967296 + int(rawLoad32(data, 140))
+	inode = rawLoad64(data, 32)
+	rawFree(data)
+	ret device, inode, 0, nil
+}
+
+fn osReadDirectory(path:string) []string, error
+{
+	fd, e = OpenFd(path, "r", 0)
+	if e != nil
+	{
+			ret new([]string), e
+	}
+	buffer = rawAlloc(8192)
+	names = new([]string)
+	for
+	{
+		count = syscall(SyscallGetdents64, uint(fd), buffer, 8192, 0, 0, 0)
+		if count < 0
+		{
+			Close(fd)
+			rawFree(buffer)
+			ret new([]string), syscallError(count)
+		}
+		if count == 0
+		{
+			break
+		}
+		offset = 0
+		for offset < count
+		{
+			record = rawLoad32(buffer, offset + 16) % 65536
+			if record < 19 or offset + record > count
+			{
+				Close(fd)
+				rawFree(buffer)
+				ret new([]string), error("invalid linux directory entry")
+			}
+			nameLength = 0
+			for
+			{
+				if nameLength >= record - 19 or rawLoad8(buffer, offset + 19 + nameLength) == 0
+				{
+					break
+				}
+				nameLength += 1
+			}
+			if nameLength > 0
+			{
+				nameBytes = bytes(nameLength)
+				nameItems = rawLoadPtr(rawAddr(nameBytes), 24)
+				for j = 0; j < nameLength; j += 1
+				{
+					rawStore8(nameItems, j, rawLoad8(buffer, offset + 19 + j))
+				}
+				name = str(nameBytes, 0, nameLength)
+				if name != "." and name != ".."
+				{
+					append(names, name)
+				}
+			}
+			offset += record
+		}
+	}
+	ce = Close(fd)
+	rawFree(buffer)
+	if ce != nil
+	{
+		ret new([]string), ce
+	}
+	ret names, nil
+}

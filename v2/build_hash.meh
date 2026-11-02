@@ -1,0 +1,40 @@
+@mod mehc
+
+// hashStrAppend continues the existing 32-bit string hash across a chunk.
+fn hashStrAppend(h:int64, value:string) int64
+{
+	bs = strbytes(value)
+	for i = 0; i < len(bs); i += 1
+	{
+		h = h * 33 + int(bs[i])
+		h = h - (h / 4294967296) * 4294967296
+		if h < 0 { h += 4294967296 }
+	}
+	ret h
+}
+
+// hashStrFinish retains the existing eight-digit lowercase cache-key format.
+fn hashStrFinish(h:int64) string
+{
+	hb = strbytes("0123456789abcdef")
+	out = ""
+	for i = 0; i < 8; i += 1
+	{
+		b = h - (h / 16) * 16
+		out = str(hb, b, 1) + out
+		h = h / 16
+	}
+	ret out
+}
+
+fn hashStr(s:string) string
+{
+	ret hashStrFinish(hashStrAppend(5381, s))
+}
+
+// Hash exactly cacheField(value)'s length prefix and bytes without building it.
+fn cacheHashField(h:int64, value:string) int64
+{
+	h = hashStrAppend(h, len(value).str() + ":")
+	ret hashStrAppend(h, value)
+}

@@ -1,0 +1,16 @@
+@mod mehc
+@dot compiler
+
+// A nil comparison consumes owned operands after saving its boolean result.
+fn arm64CleanupNilOperand(n:Node, s:Arm64State, valueOffset:int64, itabOffset:int64, resultOffset:int64) string
+{
+	cleanup = arm64ReleaseCollectionTemporary(n, s)
+	if len(cleanup) == 0 { cleanup = arm64ReleaseClassTemporary(n, s) }
+	if len(cleanup) == 0 { cleanup = arm64ReleaseStringTemporary(n, s) }
+	interfaceType = arm64InterfaceReferenceType(arm64ExprType(n, s), s)
+	if interfaceType { cleanup = arm64ReleaseInterfaceTemporary(n, s) }
+	if len(cleanup) == 0 { ret "" }
+	assembly = "  str x0, [sp, #" + resultOffset.str() + "]\n  ldr x0, [sp, #" + valueOffset.str() + "]\n"
+	if interfaceType { assembly += "  ldr x1, [sp, #" + itabOffset.str() + "]\n" }
+	ret assembly + cleanup + "  ldr x0, [sp, #" + resultOffset.str() + "]\n"
+}

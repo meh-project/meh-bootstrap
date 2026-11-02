@@ -1,0 +1,92 @@
+@mod mehc
+@dot compiler
+@dot strings
+
+fn arm64TupleCaptureClass(name:string) bool
+{
+	ret HasPrefix(name, "__closure") or Contains(name, ".__closure")
+}
+
+fn arm64CaptureTupleType(t:SType, s:Arm64State) bool
+{
+	ret t != nil and t.kind == TK.Tuple and (arm64SupportedPairTuple(t, s) or arm64ScalarTupleLayout(t) and arm64WideTupleWords(t) > 0 or arm64ManagedWideTuple(t, s))
+}
+
+// Release managed lanes from a tuple stored inline in a heap object. The
+// object's address stays rooted in objectSlot while lane destructors run.
+fn arm64ReleaseTupleObjectField(t:SType, objectSlot:int64, fieldOffset:int64, s:Arm64State) string
+{
+	assembly = ""
+	for index = 0; index < arm64TupleLaneCount(t); index += 1
+	{
+		element = arm64TupleElement(t, index, s)
+		offset = fieldOffset + arm64TupleLaneOffset(t, index) * 8
+		if element.kind == TK.Tuple { assembly += arm64ReleaseTupleObjectField(element, objectSlot, offset, s); continue }
+		if element.kind == TK.Interface
+		{
+			assembly += "  ldr x9, [sp, #" + objectSlot.str() + "]\n  ldr x0, [x9, #" + offset.str() + "]\n  ldr x1, [x9, #" + (offset + 8).str() + "]\n" + arm64ReleaseInterfaceMatch(s)
+			continue
+		}
+		if arm64ManagedTupleLane(element, s)
+		{
+			assembly += "  ldr x9, [sp, #" + objectSlot.str() + "]\n  ldr x0, [x9, #" + offset.str() + "]\n" + arm64ReleaseReference(element, s)
+		}
+	}
+	ret assembly
+}
+
+// Synthetic capture fields borrow their closure's inline tuple storage. The
+// ordinary assignment, argument and return paths secure managed copies.
+fn arm64TupleFieldValue(n:Node, t:SType, offset:int64, s:Arm64State, depth:int64) string
+{
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = arm64Expr(n.parts[0], s, depth + 1) + "  str x0, [sp, #" + base.str() + "]\n"
+	for word = 0; word < arm64ABIWords(t); word += 1 { assembly += arm64TsanReadSavedFieldHook(8, offset + word * 8, base, s) }
+	assembly += "  ldr x9, [sp, #" + base.str() + "]\n"
+	if arm64WideTupleWords(t) > 0
+	{
+		if offset <= 4095 { ret assembly + "  add x0, x9, #" + offset.str() + "\n" }
+		ret assembly + arm64PutIntRegister(offset, "x10") + "  add x0, x9, x10\n"
+	}
+	ret assembly + "  ldr x0, [x9, #" + offset.str() + "]\n  ldr x1, [x9, #" + (offset + 8).str() + "]\n"
+}
+
+// The statement emitter roots the receiver at scratch depth zero. Acquire
+// the replacement before releasing its old lanes so self-assignment is safe.
+fn arm64StoreTupleField(n:Node, t:SType, offset:int64, s:Arm64State, depth:int64) string
+{
+	base = s.scratchBase * 8
+	if arm64ManagedWideTuple(t, s)
+	{
+		assembly = arm64StoreCallArgument(n.parts[1], t, s, depth, base + 8)
+		assembly += arm64OwnWideTupleSlot(n.parts[1], t, base + 8, depth + 1, s)
+		assembly += arm64ReleaseTupleObjectField(t, base, offset, s)
+		for word = 0; word < arm64ABIWords(t); word += 1
+		{
+			fieldOffset = offset + word * 8
+			valueOffset = base + 8 + word * 8
+			assembly += "  ldr x9, [sp, #" + base.str() + "]\n  ldr x0, [sp, #" + valueOffset.str() + "]\n"
+			assembly += arm64TsanWriteFieldHook(8, fieldOffset, 1, s)
+			assembly += "  ldr x9, [sp, #" + base.str() + "]\n  ldr x10, [sp, #" + valueOffset.str() + "]\n  str x10, [x9, #" + fieldOffset.str() + "]\n"
+		}
+		ret assembly
+	}
+	assembly = arm64Expr(n.parts[1], s, depth)
+	if arm64WideTupleWords(t) > 0
+	{
+		assembly += "  mov x11, x0\n  ldr x9, [sp, #" + base.str() + "]\n"
+		for word = 0; word < arm64ABIWords(t); word += 1
+		{
+			assembly += "  ldr x0, [x11, #" + (word * 8).str() + "]\n"
+			assembly += arm64TsanWriteFieldHook(8, offset + word * 8, 1, s)
+			assembly += "  str x0, [x9, #" + (offset + word * 8).str() + "]\n"
+		}
+		ret assembly
+	}
+	assembly += arm64OwnPairTuple(n.parts[1], t, s) + "  ldr x9, [sp, #" + base.str() + "]\n"
+	assembly += arm64TsanWriteFieldHook(16, offset, 2, s)
+	assembly += "  ldr x10, [x9, #" + offset.str() + "]\n  ldr x11, [x9, #" + (offset + 8).str() + "]\n"
+	assembly += "  str x0, [x9, #" + offset.str() + "]\n  str x1, [x9, #" + (offset + 8).str() + "]\n"
+	if arm64ManagedPairTuple(t, s) { assembly += "  mov x0, x10\n  mov x1, x11\n" + arm64ReleasePairTuple(t, s) }
+	ret assembly
+}

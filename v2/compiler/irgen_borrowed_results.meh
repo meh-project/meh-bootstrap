@@ -1,0 +1,39 @@
+@mod compiler
+@dot syntax
+
+extend class IrGen
+{
+	// Tuple assignments own independent records and managed references. Acquire
+	// borrowed fields before temporary arguments or earlier assignment destinations can release them.
+	fn ownBorrowedResultTuple(value:ExprValue, sig:FnSig) ExprValue
+	{
+		// A manual caller keeps borrowed results as aliases. Secure them only
+		// when a temporary source is released before the caller can use it.
+		if self.currentOwnership == "manual" and !value.owned { ret value }
+		if sig == nil or len(sig.resultNames) < 2 { ret value }
+		aggregateType = self.fnResultType(sig)
+		for i = 0; i < len(sig.resultNames); i += 1
+		{
+			if len(IrBorrowResultSourceAt(sig, i)) == 0 { continue }
+			t = self.typeFromTypeName(sig.resultNames[i])
+			if !self.isManaged(t) { continue }
+			field = self.temp()
+			self.emit("  " + field + " = extractvalue " + aggregateType + " " + value.value + ", " + i.str())
+			if !self.isValueStruct(t) and !self.isManagedTuple(t)
+			{
+				self.emitManagedRetain(field, t)
+				// Match scopes can consume these acquired field references.
+				value.owned = true
+				continue
+			}
+			copy = ""
+			if self.isManagedTuple(t) { copy = self.secureManagedTuple(field, t) }
+			else { copy = self.copyStructValue(field, t.name) }
+			aggregate = self.temp()
+			self.emit("  " + aggregate + " = insertvalue " + aggregateType + " " + value.value + ", " + self.llvmType(t) + " " + copy + ", " + i.str())
+			value.value = aggregate
+			value.owned = true
+		}
+		ret value
+	}
+}

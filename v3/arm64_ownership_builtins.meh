@@ -1,0 +1,14 @@
+@mod mehc
+@dot compiler
+
+fn arm64OwnershipBuiltin(n:Node) bool
+{
+	ret n.kind == N.Call and len(n.parts) == 1 and (n.text == "take" or n.text == "move" or n.text == "share")
+}
+
+// Ownership builtins produce an owner without an ordinary call signature.
+// Clear consumed storage so its scope cleanup cannot release the transferred value.
+fn arm64OwnershipValue(n:Node, s:Arm64State, depth:int64) string
+{
+	ret arm64CodeText(arm64OwnershipValueCode(n, s, depth))
+}

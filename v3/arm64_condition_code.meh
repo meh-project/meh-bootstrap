@@ -1,0 +1,58 @@
+@mod mehc
+@dot compiler
+@inc arm64
+@inc arm64obj
+
+fn arm64ConditionalTargetCode(condition:int64, label:string) Arm64Code
+{
+	branch = new arm64.Instruction; branch.opcode = arm64.BCond; branch.condition = condition
+	ret arm64CodeItems([arm64obj.Instruction(branch, new arm64obj.Expression(label, 0))])
+}
+
+fn arm64TruthBranchFalseCode(n:Node, label:string, s:Arm64State) Arm64Code
+{
+	value = arm64ExpressionCode(n, s, 1)
+	compare = new arm64.Instruction; compare.opcode = arm64.SUBSImm; compare.rd = arm64.ZR(64); compare.rn = arm64.GPR(0, 64)
+	ret arm64CodeJoin([value, arm64CodeInstructions([compare]), arm64ConditionalTargetCode(0, label)])
+}
+
+fn arm64EvenModuloBranchFalseCode(n:Node, label:string, s:Arm64State) Arm64Code, bool
+{
+	if n.kind != N.Binary or (n.text != "==" and n.text != "!=") or len(n.parts) != 2 or
+		n.parts[0].kind != N.Binary or n.parts[0].text != "%" or len(n.parts[0].parts) != 2 or
+		n.parts[0].parts[1].kind != N.IntLit or n.parts[0].parts[1].value != 2 or
+		n.parts[1].kind != N.IntLit or n.parts[1].value != 0 { ret nil, false }
+	if !arm64IntegerType(arm64ExprType(n.parts[0].parts[0], s)) { ret nil, false }
+	value = arm64ExpressionCode(n.parts[0].parts[0], s, 1)
+	branch = new arm64.Instruction; branch.opcode = arm64.TBZ; branch.rd = arm64.GPR(0, 64)
+	if n.text == "==" { branch.opcode = arm64.TBNZ }
+	ret arm64CodeJoin([value, arm64CodeItems([arm64obj.Instruction(branch, new arm64obj.Expression(label, 0))])]), true
+}
+
+fn arm64BranchFalseCode(n:Node, label:string, s:Arm64State) Arm64Code
+{
+	if n.kind != N.Binary or len(n.parts) != 2 { ret arm64TruthBranchFalseCode(n, label, s) }
+	modulo, optimised = arm64EvenModuloBranchFalseCode(n, label, s)
+	if optimised { ret modulo }
+	left = n.parts[0]; right = n.parts[1]
+	if left.kind != N.IntLit and !(left.kind == N.Name and arm64LocalNodeType(left, s) != nil) { ret arm64TruthBranchFalseCode(n, label, s) }
+	if right.kind != N.IntLit and !(right.kind == N.Name and arm64LocalNodeType(right, s) != nil) { ret arm64TruthBranchFalseCode(n, label, s) }
+	leftType = arm64ExprType(left, s); rightType = arm64ExprType(right, s)
+	if !arm64IntegerType(leftType) or !arm64IntegerType(rightType) or !arm64SupportedOperator(n.text, true) { ret arm64TruthBranchFalseCode(n, label, s) }
+	condition = int64(1)
+	match n.text
+	{
+		case "==": condition = 1
+		case "!=": condition = 0
+		case "<": if arm64BinaryOperandType(n.text, leftType, rightType).kind == TK.Int { condition = 10 } else { condition = 2 }
+		case "<=": if arm64BinaryOperandType(n.text, leftType, rightType).kind == TK.Int { condition = 12 } else { condition = 8 }
+		case ">": if arm64BinaryOperandType(n.text, leftType, rightType).kind == TK.Int { condition = 13 } else { condition = 9 }
+		case ">=": if arm64BinaryOperandType(n.text, leftType, rightType).kind == TK.Int { condition = 11 } else { condition = 3 }
+		default: ret arm64TruthBranchFalseCode(n, label, s)
+	}
+	first = arm64ExpressionCode(left, s, 2)
+	second = arm64ExpressionCode(right, s, 2)
+	compare = new arm64.Instruction; compare.opcode = arm64.SUBSReg
+	compare.rd = arm64.ZR(64); compare.rn = arm64.GPR(9, 64); compare.rm = arm64.GPR(0, 64)
+	ret arm64CodeJoin([first, arm64BinaryRegisterSaveCode(), second, arm64CodeInstructions([compare]), arm64ConditionalTargetCode(condition, label)])
+}

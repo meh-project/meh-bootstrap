@@ -1,0 +1,51 @@
+@mod mehc
+@dot compiler
+
+// arm64AssignmentValues extracts ordinary multi-assignment expressions.
+fn arm64AssignmentValues(n:Node) []Node
+{
+	if len(n.parts) > 1 { ret n.parts }
+	if len(n.parts) == 1 and n.parts[0].kind == N.Tuple { ret n.parts[0].parts }
+	ret new([]Node)
+}
+
+fn arm64TuplePairMultiAssign(n:Node, s:Arm64State) bool
+{
+	ret n != nil and n.kind == N.MultiAssign and len(n.parts) == 1 and len(n.extra) == 2 and arm64SupportedPairTuple(arm64ExprType(n.parts[0], s), s)
+}
+
+fn arm64CollectTuplePairAssignment(n:Node, s:Arm64State)
+{
+	if !arm64TuplePairMultiAssign(n, s) { ret }
+	valueType = arm64ExprType(n.parts[0], s)
+	for index, target = n.extra
+	{
+		name = target.text
+		if name == "_" or s.localTypes[name] != nil or s.globalNodes[name] != nil { continue }
+		t = arm64ResolvedPairTupleElement(valueType, index, s)
+		s.locals[name] = s.localCount
+		s.localTypes[name] = t
+		s.localCount += 1
+	}
+}
+
+// arm64CollectValueAssignment registers fresh locals without shadowing globals.
+fn arm64CollectValueAssignment(n:Node, values:[]Node, s:Arm64State)
+{
+	if arm64TuplePairMultiAssign(n, s) { arm64CollectTuplePairAssignment(n, s); ret }
+	if len(values) != len(n.extra) { s.error = "Darwin/arm64 direct backend requires matching multi-assignment values at " + s.sourcePath + ":" + n.line.str(); ret }
+	for i = 0; i < len(values); i += 1
+	{
+		name = n.extra[i].text
+		if name == "_" or s.localTypes[name] != nil or s.globalNodes[name] != nil { continue }
+		t = arm64ExprType(values[i], s)
+		if !arm64LocalValueType(t, s) or arm64ABIWords(t) != 1
+		{
+			s.error = "Darwin/arm64 direct backend requires single-word values in ordinary multi-assignment to '" + name + "' of type '" + arm64TypeKey(t) + "' at " + s.sourcePath + ":" + n.line.str()
+			ret
+		}
+		s.locals[name] = s.localCount
+		s.localTypes[name] = t
+		s.localCount += 1
+	}
+}

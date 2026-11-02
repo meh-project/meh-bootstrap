@@ -1,0 +1,122 @@
+@mod mehc
+@dot compiler
+
+fn arm64OwnershipBuiltin(n:Node) bool
+{
+	ret n.kind == N.Call and len(n.parts) == 1 and (n.text == "take" or n.text == "move" or n.text == "share")
+}
+
+// Ownership builtins produce an owner without an ordinary call signature.
+// Clear consumed storage so its scope cleanup cannot release the transferred value.
+fn arm64OwnershipValue(n:Node, s:Arm64State, depth:int64) string
+{
+	source = n.parts[0]
+	t = arm64ExprType(source, s)
+	if arm64ManualBorrowedPairParameter(source, s) or arm64ManualBorrowedTupleLane(source, s)
+	{
+		s.error = "Darwin/arm64 direct backend does not support transferring or retaining borrowed managed tuple parameters at " + s.sourcePath + ":" + arm64TupleSourceLine(source, s).str()
+		ret ""
+	}
+	if n.text != "share" and arm64WideTupleWords(t) > 0
+	{
+		if source.kind != N.Name or s.localTypes[source.text] == nil
+		{
+			s.error = "Darwin/arm64 direct backend requires a local variable for wide tuple '" + n.text + "' at " + s.sourcePath + ":" + source.line.str()
+			ret ""
+		}
+		// The expression points into the source slot, so copy before clearing it.
+		base = (s.scratchBase + depth * s.scratchStride) * 8
+		slot = arm64Slot(s, source.text)
+		if arm64ManualTupleTakeSource(n, s) { assembly = arm64StackAddress("x0", slot * 8) + arm64StoreWideTuple(t, base) }
+		else { assembly = arm64Expr(source, s, depth + 1) + arm64StoreWideTuple(t, base) }
+		for word = 0; word < arm64WideTupleWords(t); word += 1 { assembly += "  str xzr, [sp, #" + ((slot + word) * 8).str() + "]\n" }
+		ret assembly + arm64StackAddress("x0", base)
+	}
+	if n.text != "share" and source.kind == N.Member
+	{
+		// The analyzer inserts field transfers only for generated capture cells.
+		ownerType = arm64ExprType(source.parts[0], s)
+		info = arm64ClassInfo(ownerType, s)
+		index = arm64ClassField(ownerType, source.text, s)
+		width = arm64StorageSize(t, s)
+		if info == nil or index < 0 or (width != 1 and width != 2 and width != 4 and width != 8 and width != 16)
+		{
+			s.error = "Darwin/arm64 direct backend does not support this taking field at " + s.sourcePath + ":" + source.line.str()
+			ret ""
+		}
+		offset = arm64ClassFieldOffset(info, index, s)
+		assembly = arm64Expr(source.parts[0], s, depth + 1)
+		assembly += "  add x9, x0, #" + offset.str() + "\n" + arm64TsanReadHook(width, "x9", s)
+		if arm64ScalarFloatType(t) { assembly += "  ldr d0, [x9]\n" }
+		else if width == 1 { assembly += "  ldrb w0, [x9]\n" }
+		else if width == 2 { assembly += "  ldrh w0, [x9]\n" }
+		else if width == 4 { assembly += "  ldr w0, [x9]\n" }
+		else { assembly += "  ldr x0, [x9]\n" }
+		if width == 16 { assembly += "  ldr x1, [x9, #8]\n" }
+		words = int64(1)
+		if width == 16 { words = 2 }
+		assembly += arm64TsanWriteHook(width, "x9", words, s)
+		if width == 1 { assembly += "  strb wzr, [x9]\n" }
+		else if width == 2 { assembly += "  strh wzr, [x9]\n" }
+		else if width == 4 { assembly += "  str wzr, [x9]\n" }
+		else { assembly += "  str xzr, [x9]\n" }
+		if width == 16 { assembly += "  str xzr, [x9, #8]\n" }
+		ret assembly + arm64Normalise(t)
+	}
+	assembly = ""
+	if t.kind == TK.Interface { assembly = arm64InterfaceValue(source, t, s, depth + 1) }
+	else { assembly = arm64Expr(source, s, depth + 1) }
+	if n.text == "share"
+	{
+		if arm64ManagedWideTuple(t, s)
+		{
+			base = (s.scratchBase + depth * s.scratchStride) * 8
+			assembly += arm64StoreWideTuple(t, base)
+			assembly += arm64OwnWideTupleSlot(source, t, base, depth + 1, s)
+			ret assembly + arm64StackAddress("x0", base)
+		}
+		if arm64ManagedPairTuple(t, s) { ret assembly + arm64OwnPairTuple(source, t, s) }
+		if arm64InterfaceReferenceType(t, s) { if !arm64OwnedInterfaceValue(source, s) { assembly += arm64RetainInterface(s, depth) }; ret assembly }
+		if arm64StringType(t) { if !arm64OwnedString(source, s) { assembly += arm64RetainString(s, depth) }; ret assembly }
+		if arm64CollectionType(t) { if !arm64OwnedCollection(source, s) { assembly += arm64RetainCollection(t, s, depth) }; ret assembly }
+		if arm64ClassType(t, s) { if !arm64OwnedClass(source, s) { assembly += arm64RetainClass(s, depth) }; ret assembly }
+		if arm64PlainStructType(t, s) { if !arm64OwnedStruct(source, s) { assembly += arm64CopyStruct(t, s, depth) }; ret assembly }
+		ret assembly
+	}
+	if source.kind != N.Name or s.localTypes[source.text] == nil
+	{
+		globalKey = arm64GlobalKey(source, s)
+		if globalKey == ""
+		{
+			s.error = "Darwin/arm64 direct backend requires a mutable variable for '" + n.text + "' at " + s.sourcePath + ":" + source.line.str()
+			ret ""
+		}
+		if !arm64GlobalValueType(t, s)
+		{
+			s.error = arm64GlobalDiagnostic(globalKey, s)
+			ret ""
+		}
+		s.usedGlobals[globalKey] = true
+		if arm64ScalarFloatType(t)
+		{
+			returnValue = "  fmov d1, d0\n  fmov d0, xzr\n" + arm64GlobalStore(globalKey, t, s) + "  fmov d0, d1\n"
+			ret assembly + returnValue
+		}
+		if t.kind == TK.Str
+		{
+			returnValue = "  mov x10, x0\n" + arm64StringValue("", s) + arm64GlobalStore(globalKey, t, s) + "  mov x0, x10\n"
+			ret assembly + returnValue
+		}
+		if t.kind == TK.Interface
+		{
+			returnValue = "  adrp x9, _var." + globalKey + "@PAGE\n  add x9, x9, _var." + globalKey + "@PAGEOFF\n" + arm64TsanWriteHook(16, "x9", 2, s) + "  str xzr, [x9]\n  str xzr, [x9, #8]\n"
+			ret assembly + returnValue
+		}
+		returnValue = "  mov x10, x0\n  mov x0, xzr\n" + arm64GlobalStore(globalKey, t, s) + "  mov x0, x10\n"
+		ret assembly + returnValue
+	}
+	offset = arm64Slot(s, source.text) * 8
+	assembly += "  str xzr, [sp, #" + offset.str() + "]\n"
+	if t.kind == TK.Interface or arm64ManagedPairTuple(t, s) { assembly += "  str xzr, [sp, #" + (offset + 8).str() + "]\n" }
+	ret assembly
+}

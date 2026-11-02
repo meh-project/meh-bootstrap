@@ -1,0 +1,82 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64CResultCode(t:SType, s:Arm64State) Arm64Code
+{
+	if t.kind != TK.Str and t.kind != TK.Err { ret new Arm64Code }
+	if t.kind == TK.Str { ret arm64CallCode("_mehfn.strFromCstring") }
+	done = arm64Label(s)
+	ret arm64CodeJoin([arm64ZeroBranchCode(arm64.GPR(0, 64), done), arm64CallCode("_mehfn.strFromCstring"), arm64LabelCode(done)])
+}
+
+fn arm64PreserveCResultCode(cleanup:Arm64Code, sig:FnSig, s:Arm64State, depth:int64, preserveResult:bool) Arm64Code
+{
+	if len(cleanup.parts) == 0 or !preserveResult { ret cleanup }
+	offset = (s.scratchBase + (depth + 1) * s.scratchStride) * 8
+	ret arm64CodeJoin([arm64CallResultRegistersCode(sig.results, offset, true, s), cleanup, arm64CallResultRegistersCode(sig.results, offset, false, s)])
+}
+
+fn arm64CleanupCStringArgumentsCode(arguments:[]Node, sig:FnSig, s:Arm64State, depth:int64, preserveResult:bool) Arm64Code
+{
+	cleanup = new Arm64Code
+	if s.currentSignature != nil and s.currentSignature.ownership == "manual" { ret cleanup }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	for i = 0; i < len(arguments); i += 1
+	{
+		if sig.params[i].kind != TK.Str or !arm64OwnedString(arguments[i], s) { continue }
+		arm64CodeAppend(cleanup, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + arm64CStringOwnerOffset(sig.params, i, s), s))
+		arm64CodeAppend(cleanup, arm64CallCode("_mehfn.strRelease"))
+	}
+	ret arm64PreserveCResultCode(cleanup, sig, s, depth, preserveResult)
+}
+
+fn arm64CleanupCInterfaceArgumentsCode(arguments:[]Node, sig:FnSig, s:Arm64State, depth:int64, preserveResult:bool) Arm64Code
+{
+	manual = s.currentSignature != nil and s.currentSignature.ownership == "manual"
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	word = int64(0); cleanup = new Arm64Code
+	for i, t = sig.params
+	{
+		owned = i < len(arguments) and arm64InterfaceReferenceType(t, s) and arm64OwnedInterfaceArgument(arguments[i], t, s)
+		// Bridge-created boxes remain owned by the bridge in manual callers.
+		if manual and owned
+		{
+			actual = arm64ExprType(arguments[i], s)
+			owned = (arm64AnyType(t) and !arm64AnyType(actual)) or (!arm64AnyType(t) and arm64ClassType(actual, s) and !arm64OwnedClass(arguments[i], s))
+		}
+		if owned
+		{
+			s.ownedInterfaceTypes[arm64InterfaceName(t, s)] = true
+			arm64CodeAppend(cleanup, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + word * 8, s))
+			arm64CodeAppend(cleanup, arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.SP(64), base + word * 8 + 8, s))
+			arm64CodeAppend(cleanup, arm64ReleaseInterfaceMatchCode(s))
+		}
+		if arm64CRecordSupported(t, s) { word += arm64CRecordWords(t, s) }
+		else { word += arm64ABIWords(t) }
+	}
+	ret arm64PreserveCResultCode(cleanup, sig, s, depth, preserveResult)
+}
+
+fn arm64CleanupCRecordArgumentsCode(arguments:[]Node, sig:FnSig, s:Arm64State, depth:int64, preserveResult:bool) Arm64Code
+{
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	word = int64(0); cleanup = new Arm64Code
+	for i, t = sig.params
+	{
+		if arm64CRecordLarge(t, s)
+		{
+			arm64CodeAppend(cleanup, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + word * 8, s))
+			arm64CodeAppend(cleanup, arm64CallCode("_mehfn.runtimeRawFree"))
+		}
+		if i < len(arguments) and (s.currentSignature == nil or s.currentSignature.ownership != "manual") and arm64CRecordSupported(t, s) and arm64OwnedStruct(arguments[i], s)
+		{
+			owner = base + arm64CRecordOwnerOffset(sig.params, i, s)
+			arm64CodeAppend(cleanup, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), owner, s))
+			arm64CodeAppend(cleanup, arm64ReleaseStructCode(t, s))
+		}
+		if arm64CRecordSupported(t, s) { word += arm64CRecordWords(t, s) }
+		else { word += arm64ABIWords(t) }
+	}
+	ret arm64PreserveCResultCode(cleanup, sig, s, depth, preserveResult)
+}

@@ -1,0 +1,91 @@
+@mod os
+
+
+// NetBSD's 64-bit ABI stat layout places mode at 8, mtime at 64 and size at
+// 112. The getdirentries records place reclen at 8, namlen at 10 and the name
+// at 13.
+fn osStatMetadata(path:string) int64, int64, int64, error
+{
+	data = rawAlloc(512)
+	result = syscall(SyscallFstatat, uint(AtFdcwd), syscallStringData(path), data, 0, 0, 0)
+	if result < 0
+	{
+		e = syscallError(result)
+		rawFree(data)
+		ret 0, 0, 0, e
+	}
+	mode = rawLoad32(data, 8)
+	mtime = rawLoad64(data, 64)
+	size = rawLoad64(data, 112)
+	rawFree(data)
+	ret size, mtime, mode, nil
+}
+
+fn osStatIdentity(path:string) int64, int64, int64, error
+{
+	data = rawAlloc(512)
+	result = syscall(SyscallFstatat, uint(AtFdcwd), syscallStringData(path), data, 0, 0, 0)
+	if result < 0
+	{
+		errno = -result
+		rawFree(data)
+		ret 0, 0, errno, syscallError(result)
+	}
+	device = rawLoad64(data, 0)
+	inode = rawLoad64(data, 16)
+	rawFree(data)
+	ret device, inode, 0, nil
+}
+
+fn osReadDirectory(path:string) []string, error
+{
+	fd, e = OpenFd(path, "r", 0)
+	if e != nil
+	{
+		ret new([]string), e
+	}
+	buffer = rawAlloc(8192)
+	names = new([]string)
+	for
+	{
+		count = syscall(SyscallGetdirentries64, uint(fd), buffer, 8192, 0, 0, 0)
+		if count < 0
+		{
+			Close(fd)
+			rawFree(buffer)
+			ret new([]string), syscallError(count)
+		}
+		if count == 0 { break }
+		offset:int64 = 0
+		for offset < count
+		{
+			record = rawLoad32(buffer, offset + 8) % 65536
+			if record < 16 or offset + record > count
+			{
+				Close(fd)
+				rawFree(buffer)
+				ret new([]string), error("invalid netbsd directory entry")
+			}
+			nameLength = rawLoad32(buffer, offset + 10) % 65536
+			if nameLength > 0 and nameLength < record - 13 and offset + 13 + nameLength <= count
+			{
+				nameBytes = bytes(nameLength)
+				items = rawLoadPtr(rawAddr(nameBytes), 24)
+				for j = 0; j < nameLength; j += 1
+				{
+					rawStore8(items, j, rawLoad8(buffer, offset + 13 + j))
+				}
+				name = str(nameBytes, 0, nameLength)
+				if name != "." and name != ".."
+				{
+					append(names, name)
+				}
+			}
+			offset += record
+		}
+	}
+	ce = Close(fd)
+	rawFree(buffer)
+	if ce != nil { ret new([]string), ce }
+	ret names, nil
+}

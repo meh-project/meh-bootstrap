@@ -1,0 +1,131 @@
+@mod mehc
+@dot compiler
+
+// Interface match subjects own a pair of words until the match scope exits.
+// The first itab word supplies the concrete class's release callback.
+fn arm64ReleaseInterfaceMatch(s:Arm64State) string
+{
+	done = arm64Label(s)
+	ret "  cbz x0, " + done + "\n  cbz x1, " + done + "\n  ldr x1, [x1]\n  bl _mehfn.release\n" + done + ":\n"
+}
+
+fn arm64ClearInterfaceMatchSlot(s:Arm64State, slot:int64) string
+{
+	offset = slot * 8
+	ret "  ldr x0, [sp, #" + offset.str() + "]\n  ldr x1, [sp, #" + (offset + 8).str() + "]\n  str xzr, [sp, #" + offset.str() + "]\n  str xzr, [sp, #" + (offset + 8).str() + "]\n" + arm64ReleaseInterfaceMatch(s)
+}
+
+fn arm64OwnInterfaceMatch(n:Node, s:Arm64State, depth:int64) string
+{
+	if s.currentSignature.ownership == "manual" { ret "" }
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64OwnInterfaceMatch(n.parts[0], s, depth) }
+	if n.kind == N.MatchExpr { ret "" }
+	if n.kind == N.NilLit or arm64ClassType(arm64ExprType(n, s), s) { ret "" }
+	if n.kind == N.Call or n.kind == N.MemberCall or n.kind == N.CallIndirect
+	{
+		sig = arm64CallSignature(n, s)
+		if sig != nil and (len(sig.resultNames) != 1 or !HasPrefix(sig.resultNames[0], "borrow(")) { ret "" }
+	}
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	ret "  str x0, [sp, #" + base.str() + "]\n  str x1, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.retain\n  ldr x0, [sp, #" + base.str() + "]\n  ldr x1, [sp, #" + (base + 8).str() + "]\n"
+}
+
+fn arm64CollectInterfaceMatch(n:Node, typ:SType, s:Arm64State)
+{
+	if arm64InterfaceInfo(typ, s) == nil or arm64AnyType(typ) or HasPrefix(typ.name, "fn:")
+	{
+		s.error = "Darwin/arm64 direct backend requires a named interface for type match at " + s.sourcePath + ":" + n.line.str()
+		ret
+	}
+	if len(n.text2) == 0 { n.text2 = "$interface-match-" + s.nextLabel.str(); s.nextLabel += 1 }
+	if len(n.source) == 0 { n.source = s.sourcePath }
+	s.interfaceMatches[arm64InterfaceName(typ, s)] = n
+	s.locals[n.text2] = s.localCount
+	s.localTypes[n.text2] = typ
+	s.localCount += 2
+	for i = 0; i < len(n.extra); i += 1
+	{
+		c = n.extra[i]
+		key = n.text2 + ".arm-" + i.str()
+		if c.text != "default" and c.text != "type"
+		{
+			s.error = "Darwin/arm64 direct backend requires class patterns in interface match at " + s.sourcePath + ":" + n.line.str()
+			ret
+		}
+		className = s.matchClasses[key]
+		if c.text == "type" and len(className) == 0 { className = c.text2; s.matchClasses[key] = className }
+		c.text2 = key
+		parentLocals = s.locals
+		parentTypes = s.localTypes
+		scope = arm64CopyLocalScope(s)
+		s.locals = scope.locals
+		s.localTypes = scope.types
+		if c.text == "type"
+		{
+			classType = new SType(TK.Struct, 0, className)
+			if !arm64ClassReleasable(classType, s) or !arm64InterfaceConforms(classType, typ, s)
+			{
+				s.error = "Darwin/arm64 direct backend cannot match interface class '" + className + "' at " + s.sourcePath + ":" + n.line.str()
+				ret
+			}
+			if len(c.parts) > 0 and c.parts[0].text != "_"
+			{
+				binding = c.parts[0].text
+				s.locals[binding] = s.localCount
+				s.localTypes[binding] = classType
+				s.localCount += 1
+			}
+		}
+		arm64CollectLocals(c.tail, s)
+		s.blockScopes[key] = scope
+		s.locals = parentLocals
+		s.localTypes = parentTypes
+	}
+}
+
+fn arm64EmitInterfaceMatch(n:Node, typ:SType, s:Arm64State, epilogue:string, breakLabel:string, continueLabel:string)
+{
+	slot = arm64Slot(s, n.text2)
+	offset = slot * 8
+	// Enclosing loop cleanup and function-return cleanup also clear this root.
+	cleanup = new Arm64ScopeCleanup
+	cleanup.parent = s.scopeCleanup
+	cleanup.slots = new(map[int64]bool)
+	cleanup.slots[slot] = true
+	cleanup.breakLabel = breakLabel
+	cleanup.continueLabel = continueLabel
+	s.scopeCleanup = cleanup
+	s.out += arm64InterfaceValue(n.parts[0], typ, s, 1) + arm64OwnInterfaceMatch(n.parts[0], s, 1)
+	s.out += "  str x0, [sp, #" + offset.str() + "]\n  str x1, [sp, #" + (offset + 8).str() + "]\n"
+	endLabel = arm64Label(s)
+	defaultLabel = endLabel
+	labels = new([]string)
+	interfaceName = arm64InterfaceName(typ, s)
+	for c = n.extra
+	{
+		label = arm64Label(s)
+		append(labels, label)
+		if c.text == "default" { defaultLabel = label; continue }
+		className = s.matchClasses[c.text2]
+		s.usedItabs[interfaceName + "/" + className] = true
+		itab = arm64InterfaceItabName(interfaceName, className)
+		s.out += "  ldr x9, [sp, #" + (offset + 8).str() + "]\n  adrp x10, " + itab + "@PAGE\n  add x10, x10, " + itab + "@PAGEOFF\n  cmp x9, x10\n  b.eq " + label + "\n"
+	}
+	s.out += "  b " + defaultLabel + "\n"
+	for i = 0; i < len(n.extra); i += 1
+	{
+		c = n.extra[i]
+		s.out += labels[i] + ":\n"
+		if c.text == "type" and len(c.parts) > 0 and c.parts[0].text != "_"
+		{
+			bindingSlot = s.blockScopes[c.text2].locals[c.parts[0].text]
+			s.out += "  ldr x0, [sp, #" + offset.str() + "]\n"
+			if s.currentSignature.ownership != "manual" { s.out += arm64RetainClass(s, 1) }
+			s.out += arm64StoreStringSlot(s, bindingSlot)
+		}
+		arm64EmitBlockScope(c.text2, c.tail, s, epilogue, breakLabel, continueLabel)
+		s.out += "  b " + endLabel + "\n"
+	}
+	s.out += endLabel + ":\n" + arm64ScopeCleanupAssembly(cleanup, s)
+	s.scopeCleanup = cleanup.parent
+}

@@ -1,0 +1,510 @@
+@dot os
+@mod mehc
+@dot compiler
+@dot strings
+@inc binary
+
+const cacheSourceVersionLabel:string = "source-version:"
+const cacheMehkSourceLabel:string = "mehk-standard-library:"
+mut cacheSourceDirectories:map[string]string
+mut cacheSourceDirectoriesReady:bool = false
+
+// cacheSourceDirectory resolves aliases once per source directory. Physical
+// paths only use native metadata calls; full resolution is needed for symlinks.
+fn cacheSourceDirectory(absolute:string) string
+{
+	if !cacheSourceDirectoriesReady
+	{
+		cacheSourceDirectories = new(map[string]string)
+		cacheSourceDirectoriesReady = true
+	}
+	cached, ok = cacheSourceDirectories[absolute]
+	if ok { ret cached }
+	resolved = absolute
+	directory = absolute
+	for
+	{
+		info, err = Lstat(directory)
+		if err == nil and info.IsSymlink()
+		{
+			resolved = canonicalPath(absolute)
+			break
+		}
+		parent = Dir(directory)
+		if parent == directory { break }
+		directory = parent
+	}
+	cacheSourceDirectories[absolute] = resolved
+	ret resolved
+}
+
+fn cacheField(value:string) string
+{
+	ret len(value).str() + ":" + value
+}
+
+fn buildFlags(o:BuildOptions) string
+{
+	sysroot = o.sysroot
+	if len(sysroot) > 0
+	{
+		absolute, err = AbsPath(sysroot)
+		if err == nil { sysroot = absolute }
+	}
+	s = cacheField(resolvedBackend(o)) + cacheField(llvmBuildIdentity(o)) + cacheField(selectedTarget(o)) + cacheField(sysroot)
+	s = s + cacheField(o.optimisation)
+	s += cacheField(o.cpu) + cacheField(targetAbiPolicy(o))
+	if isDarwinArm64Backend(o) { s += cacheField("arm64-instructions-v25") + cacheField(arm64MachinePipeline()) + cacheField(arm64CoroutineArgumentPipeline()) }
+	else { s += cacheField("llvm-instructions-v2") }
+	s = s + cacheField(o.profile)
+	s = s + cacheField(o.stripMode)
+	s = s + cacheField(o.macosVersion)
+	s = s + cacheField(o.linker)
+	s += cacheField(nativeCompilerIdentity(o))
+	s = s + cacheField(o.runtimeMode)
+	s = s + cacheField(o.sharedRuntime)
+	s = s + cacheField(o.sharedCompilerVersion)
+	s = s + cacheField(o.staticRuntime.str())
+	s = s + cacheField(o.staticStdlib.str())
+	s = s + cacheField(o.staticNative.str())
+	s = s + cacheField(o.sharedLibrary.str())
+	s = s + cacheField(o.fixedWorkers.str())
+	s = s + cacheField(o.debugInfo.str())
+	s += cacheField(o.emitAsm.str())
+	s = s + cacheField(o.profileSymbols.str())
+	s = s + cacheField(o.staticLink.str())
+	s = s + cacheField(o.modulePath)
+	s = s + cacheField(o.libraryNameOverride)
+	s = s + cacheField(o.libraryWholeObject.str())
+	s = s + cacheField(o.nilCheck.str())
+	s = s + cacheField(o.leakcheck.str())
+	s = s + cacheField(o.testMode.str())
+	s = s + cacheField(o.nativeObjectiveC.str())
+	s = s + cacheField(len(o.frameworks).str())
+	for value = o.frameworks { s = s + cacheField(value) }
+	s = s + cacheField(len(o.linkArgs).str())
+	for value = o.linkArgs { s = s + cacheField(value) }
+	s = s + cacheField(len(o.sanitizers).str())
+	for value = o.sanitizers { s = s + cacheField(value) }
+	s = s + cacheField(len(o.extraArgs).str())
+	for value = o.extraArgs { s = s + cacheField(value) }
+	s = s + cacheField(len(o.libraryNativeSources).str())
+	for value = o.libraryNativeSources { s = s + cacheField(value) }
+	for path = [o.externalRuntimePath, o.externalStdlibPath]
+	{
+		s = s + cacheField(path)
+		content, err = Readfile(path)
+		if err == nil { s = s + cacheField(content) }
+		else { s = s + cacheField("unreadable") }
+	}
+	stdlib = findStdlib(o.stdlib)
+	mehkSource, mehkErr = Readfile(PathJoin(PathJoin(stdlib, "mehk"), "mehk.meh"))
+	if mehkErr == nil { s = s + cacheField(mehkSource) }
+	ret s
+}
+
+// artifactCacheRoot returns the user-wide Meh cache root. MEH_CACHE_DIR is
+// shared with runtime and tool caches; otherwise use the host cache location.
+fn artifactCacheRoot() string
+{
+	override, ok = Getenv("MEH_CACHE_DIR")
+	if ok and len(override) > 0
+	{
+		ret override
+	}
+	host, hostErr = Uname()
+	home, homeErr = Home()
+	if hostErr == nil and homeErr == nil and len(host) > 0 and host[0] == "Darwin"
+	{
+		ret PathJoin(home, "Library/Caches/meh")
+	}
+	xdg, xdgOK = Getenv("XDG_CACHE_HOME")
+	if xdgOK and IsAbs(xdg)
+	{
+		ret PathJoin(xdg, "meh")
+	}
+	if homeErr == nil
+	{
+		ret PathJoin(home, ".cache/meh")
+	}
+	ret PathJoin(Tempdir(), "meh-cache")
+}
+
+// artifactCacheDir returns the cache directory for a project directory. Its
+// absolute path is mirrored below the user-wide build cache, keeping projects
+// separate without creating cache directories in source trees.
+fn artifactCacheDir(dir:string) string
+{
+	if len(dir) == 0
+	{
+		dir = "."
+	}
+	absolute, e = AbsPath(dir)
+	if e != nil
+	{
+		absolute = "unknown"
+	}
+	else
+	{
+		// A source directory reached through a symlink owns the same cache as
+		// its physical path, including builds invoked from that directory.
+		absolute = cacheSourceDirectory(absolute)
+	}
+	relative = TrimPrefix(absolute, "/")
+	ret PathJoin(PathJoin(artifactCacheRoot(), "build"), relative)
+}
+
+fn buildCacheDir(primary:string, isProject:bool, o:BuildOptions) string
+{
+	base = ""
+	if isProject
+	{
+		base = artifactCacheDir(primary)
+	}
+	else
+	{
+		base = artifactCacheDir(dirOf(primary))
+	}
+	ret PathJoin(base, targetCacheLeaf(selectedTarget(o)))
+}
+
+// targetCacheLeaf partitions artefacts by the resolved LLVM target. Common
+// targets retain readable OS/architecture names; uncommon ABI variants keep a
+// safe triple suffix rather than sharing a leaf with a different ABI.
+fn targetCacheLeaf(triple:string) string
+{
+	os = targetOsName(triple)
+	arch = "unknown"
+	if HasPrefix(triple, "aarch64-") or HasPrefix(triple, "arm64-") { arch = "arm64" }
+	else if HasPrefix(triple, "x86_64-") { arch = "x86_64" }
+	else if HasPrefix(triple, "arm-") { arch = "arm" }
+	else if HasPrefix(triple, "riscv64-") { arch = "riscv64" }
+	else if HasPrefix(triple, "wasm32-") { arch = "wasm32" }
+	else if HasPrefix(triple, "wasm64-") { arch = "wasm64" }
+	leaf = os + "-" + arch
+	standard = ""
+	if os == "darwin" and arch == "arm64" and (triple == "aarch64-apple-darwin" or HasPrefix(triple, "aarch64-apple-macos")) { standard = triple }
+	else if os == "darwin" and arch == "x86_64" and (triple == "x86_64-apple-darwin" or HasPrefix(triple, "x86_64-apple-macos")) { standard = triple }
+	else if os == "linux" and arch == "arm64" { standard = "aarch64-unknown-linux-gnu" }
+	else if os == "linux" and arch == "x86_64" { standard = "x86_64-unknown-linux-gnu" }
+	if triple != standard { leaf = leaf + "-" + hashStr(triple) }
+	ret leaf
+}
+
+// cacheSources returns the .meh files that feed an artifact: the project's own
+// files plus the primary file.
+fn cacheSources(primary:string, isProject:bool) []string
+{
+	sources = new([]string)
+	if isProject
+	{
+		sources = cacheWorkspaceFiles(primary)
+	}
+	else
+	{
+		sources = cacheWorkspaceFiles(dirOf(primary))
+		append(sources, primary)
+	}
+	// Assembly inputs are added from resolved assets in buildItems. Including
+	// every neighbouring .s here also treats generated sidecars as new inputs,
+	// so an --emit-asm build invalidates its own cache.
+	inputs = new([]string)
+	for source = sources { if !HasSuffix(source, ".s") { append(inputs, source) } }
+	ret inputs
+}
+
+// cacheWorkspaceFiles returns every Meh source below a project root. A root
+// workspace artifact may depend on a member loaded through @inc, so limiting
+// the key to the root directory leaves stale binaries after member edits.
+fn cacheWorkspaceFiles(dir:string) []string
+{
+	entries, derr = Readdir(dir)
+	if derr != nil
+	{
+		ret new([]string)
+	}
+	out = new([]string)
+	for i = 0; i < len(entries); i += 1
+	{
+		// These roots contain compiler caches, repository metadata or staged
+		// artefacts rather than project sources. Treating generated files as
+		// source inputs makes the cache invalidate itself after every build or
+		// install.
+		if entries[i] == ".git" or entries[i] == "build"
+		{
+			continue
+		}
+		full = PathJoin(dir, entries[i])
+		if Isdir(full)
+		{
+			child = cacheWorkspaceFiles(full)
+			for j = 0; j < len(child); j += 1
+			{
+				append(out, child[j])
+			}
+		}
+		else if HasSuffix(entries[i], ".meh") or HasSuffix(entries[i], ".s") or HasSuffix(entries[i], ".c") or HasSuffix(entries[i], ".cc") or HasSuffix(entries[i], ".cpp") or HasSuffix(entries[i], ".m") or HasSuffix(entries[i], ".mm")
+		{
+			append(out, full)
+		}
+	}
+	ret SortStrings(out)
+}
+
+// cacheKey hashes the source contents, source version and flags into a stable
+// artifact key.
+fn cacheKey(sources:[]string, flags:string) string
+{
+	h = cacheHashField(5381, flags)
+	// Backend tool contents belong to buildFlags. Do not resolve an unused
+	// LLVM compiler here for native direct-link builds.
+	activeCompiler = compilerPath()
+	activeContent, activeErr = Readfile(activeCompiler)
+	if activeErr == nil
+	{
+		// The compiler's bytes, not its installation path, identify the build
+		// tool. This keeps an artefact cache valid after a byte-identical
+		// compiler is relocated.
+		h = cacheHashField(h, activeContent)
+	}
+	versionBase = "."
+	if len(sources) > 0
+	{
+		versionBase = Dir(sources[0])
+	}
+	h = cacheHashField(h, cacheSourceVersionLabel)
+	h = cacheHashField(h, SourceVersion(versionBase))
+	// Mehkfile plans use the mehk DSL. Include its source in the fingerprint.
+	stdlib = findStdlib("")
+	for mehkSource = [stdlib + "/mehk/mehk.meh"]
+	{
+		mehkPath, mehkErr = AbsPath(mehkSource)
+		if mehkErr != nil { mehkPath = mehkSource }
+		mehkContent, mehkReadErr = Readfile(mehkPath)
+		if mehkReadErr == nil
+		{
+			h = cacheHashField(h, cacheMehkSourceLabel)
+			h = cacheHashField(h, mehkContent)
+		}
+	}
+	for i = 0; i < len(sources); i += 1
+	{
+		sourcePath, sourceErr = AbsPath(sources[i])
+		if sourceErr != nil { sourcePath = sources[i] }
+		c, rerr = Readfile(sourcePath)
+		if rerr == nil
+		{
+			// Paths identify where inputs were found, not what they compile to.
+			// Stable sorted positions plus exact contents keep relocated source
+			// trees cache-compatible without hiding additions or edits.
+			h = cacheHashField(h, i.str())
+			h = cacheHashField(h, c)
+		}
+	}
+	ret hashStrFinish(h)
+}
+
+// cacheUpToDate reports whether the cache record for an artifact matches the
+// current sources and flags (the output is assumed to exist).
+fn cacheUpToDate(cacheDir:string, artifact:string, sources:[]string, flags:string) bool
+{
+	key = cacheKey(sources, flags)
+		record, rerr = Readfile(PathJoin(cacheDir, artifact + ".key"))
+	if rerr != nil
+	{
+		ret false
+	}
+	rec = Trim(record)
+	ret rec == key
+}
+
+fn artifactSnapshotPath(cacheDir:string, artifact:string) string
+{
+	ret PathJoin(cacheDir, artifact + ".artifact")
+}
+
+fn writeArtifactBytes(path:string, data:[]byte, mode:int64) error
+{
+	f, err = Create(path, mode)
+	if err != nil { ret err }
+	pos = 0
+	for pos < len(data)
+	{
+		n, writeErr = f.write(data[pos:len(data)])
+		if writeErr != nil { f.close(); ret writeErr }
+		if n <= 0 { f.close(); ret error("could not write artifact snapshot") }
+		pos += n
+	}
+	err = f.close()
+	ret err
+}
+
+// A matching regular output already has the validated snapshot's bytes and
+// permissions. Keep it in place so an unchanged build does not rewrite it.
+fn cachedOutputMatches(path:string, data:[]byte, mode:int64) bool
+{
+	info, statError = Lstat(path)
+	if statError != nil or !info.IsRegular() or info.Permissions() != mode or info.Size != len(data) { ret false }
+	current, readError = ReadfileBytes(path)
+	ret readError == nil and binary.Equal(current, data)
+}
+
+// cacheArtifact restores a validated private snapshot atomically. Key records
+// without a snapshot deliberately become misses.
+fn cacheArtifact(cacheDir:string, artifact:string, outPath:string, sources:[]string, flags:string, triple:string, staticLibrary:bool, emitAsm:bool) bool
+{
+	if staticLibrary and !Exists(PathJoin(dirOf(outPath), libraryNameFromOutput(outPath) + ".h")) { ret false }
+	if !cacheUpToDate(cacheDir, artifact, sources, flags) { ret false }
+	if emitAsm
+	{
+		assembly, err = Readfile(PathJoin(cacheDir, artifact + ".assembly"))
+		if err != nil or len(assembly) == 0 { ret false }
+		current, currentError = Readfile(outPath + ".s")
+		if currentError != nil or current != assembly
+		{
+			if Writefile(outPath + ".s", assembly) != nil { ret false }
+		}
+	}
+	data, err = ReadfileBytes(artifactSnapshotPath(cacheDir, artifact))
+	if err != nil or len(data) == 0 { ret false }
+	if !artifactMatchesTarget(data, triple) { ret false }
+	mode:int64 = 0o644
+	if !staticLibrary { mode = 0o755 }
+	if cachedOutputMatches(outPath, data, mode) { ret true }
+	tmpDir = buildWorkspace()
+	if Mkdirall(tmpDir, 0o755) != nil { ret false }
+	tmp = PathJoin(tmpDir, artifact)
+	if writeArtifactBytes(tmp, data, mode) != nil { cleanupBuildWorkspace(tmpDir); ret false }
+	if !copyFile(tmp, outPath) { cleanupBuildWorkspace(tmpDir); ret false }
+	if !staticLibrary and Chmod(outPath, 0o755) != nil
+	{
+		cleanupBuildWorkspace(tmpDir)
+		ret false
+	}
+	cleanupBuildWorkspace(tmpDir)
+	ret true
+}
+
+// writeArtifactSnapshot publishes a finished output before its cache key, so a
+// key can never make a partial snapshot look like a hit.
+fn writeArtifactSnapshot(cacheDir:string, artifact:string, outPath:string, triple:string, staticLibrary:bool) bool
+{
+	data, err = ReadfileBytes(outPath)
+	if err != nil
+	{
+		diagnosticMessage("warning: could not read build artifact '" + outPath + "' for cache: " + err.str())
+		ret false
+	}
+	if !artifactMatchesTarget(data, triple)
+	{
+		diagnosticMessage("warning: refusing incompatible cache artifact for target '" + triple + "'")
+		ret false
+	}
+	path = artifactSnapshotPath(cacheDir, artifact)
+	tmp = path + ".tmp-" + Pid().str() + "-" + nano().str()
+	Remove(tmp)
+	werr = writeArtifactBytes(tmp, data, 0o644)
+	if werr != nil
+	{
+		Remove(tmp)
+		diagnosticMessage("warning: could not write build cache snapshot '" + path + "': " + werr.str())
+		ret false
+	}
+	rerr = Rename(tmp, path)
+	if rerr != nil
+	{
+		Remove(tmp)
+		diagnosticMessage("warning: could not publish build cache snapshot '" + path + "': " + rerr.str())
+		ret false
+	}
+	ret true
+}
+
+fn writeCacheText(path:string, contents:string, description:string) bool
+{
+	tmp = path + ".tmp-" + Pid().str() + "-" + nano().str()
+	Remove(tmp)
+	werr = Writefile(tmp, contents)
+	if werr != nil
+	{
+		Remove(tmp)
+		diagnosticMessage("warning: could not write build cache " + description + " '" + path + "': " + werr.str())
+		ret false
+	}
+	rerr = Rename(tmp, path)
+	if rerr != nil
+	{
+		Remove(tmp)
+		diagnosticMessage("warning: could not publish build cache " + description + " '" + path + "': " + rerr.str())
+		ret false
+	}
+	ret true
+}
+
+// hasCacheKey reports whether a cache record exists for an artifact. A record
+// means this build system produced the artifact, so it may be rebuilt in place
+// over a stale output; without one the output is a foreign file that the
+// overwrite guard protects.
+fn hasCacheKey(cacheDir:string, artifact:string) bool
+{
+	ret Exists(PathJoin(cacheDir, artifact + ".key"))
+}
+
+// hasTargetCacheKey recognises an output produced for another effective target.
+// It keeps the single-file overwrite guard for foreign files while allowing a
+// project artefact to move safely between its own target-specific snapshots.
+fn hasTargetCacheKey(primary:string, isProject:bool, artifact:string) bool
+{
+	base = artifactCacheDir(dirOf(primary))
+	if isProject { base = artifactCacheDir(primary) }
+	leaves, err = Readdir(base)
+	if err != nil { ret false }
+	for leaf = leaves
+	{
+		if Exists(PathJoin(PathJoin(base, leaf), artifact + ".key")) { ret true }
+	}
+	ret false
+}
+
+// publishBuildCache records optional build output after the user-visible
+// artefact has linked and validated. The key is published last so incomplete
+// cache records cannot become hits.
+fn publishBuildCache(cacheDir:string, artifact:string, outPath:string, sources:[]string, flags:string, triple:string, staticLibrary:bool, emitAsm:bool)
+{
+	err = Mkdirall(cacheDir, 0o755)
+	if err != nil
+	{
+		diagnosticMessage("warning: could not create build cache directory '" + cacheDir + "': " + err.str())
+		ret
+	}
+	if !writeArtifactSnapshot(cacheDir, artifact, outPath, triple, staticLibrary) { ret }
+	if emitAsm
+	{
+		assembly, assemblyErr = Readfile(outPath + ".s")
+		if assemblyErr != nil or len(assembly) == 0
+		{
+			diagnosticMessage("warning: could not read assembly sidecar for cache: '" + outPath + ".s'")
+			ret
+		}
+		if !writeCacheText(PathJoin(cacheDir, artifact + ".assembly"), assembly, "assembly") { ret }
+	}
+	keyPath = PathJoin(cacheDir, artifact + ".key")
+	writeCacheText(keyPath, cacheKey(sources, flags), "key")
+}
+
+fn splitColon(s:string) []string
+{
+	out = new([]string)
+	bs = strbytes(s)
+	start = 0
+	for i = 0; i < len(bs); i += 1
+	{
+		if bs[i] == mehPathColon
+		{
+			append(out, str(bs, start, i - start))
+			start = i + 1
+		}
+	}
+	append(out, str(bs, start, len(bs) - start))
+	ret out
+}

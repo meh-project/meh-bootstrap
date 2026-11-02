@@ -1,0 +1,38 @@
+@mod mehc
+@dot compiler
+
+// arm64CompoundFieldValue evaluates a compound assignment against the owner
+// already saved at scratchBase, using the ordinary binary expression emitter.
+fn arm64CompoundFieldValue(n:Node, ownerType:SType, s:Arm64State) string
+{
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	scope = arm64CopyLocalScope(s)
+	s.locals = scope.locals
+	s.localTypes = scope.types
+	name = "$compound-field-owner"
+	s.locals[name] = s.scratchBase
+	s.localTypes[name] = ownerType
+	owner = new Node(N.Name)
+	owner.text = name
+	field = new Node(N.Member)
+	field.text = n.parts[0].text
+	append(field.parts, owner)
+	value = new Node(N.Binary)
+	value.text = n.text
+	value.line = n.line
+	append(value.parts, field)
+	append(value.parts, n.parts[1])
+	assembly = arm64Expr(value, s, 1)
+	s.locals = parentLocals
+	s.localTypes = parentTypes
+	ret assembly
+}
+
+// Use the descriptor already resolved by a caller; never cache mutable types.
+fn arm64ClassFieldIndex(info:StructInfo, field:string) int64
+{
+	if info == nil { ret -1 }
+	for i = 0; i < len(info.fields); i += 1 { if info.fields[i].name == field { ret i } }
+	ret -1
+}

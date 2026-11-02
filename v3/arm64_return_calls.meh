@@ -1,0 +1,110 @@
+@mod mehc
+@dot compiler
+
+// Cleanup slot types, result storage and cancellation registration are fixed
+// before emitting a function. Defers run at each return before this point;
+// only the remaining pool stack, burst depth and epilogue distinguish tails.
+// The first tail stays in place. Later equivalent returns branch to it without
+// changing cleanup order or eliminating any runtime ownership operation.
+fn arm64ReuseReturnCleanup(s:Arm64State, epilogue:string) bool
+{
+	if !s.optimiseMachine or s.profileSymbols { ret false }
+	key = epilogue + ":" + s.activeBurstLoops.str()
+	for pool = s.activePools
+	{
+		key += ":" + s.blockScopes[pool.text2].locals[pool.text2 + ".handle"].str()
+	}
+	label = s.returnCleanupLabels[key]
+	if len(label) > 0
+	{
+		arm64AppendCode(s, arm64JumpCode(label))
+		ret true
+	}
+	label = arm64Label(s) + ".return"
+	s.returnCleanupLabels[key] = label
+	arm64AppendCode(s, arm64LabelCode(label))
+	ret false
+}
+
+fn arm64CanReturnValue(n:Node, t:SType, s:Arm64State) bool
+{
+	ret arm64CanPassArgument(t, n, s)
+}
+
+fn arm64ManualBorrowedTupleReturn(n:Node, resultIndex:int64, s:Arm64State) bool
+{
+	if s.currentSignature == nil or s.currentFunction == nil { ret false }
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64ManualBorrowedTupleReturn(n.parts[0], resultIndex, s) }
+	if n.kind != N.Name { ret false }
+	for index, parameter = s.currentFunction.extra
+	{
+		if parameter.text == n.text and arm64ManualBorrowedTupleResultSourceAt(s.currentSignature, index, resultIndex, s) { ret true }
+	}
+	ret false
+}
+
+fn arm64ReturnExpression(n:Node, t:SType, resultIndex:int64, s:Arm64State) Arm64Code
+{
+	manualBorrowedWideResult = arm64ManagedWideTuple(t, s) and arm64ManualBorrowedTupleReturn(n, resultIndex, s)
+	if arm64ManagedWideTuple(t, s) and s.currentSignature != nil and s.currentSignature.ownership == "manual" and !arm64ManualTupleTakeSource(n, s) and !manualBorrowedWideResult
+	{
+		s.error = "Darwin/arm64 direct backend requires an explicit take when returning a managed wide tuple from a manual function at " + s.sourcePath + ":" + arm64TupleSourceLine(n, s).str()
+		ret new Arm64Code
+	}
+	if (arm64ManualBorrowedPairParameter(n, s) or arm64ManualBorrowedWideTupleParameter(n, s) or arm64ManualBorrowedTupleLane(n, s)) and !arm64ManualBorrowedTupleReturn(n, resultIndex, s)
+	{
+		s.error = "Darwin/arm64 direct backend does not support returning borrowed managed tuple parameters at " + s.sourcePath + ":" + arm64TupleSourceLine(n, s).str()
+		ret new Arm64Code
+	}
+	if t.kind == TK.Interface { ret arm64InterfaceValueCode(n, t, s, 1) }
+	code = arm64ExpressionCode(n, s, 1)
+	arm64CodeAppend(code, arm64NormaliseCode(t))
+	if arm64ScalarFloatType(t) { arm64CodeAppend(code, arm64ConvertResultCode(t, arm64ExprType(n, s))) }
+	ret code
+}
+
+// arm64ForwardedReturn lowers a multi-result call to hidden locals and a normal
+// return, sharing result preservation, normalisation and deferred cleanup.
+fn arm64ForwardedReturn(n:Node, s:Arm64State) []Node
+{
+	statements = new([]Node)
+	if n.kind != N.Return or len(n.parts) != 1 or len(s.resultTypes) < 2 { ret statements }
+	call = n.parts[0]
+	for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+	sig = arm64CallSignature(call, s)
+	if sig == nil or len(sig.results) != len(s.resultTypes) { ret statements }
+	assignment = new Node(N.MultiAssign)
+	assignment.line = n.line
+	append(assignment.parts, call)
+	returned = new Node(N.Return)
+	returned.line = n.line
+	for i = 0; i < len(sig.results); i += 1
+	{
+		name = new Node(N.Name)
+		name.text = "$return-" + n.line.str() + "." + i.str() + "." + arm64TypeKey(sig.results[i])
+		append(assignment.extra, name)
+		value = name
+		source = IrBorrowResultSourceAt(s.currentSignature, i)
+		// Native call results acquire independent copies. A forwarded borrow
+		// must still name the caller's source, rather than a hidden local that
+		// exit cleanup releases before the outer caller can acquire its copy.
+		if len(source) > 0 and call.kind == N.Call and i < len(sig.borrowResultParameters)
+		{
+			parameter = sig.borrowResultParameters[i]
+			if parameter >= 0 and parameter < len(call.parts)
+			{
+				argument = call.parts[parameter]
+				for argument.kind == N.Group and len(argument.parts) == 1 { argument = argument.parts[0] }
+				if argument.kind == N.Name and argument.text == source
+				{
+					value = new Node(N.Name)
+					value.text = source
+				}
+			}
+		}
+		append(returned.parts, value)
+	}
+	append(statements, assignment)
+	append(statements, returned)
+	ret statements
+}

@@ -1,0 +1,65 @@
+@mod runtime
+
+fn syscallTimeNs(clockId:uint64) int64
+{
+	timespec = rawAlloc(16)
+	result:int64 = 0
+	if SyscallClockGettime != 0
+	{
+		result = syscall(SyscallClockGettime, clockId, timespec, 0, 0, 0, 0)
+	}
+	else
+	{
+		result = syscall(SyscallGettimeofday, timespec, 0, 0, 0, 0, 0)
+	}
+	if result < 0
+	{
+		rawFree(timespec)
+		ret 0
+	}
+	sec = rawLoad64(timespec, 0)
+	fraction = rawLoad64(timespec, 8)
+	rawFree(timespec)
+	if SyscallClockGettime != 0
+	{
+		ret sec * 1000000000 + fraction
+	}
+	ret sec * 1000000000 + fraction * 1000
+}
+
+fn nano() int64
+{
+	ret syscallTimeNs(ClockRealtime)
+}
+
+fn clock() int64
+{
+	ret syscallTimeNs(ClockMonotonic) / 1000000
+}
+
+fn now() int64
+{
+	ret nano() / 1000000000
+}
+
+fn sleep(ms:int64)
+{
+	if ms <= 0
+	{
+		ret
+	}
+	time = rawAlloc(16)
+	result:int64 = 0
+	rawStore64(time, 0, ms / 1000)
+	if SyscallNanosleep != 0
+	{
+		rawStore64(time, 8, (ms % 1000) * 1000000)
+		result = syscall(SyscallNanosleep, time, 0, 0, 0, 0, 0)
+	}
+	else
+	{
+		rawStore64(time, 8, (ms % 1000) * 1000)
+		result = syscall(SyscallSelect, 0, 0, 0, 0, time, 0)
+	}
+	rawFree(time)
+}

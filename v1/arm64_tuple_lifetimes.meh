@@ -1,0 +1,107 @@
+@mod mehc
+@dot compiler
+@dot strings
+
+fn arm64ResolvedPairTupleElement(t:SType, index:int64, s:Arm64State) SType
+{
+	if !arm64PairTupleLayout(t) { ret new SType(TK.Invalid, 0, "") }
+	ret arm64TupleElement(t, index, s)
+}
+
+fn arm64ManagedTupleLane(t:SType, s:Arm64State) bool
+{
+	ret arm64InterfaceReferenceType(t, s) or (t != nil and t.kind == TK.Interface and HasPrefix(t.name, "fn:")) or arm64StringType(t) or arm64PlainStructType(t, s) or arm64ClassReleasable(t, s) or (arm64ReferenceListType(t) and arm64CollectionReleasable(t, s)) or ((arm64MapType(t) or arm64SetType(t)) and arm64CollectionReleasable(t, s))
+}
+
+fn arm64ManagedPairTuple(t:SType, s:Arm64State) bool
+{
+	if !arm64SupportedPairTuple(t, s) { ret false }
+	ret arm64ManagedTupleLane(arm64ResolvedPairTupleElement(t, 0, s), s) or arm64ManagedTupleLane(arm64ResolvedPairTupleElement(t, 1, s), s)
+}
+
+fn arm64RetainPairTuple(t:SType, s:Arm64State) string
+{
+	if !arm64ManagedPairTuple(t, s) { ret "" }
+	assembly = "  stp x0, x1, [sp, #-16]!\n"
+	for index = 0; index < 2; index += 1
+	{
+		element = arm64ResolvedPairTupleElement(t, index, s)
+		if !arm64ManagedTupleLane(element, s) { continue }
+		if arm64PlainStructType(element, s)
+		{
+			assembly += "  ldr x0, [sp, #" + (index * 8).str() + "]\n" + arm64CopyStruct(element, s, 0)
+			assembly += "  str x0, [sp, #" + (index * 8).str() + "]\n"
+			continue
+		}
+		symbol = "_mehfn.strRetain"
+		if arm64ClassType(element, s) { symbol = "_mehfn.retain" }
+		else if arm64ReferenceListType(element) { symbol = "_mehfn.listRetain" }
+		else if arm64MapType(element) { symbol = "_mehfn.mapRetain" }
+		else if arm64SetType(element) { symbol = "_mehfn.setRetain" }
+		assembly += "  ldr x0, [sp, #" + (index * 8).str() + "]\n  bl " + symbol + "\n"
+	}
+	ret assembly + "  ldp x0, x1, [sp], #16\n"
+}
+
+fn arm64OwnPairTuple(n:Node, t:SType, s:Arm64State) string
+{
+	if !arm64ManagedPairTuple(t, s) { ret "" }
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64OwnPairTuple(n.parts[0], t, s) }
+	if arm64ManualBorrowedPairParameter(n, s) { ret "" }
+	// Managed map reads retain both returned lanes before leaving mapGet, so a
+	// manual function receives an owned pair it must release or transfer.
+	if n.kind == N.Index and len(n.parts) == 2 and arm64MapType(arm64ExprType(n.parts[0], s)) { ret "" }
+	// Both direct channel receive forms transfer the channel's owned tuple
+	// lanes to the expression result; retaining here would create an extra ref.
+	if arm64ChannelReceive(n, s) { ret "" }
+	manualMove = arm64ManualTupleTakeSource(n, s) or arm64ManualOwnedTupleLocal(n, s)
+	if s.currentSignature != nil and s.currentSignature.ownership == "manual" and !manualMove
+	{
+		line = n.line
+		if line <= 0 { line = s.sourceLine }
+		if line <= 0 { line = 1 }
+		s.error = "Darwin/arm64 direct backend does not support managed tuple ownership in manual functions at " + s.sourcePath + ":" + line.str()
+		ret ""
+	}
+	if manualMove { ret "" }
+	if n.kind == N.Tuple or n.kind == N.Call or n.kind == N.MemberCall or n.kind == N.CallIndirect or n.kind == N.MatchExpr { ret "" }
+	if n.kind == N.Index and arm64OwnedListRead(n, s) { ret "" }
+	ret arm64RetainPairTuple(t, s)
+}
+
+fn arm64ReleasePairTuple(t:SType, s:Arm64State) string
+{
+	first = arm64ResolvedPairTupleElement(t, 0, s)
+	second = arm64ResolvedPairTupleElement(t, 1, s)
+	assembly = ""
+	if arm64ManagedTupleLane(first, s)
+	{
+		if arm64ManagedTupleLane(second, s) { assembly += "  str x1, [sp, #-16]!\n" }
+		assembly += arm64ReleaseReference(first, s)
+		if arm64ManagedTupleLane(second, s) { assembly += "  ldr x0, [sp], #16\n" }
+	}
+	else { assembly += "  mov x0, x1\n" }
+	if arm64ManagedTupleLane(second, s) { assembly += arm64ReleaseReference(second, s) }
+	ret assembly
+}
+
+fn arm64StorePairTupleSlot(t:SType, slot:int64, s:Arm64State) string
+{
+	if !arm64ManagedPairTuple(t, s)
+	{
+		ret "  str x0, [sp, #" + (slot * 8).str() + "]\n  str x1, [sp, #" + ((slot + 1) * 8).str() + "]\n"
+	}
+	assembly = "  stp x0, x1, [sp, #-16]!\n"
+	assembly += "  ldr x10, [sp, #" + (slot * 8 + 16).str() + "]\n  ldr x11, [sp, #" + ((slot + 1) * 8 + 16).str() + "]\n"
+	assembly += "  str x0, [sp, #" + (slot * 8 + 16).str() + "]\n  str x1, [sp, #" + ((slot + 1) * 8 + 16).str() + "]\n"
+	flag, borrowed = s.borrowedReferenceSlots[slot]
+	done = ""
+	if borrowed
+	{
+		done = arm64Label(s)
+		assembly += "  ldr x12, [sp, #" + (flag * 8 + 16).str() + "]\n  mov x13, #1\n  str x13, [sp, #" + (flag * 8 + 16).str() + "]\n  cbz x12, " + done + "\n"
+	}
+	assembly += "  mov x0, x10\n  mov x1, x11\n" + arm64ReleasePairTuple(t, s)
+	if borrowed { assembly += done + ":\n" }
+	ret assembly + "  ldp x0, x1, [sp], #16\n"
+}

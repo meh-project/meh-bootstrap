@@ -1,0 +1,37 @@
+@mod mehc
+@dot compiler
+@dot os
+
+// Internal comparison selector. LLVM runtime artefact identities do not use
+// this direct-backend argument transport choice.
+fn arm64CoroutineArgumentPipeline() string
+{
+	mode, _ = Getenv("MEH_ARM64_CORO_ARGS")
+	if len(mode) == 0 or mode == "inline-five" { ret "inline-five-v1" }
+	if mode == "packed" { ret "packed-v1" }
+	diagnosticMessage("error: unknown MEH_ARM64_CORO_ARGS '" + mode + "'; choose packed or inline-five")
+	diagnosticExit(1)
+	ret ""
+}
+
+fn arm64InlineFiveArguments(params:[]SType) string
+{
+	// Every parameter is one raw word and fits its register bank. The first
+	// four words use the existing descriptor buffer; the fifth borrows the
+	// embedded channel waiter until the wrapper has loaded all arguments.
+	prefix = new([]SType)
+	floating = arm64ScalarFloatType(params[4])
+	register = int64(0)
+	for i = 0; i < 4; i += 1
+	{
+		append(prefix, params[i])
+		if arm64ScalarFloatType(params[i]) == floating { register += 1 }
+	}
+	assembly = arm64LoadCallArgumentsFrom(prefix, 0, 0, "x11")
+	bank = "x"
+	if floating { bank = "d" }
+	// Stable descriptor ABI: waiter slot 72 minus inline arguments 112.
+	assembly += "  ldur " + bank + register.str() + ", [x11, #-40]\n"
+	assembly += "  stur xzr, [x11, #-40]\n"
+	ret assembly
+}

@@ -1,0 +1,76 @@
+@mod mehc
+@dot os
+@dot json
+@inc object
+
+// cmdLibAbi prints the Meh shared-library ABI contract embedded in a shared
+// library. The contract records the exported ABI-safe structs, their byte
+// layout and layout hashes, and the exported functions, so a consumer can
+// verify its own declarations before linking.
+fn cmdLibAbi(path:string) int64
+{
+	if len(path) == 0
+	{
+		diagnosticMessage("error: mehc lib abi requires a shared library path")
+		ret 1
+	}
+	data, readErr = ReadfileBytes(path)
+	if readErr != nil
+	{
+		diagnosticMessage("error: could not read '" + path + "': " + readErr.str())
+		ret 1
+	}
+	parsed, parseErr = object.Parse(data)
+	if parseErr != nil
+	{
+		diagnosticMessage("error: '" + path + "' is not a recognised object: " + parseErr.str())
+		ret 1
+	}
+	section, found = findAbiSection(parsed)
+	if !found
+	{
+		diagnosticMessage("error: no embedded Meh ABI contract in '" + path + "'")
+		ret 1
+	}
+	if section.offset < 0 or section.size <= 0 or section.offset + section.size > len(data)
+	{
+		diagnosticMessage("error: invalid Meh ABI section extent in '" + path + "'")
+		ret 1
+	}
+	contract = str(data, section.offset, section.size)
+	value, jsonErr = json.Parse(contract)
+	if jsonErr != nil
+	{
+		diagnosticMessage("error: embedded Meh ABI contract is not valid JSON: " + jsonErr.str())
+		ret 1
+	}
+	schema = value.Get("schema").Str()
+	if schema != "meh-shared-abi/v1"
+	{
+		diagnosticMessage("error: unsupported Meh shared ABI schema '" + schema + "'")
+		ret 1
+	}
+	// Write directly rather than through the buffered stdout path so the
+	// contract survives on hosts whose exit does not flush stdio.
+	_, writeErr = WriteStr(1, contract + "\n")
+	if writeErr != nil
+	{
+		diagnosticMessage("error: could not write the Meh ABI contract: " + writeErr.str())
+		ret 1
+	}
+	ret 0
+}
+
+// findAbiSection locates the platform's Meh ABI section in a parsed object.
+fn findAbiSection(o:object.Object) object.Section, bool
+{
+	if o.format == object.FormatMachO or o.format == object.FormatFatMachO
+	{
+		section, found = object.FindSection(o, "__DATA", "__meh_abi")
+		ret section, found
+	}
+	section, found = object.FindSection(o, "", ".data.meh.abi")
+	if found { ret section, true }
+	platform, ok = object.FindSection(o, "", ".data$meh_abi")
+	ret platform, ok
+}

@@ -1,0 +1,102 @@
+@mod os
+
+fn osStatMetadata(path:string) int64, int64, int64, error
+{
+	data = rawAlloc(256)
+	result = syscall(SyscallStat64, syscallStringData(path), data, 0, 0, 0, 0)
+	if result < 0
+	{
+		e = syscallError(result)
+		rawFree(data)
+		ret 0, 0, 0, e
+	}
+	mode = rawLoad32(data, DarwinStatModeOffset)
+	size = rawLoad64(data, DarwinStatSizeOffset)
+	mtime = rawLoad64(data, DarwinStatMtimeOffset)
+	rawFree(data)
+	ret size, mtime, mode, nil
+}
+
+fn osStatIdentity(path:string) int64, int64, int64, error
+{
+	data = rawAlloc(256)
+	result = syscall(SyscallStat64, syscallStringData(path), data, 0, 0, 0, 0)
+	if result < 0
+	{
+		errno = -result
+		rawFree(data)
+		ret 0, 0, errno, syscallError(result)
+	}
+	device = int(rawLoad32(data, 0))
+	inode = rawLoad64(data, 8)
+	rawFree(data)
+	ret device, inode, 0, nil
+}
+
+fn osReadDirectory(path:string) []string, error
+{
+	fd, e = OpenFd(path, "r", 0)
+	if e != nil
+	{
+		ret new([]string), e
+	}
+	buffer = rawAlloc(8192)
+	position = rawAlloc(8)
+	rawStore64(position, 0, 0)
+	names = new([]string)
+	for
+	{
+		count = syscall(SyscallGetdirentries64, uint(fd), buffer, 8192, position, 0, 0)
+		if count < 0
+		{
+			Close(fd)
+			rawFree(position)
+			rawFree(buffer)
+			ret new([]string), syscallError(count)
+		}
+		if count == 0
+		{
+			break
+		}
+		offset = 0
+		for
+		{
+			if offset >= count
+			{
+				break
+			}
+			record = rawLoad32(buffer, offset + 16) % 65536
+			nameLength = rawLoad8(buffer, offset + 18)
+			if record < 21 or offset + 21 + nameLength > count
+			{
+				Close(fd)
+				rawFree(position)
+				rawFree(buffer)
+				ret new([]string), error("invalid darwin directory entry")
+			}
+			if nameLength > 0
+			{
+				nameBytes = bytes(nameLength)
+				nameItems = rawLoadPtr(rawAddr(nameBytes), 24)
+				for j = 0; j < nameLength; j += 1
+				{
+					rawStore8(nameItems, j, rawLoad8(buffer, offset + 21 + j))
+				}
+				name = str(nameBytes, 0, nameLength)
+				if name != "." and name != ".."
+				{
+					append(names, name)
+				}
+			}
+			offset += record
+		}
+	}
+	ce = Close(fd)
+	rawFree(position)
+	rawFree(buffer)
+	if ce != nil
+	{
+		ret new([]string), ce
+	}
+	ret names, nil
+}

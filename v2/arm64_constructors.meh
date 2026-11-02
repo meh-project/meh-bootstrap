@@ -1,0 +1,48 @@
+@mod mehc
+@dot compiler
+
+// A fallible constructor returns the allocated object even when init fails.
+fn arm64ConstructorSignature(n:Node, s:Arm64State) FnSig
+{
+	if n.kind != N.New { ret nil }
+	t = arm64ExprType(n, s)
+	if !arm64ClassType(t, s) { ret nil }
+	init = arm64ClassInfo(t, s).methods["init"]
+	if init == nil or len(init.results) != 1 or init.results[0].kind != TK.Err { ret nil }
+	sig = new FnSig
+	append(sig.results, t)
+	append(sig.results, init.results[0])
+	ret sig
+}
+
+fn arm64NewClass(n:Node, t:SType, s:Arm64State, depth:int64) string
+{
+	info = arm64ClassInfo(t, s)
+	if info == nil { s.error = "Darwin/arm64 direct backend cannot find class layout for '" + t.name + "'"; ret "" }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = arm64PutInt(arm64ClassSize(info, s)) + "  bl _mehfn.classAlloc\n  str x0, [sp, #" + base.str() + "]\n"
+	for i = 0; i < len(info.fields); i += 1
+	{
+		offset = arm64ClassFieldOffset(info, i, s)
+		if arm64StorageSize(info.fields[i].typ, s) == 0
+		{
+			s.error = "Darwin/arm64 direct backend does not support constructor field '" + arm64ClassName(t, s) + "." + info.fields[i].name + "' of type '" + arm64TypeKey(info.fields[i].typ) + "' at " + s.sourcePath + ":" + s.sourceLine.str()
+			ret ""
+		}
+		if arm64PlainStructType(info.fields[i].typ, s)
+		{
+			assembly += arm64ZeroStruct(info.fields[i].typ, s) + "  ldr x9, [sp, #" + base.str() + "]\n  str x0, [x9, #" + offset.str() + "]\n  mov x0, x9\n"
+		}
+		else if info.fields[i].typ.kind == TK.Str
+		{
+			assembly += arm64StringValue("", s) + "  ldr x9, [sp, #" + base.str() + "]\n  str x0, [x9, #" + offset.str() + "]\n  mov x0, x9\n"
+		}
+		else if info.fields[i].typ.kind == TK.Bool { assembly += "  strb wzr, [x0, #" + offset.str() + "]\n" }
+		else if arm64StorageSize(info.fields[i].typ, s) < 8 { assembly += "  str wzr, [x0, #" + offset.str() + "]\n" }
+		else { assembly += "  str xzr, [x0, #" + offset.str() + "]\n" }
+	}
+	if info.methods["init"] != nil { assembly += arm64ClassInitCall(n, arm64ClassName(t, s), s, depth, base) }
+	else if len(n.parts) > 0 { s.error = "class '" + t.name + "' has no initializer accepting arguments"; ret "" }
+	if arm64ConstructorSignature(n, s) != nil { assembly += "  mov x1, x0\n" }
+	ret assembly + "  ldr x0, [sp, #" + base.str() + "]\n"
+}

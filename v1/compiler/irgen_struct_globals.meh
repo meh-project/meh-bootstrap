@@ -1,0 +1,100 @@
+@mod compiler
+
+extend class IrGen
+{
+	fn structGlobalKey(n:Node) string
+	{
+		if n.kind == N.Name and self.slots[n.text] == "" and self.varGlobals[n.text] != "" { ret n.text }
+		if n.kind == N.Member and len(n.parts) == 1 and n.parts[0].kind == N.Name
+		{
+			pkg = n.parts[0].text
+			if self.slotTypes[pkg] == nil and (pkg == self.moduleName or self.moduleLoaded(pkg)) and self.varGlobals[n.text] != "" { ret n.text }
+		}
+		ret ""
+	}
+
+	// Default records need nested storage; mutable lists need heap headers.
+	// Explicit managed values reuse ordinary construction and ownership.
+	fn emitStructGlobalDefaults()
+	{
+		defaults = new([]Node)
+		initialisers = new Node(N.Function)
+		initialisers.text = "__meh_record_globals_init"
+		// Imported directives are present in items too, so moduleName reflects
+		// the last registered module rather than the source program's owner.
+		initialisers.text2 = self.primaryModule
+		initKey = initialisers.text
+		if initialisers.text2 != "" and initialisers.text2 != "main" { initKey = initialisers.text2 + "." + initialisers.text }
+		for self.functions[initKey] != nil
+		{
+			initialisers.text += "_"
+			initKey = initialisers.text
+			if initialisers.text2 != "" and initialisers.text2 != "main" { initKey = initialisers.text2 + "." + initialisers.text }
+		}
+		for n = self.moduleGlobals
+		{
+			t = self.varTypes[n.text]
+			isRecord = self.isValueStruct(t)
+			isClass = t.kind == TK.Struct and self.structs[t.name] != nil and self.structs[t.name].isClass
+			if t.kind == TK.Float and len(n.parts) > 0
+			{
+				_, folded = self.foldFloatGlobal(n.parts[0])
+				if folded { continue }
+			}
+			if !isRecord and !isClass and t.kind != TK.Map and t.kind != TK.List and t.kind != TK.Interface and t.kind != TK.Float and t.kind != TK.Mutex and t.kind != TK.WaitGroup and t.kind != TK.Chan { continue }
+			if isRecord or t.kind == TK.List and len(n.parts) == 0 { append(defaults, n) }
+			if len(n.parts) > 0
+			{
+				assignment = new Node(N.VarDecl)
+				assignment.text = n.text
+				assignment.parts = n.parts
+				assignment.source = n.source
+				assignment.line = n.line
+				append(initialisers.tail, assignment)
+			}
+		}
+		if len(defaults) == 0 and len(initialisers.tail) == 0 { ret }
+		// Reuse ordinary expression lowering and ownership in declaration order.
+		if len(initialisers.tail) > 0
+		{
+			initSig = new FnSig
+			initSig.module = initialisers.text2
+			self.functions[initKey] = initSig
+			self.genFunction(initialisers)
+		}
+		append(self.globals, "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @meh.globals.defaults, ptr null }]")
+		self.fnOut = new([]string)
+		self.inFunction = true
+		self.counter = 0
+		self.emit("define internal void @meh.globals.defaults() {")
+		self.emit("entry:")
+		for n = defaults
+		{
+			t = self.varTypes[n.text]
+			if t.kind == TK.List
+			{
+				value = self.temp()
+				constructor = "listNew(i64 0, i64 0)"
+				if self.isByteList(t) { constructor = "bytesNew(i64 0)" }
+				self.emit("  " + value + " = call ptr @mehfn." + constructor)
+				self.emit("  store ptr " + value + ", ptr " + self.varGlobals[n.text] + ", align 8")
+			}
+			else { self.storeDefault(self.varGlobals[n.text], t) }
+		}
+		if len(initialisers.tail) > 0 { self.emit("  call void " + self.userFunctionName(initialisers.text, self.functions[initKey]) + "()") }
+		self.emit("  ret void")
+		self.emit("}")
+		for line = self.fnOut { append(self.functionsOut, line) }
+	}
+
+	// Global record storage owns its fields independently of borrowed sources.
+	fn storeStructGlobal(slot:string, typ:SType, value:ExprValue)
+	{
+		stored = value.value
+		if !value.owned { stored = self.copyStructValue(stored, typ.name) }
+		old = self.temp()
+		self.emit("  " + old + " = load ptr, ptr " + slot + ", align 8")
+		self.emit("  store ptr " + stored + ", ptr " + slot + ", align 8")
+		self.emitFieldRelease(old, typ)
+	}
+}

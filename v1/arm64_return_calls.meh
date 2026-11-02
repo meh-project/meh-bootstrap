@@ -1,0 +1,65 @@
+@mod mehc
+@dot compiler
+
+fn arm64CanReturnValue(n:Node, t:SType, s:Arm64State) bool
+{
+	ret arm64CanPassArgument(t, n, s)
+}
+
+fn arm64ManualBorrowedTupleReturn(n:Node, resultIndex:int64, s:Arm64State) bool
+{
+	if s.currentSignature == nil or s.currentFunction == nil { ret false }
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64ManualBorrowedTupleReturn(n.parts[0], resultIndex, s) }
+	if n.kind != N.Name { ret false }
+	for index, parameter = s.currentFunction.extra
+	{
+		if parameter.text == n.text and arm64ManualBorrowedTupleResultSourceAt(s.currentSignature, index, resultIndex, s) { ret true }
+	}
+	ret false
+}
+
+fn arm64ReturnExpression(n:Node, t:SType, resultIndex:int64, s:Arm64State) string
+{
+	manualBorrowedWideResult = arm64ManagedWideTuple(t, s) and arm64ManualBorrowedTupleReturn(n, resultIndex, s)
+	if arm64ManagedWideTuple(t, s) and s.currentSignature != nil and s.currentSignature.ownership == "manual" and !arm64ManualTupleTakeSource(n, s) and !manualBorrowedWideResult
+	{
+		s.error = "Darwin/arm64 direct backend requires an explicit take when returning a managed wide tuple from a manual function at " + s.sourcePath + ":" + arm64TupleSourceLine(n, s).str()
+		ret ""
+	}
+	if (arm64ManualBorrowedPairParameter(n, s) or arm64ManualBorrowedWideTupleParameter(n, s) or arm64ManualBorrowedTupleLane(n, s)) and !arm64ManualBorrowedTupleReturn(n, resultIndex, s)
+	{
+		s.error = "Darwin/arm64 direct backend does not support returning borrowed managed tuple parameters at " + s.sourcePath + ":" + arm64TupleSourceLine(n, s).str()
+		ret ""
+	}
+	if t.kind == TK.Interface { ret arm64InterfaceValue(n, t, s, 1) }
+	assembly = arm64Expr(n, s, 1) + arm64Normalise(t)
+	if arm64ScalarFloatType(t) { assembly += arm64ConvertResult(t, arm64ExprType(n, s)) }
+	ret assembly
+}
+
+// arm64ForwardedReturn lowers a multi-result call to hidden locals and a normal
+// return, sharing result preservation, normalisation and deferred cleanup.
+fn arm64ForwardedReturn(n:Node, s:Arm64State) []Node
+{
+	statements = new([]Node)
+	if n.kind != N.Return or len(n.parts) != 1 or len(s.resultTypes) < 2 { ret statements }
+	call = n.parts[0]
+	for call.kind == N.Group and len(call.parts) == 1 { call = call.parts[0] }
+	sig = arm64CallSignature(call, s)
+	if sig == nil or len(sig.results) != len(s.resultTypes) { ret statements }
+	assignment = new Node(N.MultiAssign)
+	assignment.line = n.line
+	append(assignment.parts, call)
+	returned = new Node(N.Return)
+	returned.line = n.line
+	for i = 0; i < len(sig.results); i += 1
+	{
+		name = new Node(N.Name)
+		name.text = "$return-" + n.line.str() + "." + i.str() + "." + arm64TypeKey(sig.results[i])
+		append(assignment.extra, name)
+		append(returned.parts, name)
+	}
+	append(statements, assignment)
+	append(statements, returned)
+	ret statements
+}

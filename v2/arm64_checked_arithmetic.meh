@@ -1,0 +1,32 @@
+@mod mehc
+@dot compiler
+
+// arm64TrapAt passes a source location to one of the runtime's fatal helpers.
+fn arm64TrapAt(node:Node, s:Arm64State, symbol:string) string
+{
+	fileLabel = ".Lmehfile" + s.nextLabel.str()
+	s.nextLabel += 1
+	path = node.source
+	if len(path) == 0 { path = s.sourcePath }
+	if len(path) == 0 { path = "source" }
+	line = node.line
+	if line <= 0 { line = s.sourceLine }
+	append(s.stringData, ".section __TEXT,__const\n" + fileLabel + ":\n  .byte " + arm64LiteralBytes(path) + ", 0\n")
+	ret "  adrp x0, " + fileLabel + "@PAGE\n  add x0, x0, " + fileLabel + "@PAGEOFF\n  mov x1, #" + line.str() + "\n  bl " + symbol + "\n"
+}
+
+// Checked integer operations use the canonical 64-bit arithmetic width.
+// The left operand is in x9, the right operand and result in x0.
+fn arm64CheckedArithmetic(op:string, node:Node, s:Arm64State) string
+{
+	label = "Lmehov" + s.nextLabel.str()
+	s.nextLabel += 1
+	assembly = ""
+	match op
+	{
+		case "+": assembly = "  adds x0, x9, x0\n  b.vc " + label + "\n"
+		case "-": assembly = "  subs x0, x9, x0\n  b.vc " + label + "\n"
+		case "*": assembly = "  smulh x10, x9, x0\n  mul x0, x9, x0\n  asr x11, x0, #63\n  cmp x10, x11\n  b.eq " + label + "\n"
+	}
+	ret assembly + arm64TrapAt(node, s, "_mehfn.arithOverflow") + label + ":\n"
+}

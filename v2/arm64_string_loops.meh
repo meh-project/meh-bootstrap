@@ -1,0 +1,92 @@
+@mod mehc
+@dot compiler
+
+fn arm64StringLoopSource(n:Node) Node
+{
+	if n.parts[0].kind == N.VarDecl { ret n.parts[0].parts[0] }
+	ret n.extra[0]
+}
+
+fn arm64StringIteration(n:Node, s:Arm64State) bool
+{
+	if !arm64ListIteration(n) and !(n.kind == N.For and !n.flag and len(n.parts) == 1 and n.parts[0].kind == N.MultiAssign and len(n.parts[0].extra) == 2 and len(n.extra) == 1 and len(n.more) == 0) { ret false }
+	ret arm64ExprType(arm64StringLoopSource(n), s).kind == TK.Str
+}
+
+fn arm64CollectStringIteration(n:Node, s:Arm64State)
+{
+	if len(n.text2) == 0 { n.text2 = "$string-loop-" + s.nextLabel.str(); s.nextLabel += 1 }
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	scope = arm64CopyLocalScope(s)
+	s.locals = scope.locals
+	s.localTypes = scope.types
+	for suffix = ["", ".position"]
+	{
+		s.locals[n.text2 + suffix] = s.localCount
+		s.localTypes[n.text2 + suffix] = new SType(TK.Int, 64, "")
+		s.localCount += 1
+	}
+	s.localTypes[n.text2] = new SType(TK.Str, 0, "")
+	names = new([]string)
+	if n.parts[0].kind == N.VarDecl { append(names, n.parts[0].text) }
+	else { for name = n.parts[0].extra { append(names, name.text) } }
+	for i = 0; i < len(names); i += 1
+	{
+		if names[i] == "_" { continue }
+		s.locals[names[i]] = s.localCount
+		width = 32
+		if len(names) == 2 and i == 0 { width = 64 }
+		s.localTypes[names[i]] = new SType(TK.Int, width, "")
+		s.localCount += 1
+	}
+	arm64CollectLocals(n.tail, s)
+	arm64RegisterIterationDefers(n.tail, scope, s)
+	s.blockScopes[n.text2] = scope
+	s.locals = parentLocals
+	s.localTypes = parentTypes
+}
+
+fn arm64StringIterationRune(positionSlot:int64, s:Arm64State) string
+{
+	decoder = arm64StackAddress("x1", positionSlot) + "  bl _mehfn.strNextRune\n"
+	if s.tsanUserFunction { ret decoder }
+	slowLabel = arm64Label(s)
+	readyLabel = arm64Label(s)
+	// The caller checked the byte position against the retained string's length.
+	// Preserve the decoder's invalid/truncated UTF-8 handling on the slow path.
+	ret "  ldr x9, [x0, #8]\n  ldrb w9, [x9, x10]\n  tbnz w9, #7, " + slowLabel + "\n" +
+		"  mov x0, x9\n  add x10, x10, #1\n  str x10, [sp, #" + positionSlot.str() + "]\n  b " + readyLabel + "\n" +
+		slowLabel + ":\n" + decoder + readyLabel + ":\n"
+}
+
+fn arm64EmitStringIteration(n:Node, s:Arm64State, epilogue:string)
+{
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	source = arm64StringLoopSource(n)
+	assembly = arm64Expr(source, s, 1) + arm64OwnString(source, arm64ExprType(source, s), s, 1)
+	scope = s.blockScopes[n.text2]
+	if scope == nil { s.error = "Darwin/arm64 direct backend is missing string loop locals at " + s.sourcePath + ":" + n.line.str(); ret }
+	s.locals = scope.locals
+	s.localTypes = scope.types
+	sourceSlot = arm64Slot(s, n.text2) * 8
+	positionSlot = arm64Slot(s, n.text2 + ".position") * 8
+	startLabel = arm64Label(s)
+	endLabel = arm64Label(s)
+	s.out += assembly + arm64StoreStringSlot(s, sourceSlot / 8) + "  str xzr, [sp, #" + positionSlot.str() + "]\n  ldr x0, [sp, #" + sourceSlot.str() + "]\n  cbz x0, " + endLabel + "\n" + startLabel + ":\n"
+	s.out += "  ldr x0, [sp, #" + sourceSlot.str() + "]\n  ldr x9, [x0, #24]\n  ldr x10, [sp, #" + positionSlot.str() + "]\n  cmp x10, x9\n  b.ge " + endLabel + "\n"
+	name = n.parts[0].text
+	if n.parts[0].kind == N.MultiAssign
+	{
+		index = n.parts[0].extra[0].text
+		if index != "_" { s.out += "  str x10, [sp, #" + (arm64Slot(s, index) * 8).str() + "]\n" }
+		name = n.parts[0].extra[1].text
+	}
+	s.out += arm64StringIterationRune(positionSlot, s)
+	if name != "_" { s.out += "  str x0, [sp, #" + (arm64Slot(s, name) * 8).str() + "]\n" }
+	arm64EmitCollectionLoopBody(n, scope, parentLocals, sourceSlot / 8, s, epilogue, endLabel, startLabel)
+	s.out += "  b " + startLabel + "\n" + endLabel + ":\n" + arm64ClearStringSlot(s, sourceSlot / 8)
+	s.locals = parentLocals
+	s.localTypes = parentTypes
+}

@@ -1,0 +1,63 @@
+@mod mehc
+@dot compiler
+
+fn arm64ListElementAssignable(t:SType, n:Node, s:Arm64State) bool
+{
+	value = arm64ExprType(n, s)
+	ret arm64CanAssign(t, n, s) or (arm64ScalarFloatType(t) and (arm64IntegerType(value) or arm64ScalarFloatType(value)))
+}
+
+// Lists store each widened float32/float64 as one unchanged eight-byte word.
+fn arm64ListElementWord(n:Node, t:SType, s:Arm64State, depth:int64) string
+{
+	if t.kind == TK.Tuple
+	{
+		base = (s.scratchBase + depth * s.scratchStride) * 8
+		if arm64SupportedPairTuple(t, s)
+		{
+			assembly = arm64Expr(n, s, depth) + arm64OwnPairTuple(n, t, s)
+			assembly += "  str x0, [sp, #" + base.str() + "]\n  str x1, [sp, #" + (base + 8).str() + "]\n"
+			assembly += arm64PutInt(16) + "  bl _mehfn.runtimeRawAlloc\n  str x0, [sp, #" + (base + 16).str() + "]\n"
+			assembly += "  ldr x9, [sp, #" + base.str() + "]\n  ldr x10, [sp, #" + (base + 8).str() + "]\n  ldr x11, [sp, #" + (base + 16).str() + "]\n  stp x9, x10, [x11]\n  mov x0, x11\n"
+			ret assembly
+		}
+		words = arm64WideTupleWords(t)
+		if words > 0
+		{
+			assembly = arm64Expr(n, s, depth) + "  str x0, [sp, #-16]!\n"
+			assembly += arm64PutInt(words * 8) + "  bl _mehfn.runtimeRawAlloc\n  str x0, [sp, #8]\n"
+			for word = 0; word < words; word += 1
+			{
+				assembly += "  ldr x9, [sp]\n  ldr x10, [x9, #" + (word * 8).str() + "]\n  ldr x11, [sp, #8]\n  str x10, [x11, #" + (word * 8).str() + "]\n"
+			}
+			ret assembly + "  ldr x0, [sp, #8]\n  add sp, sp, #16\n"
+		}
+		s.error = "Darwin/arm64 direct backend supports list tuple elements only for supported scalar or reference tuples at " + s.sourcePath + ":" + s.sourceLine.str()
+		ret ""
+	}
+	assembly = arm64Expr(n, s, depth)
+	if arm64ScalarFloatType(t) { ret assembly + arm64ConvertResult(t, arm64ExprType(n, s)) + "  fmov x0, d0\n" }
+	ret assembly + arm64Normalise(t)
+}
+
+fn arm64FloatArithmetic(op:string) string
+{
+	ret arm64FloatArithmeticOperands(op, "d0", "d1")
+}
+
+fn arm64FloatArithmeticOperands(op:string, left:string, right:string) string
+{
+	ret arm64FloatArithmeticDestination(op, "d0", left, right)
+}
+
+fn arm64FloatArithmeticDestination(op:string, destination:string, left:string, right:string) string
+{
+	match op
+	{
+		case "+": ret "  fadd " + destination + ", " + left + ", " + right + "\n"
+		case "-": ret "  fsub " + destination + ", " + left + ", " + right + "\n"
+		case "*": ret "  fmul " + destination + ", " + left + ", " + right + "\n"
+		case "/": ret "  fdiv " + destination + ", " + left + ", " + right + "\n"
+		default: ret ""
+	}
+}

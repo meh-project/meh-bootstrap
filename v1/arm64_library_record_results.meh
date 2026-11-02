@@ -1,0 +1,45 @@
+@mod mehc
+@dot compiler
+
+// Record pointers and C value aggregates have different tuple offsets. Keep
+// the complete private result alive while copying every C field and releasing
+// owned records; borrowed records remain rooted by the staged input copies.
+fn arm64LibraryRecordResults(sig:FnSig, records:[]StructInfo, layout:LibraryTupleLayout, privateBase:int64, resultBase:int64, s:Arm64State) string
+{
+	assembly = ""
+	indirect = arm64IndirectResults(sig.results)
+	if !indirect { assembly += arm64SaveResultRegisters(sig.results, privateBase) }
+	for index, t = sig.results
+	{
+		privateOffset = arm64ResultSlotOffset(sig.results, index)
+		if indirect { privateOffset = arm64ResultFieldOffset(sig.results, index) }
+		privateOffset += privateBase
+		info = records[index]
+		if info != nil
+		{
+			assembly += arm64StackAddress("x9", privateOffset) + "  ldr x0, [x9]\n"
+			retainFields = "  mov x2, #1\n"
+			if len(IrBorrowResultSourceAt(sig, index)) > 0 { retainFields = "  mov x2, xzr\n" }
+			assembly += arm64StackAddress("x1", resultBase + layout.offsets[index]) + retainFields + "  bl " + arm64LibraryRecordSymbol(t, s, true) + "\n"
+		}
+		else
+		{
+			for word = 0; word < arm64ABIWords(t); word += 1
+			{
+				load = "ldr x10"
+				store = "str x10"
+				if t.kind == TK.Bool { load = "ldrb w10"; store = "strb w10" }
+				assembly += arm64StackAddress("x9", privateOffset + word * 8) + "  " + load + ", [x9]\n"
+				assembly += arm64StackAddress("x9", resultBase + layout.offsets[index] + word * 8) + "  " + store + ", [x9]\n"
+			}
+		}
+	}
+	for index, t = sig.results
+	{
+		if records[index] == nil or len(IrBorrowResultSourceAt(sig, index)) > 0 { continue }
+		offset = arm64ResultSlotOffset(sig.results, index)
+		if indirect { offset = arm64ResultFieldOffset(sig.results, index) }
+		assembly += arm64StackAddress("x9", privateBase + offset) + "  ldr x0, [x9]\n" + arm64ReleaseStruct(t, s)
+	}
+	ret assembly
+}

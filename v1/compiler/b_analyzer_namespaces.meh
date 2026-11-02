@@ -1,0 +1,103 @@
+@mod compiler
+@inc syntax
+
+extend class Analyzer
+{
+	fn moduleLoaded(name:string) bool
+	{
+		ret self.loadedFiles[name] or self.loadedModules[name]
+	}
+
+	// Keep existing names stable until a different module declares the same
+	// name. The colliding declaration receives a module-qualified table key.
+	fn declarationKey(name:string, owner:string, previous:string) string
+	{
+		if previous != "" and previous != owner { ret owner + "." + name }
+		ret name
+	}
+
+	fn localTypeKey(name:string) string
+	{
+		module = self.curModule
+		if module == "" { module = self.regModule }
+		if module == "" { module = self.moduleName }
+		key = module + "." + name
+		if self.structs[key] != nil { ret key }
+		ret name
+	}
+
+	fn constantKey(name:string, module:string) string
+	{
+		key = module + "." + name
+		if self.constNodes[key] != nil { ret key }
+		ret name
+	}
+
+	fn bindConstant(n:syntax.Node, module:string)
+	{
+		key = self.constantKey(n.text, module)
+		if key != n.text
+		{
+			n.kind = syntax.N.Name
+			n.text = key
+			n.parts = new([]syntax.Node)
+		}
+	}
+	fn namespaceType(name:string, module:string) string
+	{
+		result = ""
+		start = 0
+		data = strbytes(name)
+		for i = 0; i <= len(data); i += 1
+		{
+			if i == len(data) or data[i] == 58 or data[i] == 59 or data[i] == 62
+			{
+				part = str(data, start, i - start)
+				if self.structs[module + "." + part] != nil { part = module + "." + part }
+				result = result + part
+				if i < len(data) { result = result + str(data, i, 1) }
+				start = i + 1
+			}
+		}
+		ret result
+	}
+
+	fn namespaceTypeNodes(n:syntax.Node, module:string)
+	{
+		if n.kind == syntax.N.Type { n.text = self.namespaceType(n.text, module) }
+		for child = n.parts { self.namespaceTypeNodes(child, module) }
+		for child = n.extra { self.namespaceTypeNodes(child, module) }
+		for child = n.tail { self.namespaceTypeNodes(child, module) }
+		for child = n.more { self.namespaceTypeNodes(child, module) }
+	}
+
+	fn resolveNamespaceTypes(items:[]syntax.Node)
+	{
+		for key = self.functionOrder
+		{
+			sig = self.functions[key]
+			self.namespaceTypeNodes(self.functionNodes[key], sig.module)
+			for i = 0; i < len(sig.paramNames); i += 1 { sig.paramNames[i] = self.namespaceType(sig.paramNames[i], sig.module) }
+			for i = 0; i < len(sig.resultNames); i += 1 { sig.resultNames[i] = self.namespaceType(sig.resultNames[i], sig.module) }
+		}
+		self.resolveNamespaceStructs(items)
+		self.resolveNamespaceStructs(self.moduleItems)
+	}
+
+	fn resolveNamespaceStructs(nodes:[]syntax.Node)
+	{
+		for n = nodes
+		{
+			if n.kind != syntax.N.Class and n.kind != syntax.N.Struct and n.kind != syntax.N.Union { continue }
+			module = self.structModules[n.text]
+			self.namespaceTypeNodes(n, module)
+			info = self.structs[n.text]
+			for i = 0; i < len(info.fieldNames); i += 1 { info.fieldNames[i] = self.namespaceType(info.fieldNames[i], module) }
+			for method, sig = info.methods
+			{
+				for i = 0; i < len(sig.paramNames); i += 1 { sig.paramNames[i] = self.namespaceType(sig.paramNames[i], module) }
+				for i = 0; i < len(sig.resultNames); i += 1 { sig.resultNames[i] = self.namespaceType(sig.resultNames[i], module) }
+			}
+		}
+	}
+}

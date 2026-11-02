@@ -1,0 +1,111 @@
+@mod mehc
+@dot compiler
+
+fn arm64GlobalInitialiserCallsConstructor(n:Node, s:Arm64State) bool
+{
+	if n.kind == N.New
+	{
+		name = arm64ClassName(arm64ExprType(n, s), s)
+		if name != "" and s.methodKeys[name + ".init"] != "" { ret true }
+	}
+	for child = n.parts { if arm64GlobalInitialiserCallsConstructor(child, s) { ret true } }
+	for child = n.extra { if arm64GlobalInitialiserCallsConstructor(child, s) { ret true } }
+	for child = n.more { if arm64GlobalInitialiserCallsConstructor(child, s) { ret true } }
+	ret false
+}
+
+fn arm64RegisterStructGlobalInitialiser(s:Arm64State)
+{
+	function = new Node(N.Function)
+	function.text = "__meh_record_globals_init"
+	for s.functions[function.text] != nil { function.text += "_" }
+	s.globalInitialiser = function
+	s.functions[function.text] = function
+	sig = new FnSig
+	sig.module = s.primaryModule
+	s.signatures[function.text] = sig
+	// A constructor can have observable effects even when its binding is unread.
+	for declaration = s.globalDeclarations
+	{
+		t = s.globalTypes[declaration.text]
+		if (arm64InterfaceReferenceType(t, s) or arm64ClassType(t, s) or arm64SyncType(t)) and len(declaration.parts) > 0 and (arm64CanAssign(t, declaration.parts[0], s) or arm64GlobalInitialiserCallsConstructor(declaration.parts[0], s))
+		{
+			s.usedGlobals[declaration.text] = true
+			continue
+		}
+		// Collection initialisers execute even when their binding is unread.
+		if len(declaration.parts) > 0 and (s.globalTypes[declaration.text].kind == TK.Chan or arm64MapStorageType(s.globalTypes[declaration.text], s) or arm64ListTypeFor(s.globalTypes[declaration.text], s))
+		{
+			s.usedGlobals[declaration.text] = true
+			continue
+		}
+		info = arm64ClassInfo(s.globalTypes[declaration.text], s)
+		if info == nil or info.isClass or info.isUnion or info.isVariant { continue }
+		if len(declaration.parts) > 0 and arm64GlobalInitialiserCallsConstructor(declaration.parts[0], s) { s.usedGlobals[declaration.text] = true }
+	}
+}
+
+// Reachable globals can expose further constructors and globals on the next pass.
+fn arm64UpdateStructGlobalInitialiser(s:Arm64State, reachable:map[string]bool) bool
+{
+	body = new([]Node)
+	for declaration = s.globalDeclarations
+	{
+		if !s.usedGlobals[declaration.text] or len(declaration.parts) == 0 { continue }
+		t = s.globalTypes[declaration.text]
+		if arm64ScalarFloatType(t)
+		{
+			_, folded = arm64FloatGlobalInitialiser(declaration.parts[0], s)
+			if folded { continue }
+		}
+		else if arm64ClassType(t, s) and declaration.parts[0].kind == N.NilLit { continue }
+		else if !arm64PlainStructType(t, s) and !arm64ClassType(t, s) and !arm64SyncType(t) and !arm64MapStorageType(t, s) and !arm64ListTypeFor(t, s) and t.kind != TK.Chan and !arm64InterfaceReferenceType(t, s) { continue }
+		assignment = new Node(N.VarDecl)
+		assignment.text = declaration.text
+		assignment.parts = declaration.parts
+		assignment.source = declaration.source
+		assignment.line = declaration.line
+		append(body, assignment)
+	}
+	if len(body) == len(s.globalInitialiser.tail) { ret false }
+	s.globalInitialiser.tail = body
+	s.globalInitialiser.source = body[0].source
+	arm64MarkReachable(s.globalInitialiser.text, s.functions, reachable)
+	ret true
+}
+
+// Global reference slots release the previous owner after storing the new one.
+fn arm64StoreOwnedGlobal(key:string, t:SType, s:Arm64State) string
+{
+	if arm64InterfaceReferenceType(t, s) { ret arm64StoreInterfaceGlobal(key, s) }
+	if t.kind == TK.Buffer
+	{
+		assembly = "  adrp x9, _var." + key + "@PAGE\n  add x9, x9, _var." + key + "@PAGEOFF\n" + arm64TsanWriteHook(8, "x9", 1, s)
+		assembly += "  ldr x10, [x9]\n  str x0, [x9]\n  mov x0, x10\n  bl _mehfn.bufferFree\n"
+		ret assembly
+	}
+	// String globals own their value even when a manual function replaces it.
+	if (!arm64StringType(t) and !arm64PlainStructType(t, s) and !arm64CollectionReleasable(t, s) and !arm64ClassReleasable(t, s)) or (s.currentSignature.ownership == "manual" and !arm64StringType(t)) { ret arm64GlobalStore(key, t, s) }
+	assembly = "  adrp x9, _var." + key + "@PAGE\n  add x9, x9, _var." + key + "@PAGEOFF\n" + arm64TsanWriteHook(8, "x9", 1, s) + "  ldr x10, [x9]\n  str x0, [x9]\n  mov x0, x10\n"
+	ret assembly + arm64ReleaseReference(t, s)
+}
+
+fn arm64StructGlobalDefaults(s:Arm64State) string
+{
+	assembly = ""
+	for key, used = s.usedGlobals
+	{
+		if !used { continue }
+		t = s.globalTypes[key]
+		declaration = s.globalNodes[key]
+		if declaration == nil { continue }
+		if arm64ListTypeFor(t, s) and len(declaration.parts) == 0
+		{
+			assembly += arm64ListEmpty(t, s) + arm64GlobalStore(key, t, s)
+		}
+		else if arm64PlainStructType(t, s) { assembly += arm64ZeroStruct(t, s) + arm64GlobalStore(key, t, s) }
+	}
+	if len(s.globalInitialiser.tail) > 0 { assembly += "  bl " + arm64Symbol(s.globalInitialiser.text, s.signatures[s.globalInitialiser.text], s.primaryModule) + "\n" }
+	if assembly == "" { ret "" }
+	ret ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n_meh.globals.defaults:\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n" + assembly + "  ldp x29, x30, [sp], #16\n  ret\n.section __DATA,__mod_init_func,mod_init_funcs\n.p2align 3\n  .quad _meh.globals.defaults\n"
+}

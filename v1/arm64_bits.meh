@@ -1,0 +1,22 @@
+@mod mehc
+@dot compiler
+
+fn arm64Ctz64(n:Node, s:Arm64State, depth:int64) string
+{
+	line = n.line
+	if line <= 0 { line = s.sourceLine }
+	if len(n.parts) != 1
+	{
+		s.error = "rawCtz64 requires one integer argument at " + s.sourcePath + ":" + line.str()
+		ret ""
+	}
+	t = arm64ExprType(n.parts[0], s)
+	if !arm64IntegerType(t)
+	{
+		s.error = "Darwin/arm64 direct backend requires an integer rawCtz64 argument; found '" + arm64TypeKey(t) + "' at " + s.sourcePath + ":" + line.str()
+		ret ""
+	}
+	// Reversing the bits turns trailing zeros into leading zeros. CLZ returns
+	// 64 for zero, matching llvm.cttz.i64 with is_zero_undef=false.
+	ret arm64Expr(n.parts[0], s, depth + 1) + "  rbit x0, x0\n  clz x0, x0\n"
+}

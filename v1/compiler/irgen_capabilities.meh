@@ -1,0 +1,74 @@
+@mod compiler
+
+extend class IrGen
+{
+	fn prepareInterfaceMetadata()
+	{
+		identities = new([]string)
+		names = new(map[string]string)
+		for interfaceName, _ = self.interfaces
+		{
+			if StrHasPrefix(interfaceName, "fn:") { continue }
+			identity = self.interfaceModules[interfaceName] + "." + interfaceName
+			append(identities, identity)
+			names[identity] = interfaceName
+		}
+		identities = SortStrings(identities)
+		self.interfaceOrder = new([]string)
+		for identity = identities { append(self.interfaceOrder, names[identity]) }
+	}
+
+	// Resolve signatures after every class and extension has been registered.
+	fn descriptorMethods(methods:map[string]FnSig) map[string]FnSig
+	{
+		resolved = new(map[string]FnSig)
+		for name, source = methods
+		{
+			sig = new FnSig
+			for parameter = source.paramNames
+			{
+				_, typeName = splitNameType(parameter)
+				append(sig.params, self.typeFromTypeName(typeName))
+			}
+			for typeName = source.resultNames
+			{
+				append(sig.results, self.typeFromTypeName(typeName))
+			}
+			resolved[name] = sig
+		}
+		ret resolved
+	}
+
+	fn interfaceDescriptor(className:string) string
+	{
+		existing, found = self.interfaceDescriptors[className]
+		if found { ret existing }
+		name = self.irName("@iface.descriptor." + className)
+		self.interfaceDescriptors[className] = name
+		words = new([]int64)
+		zero:int64 = 0
+		one:int64 = 1
+		for i = 0; i < (len(self.interfaceOrder) + 63) / 64; i += 1 { append(words, zero) }
+		info, hasClass = self.structs[className]
+		if hasClass and info.isClass
+		{
+			methods = self.descriptorMethods(info.methods)
+			for i = 0; i < len(self.interfaceOrder); i += 1
+			{
+				iface = self.interfaces[self.interfaceOrder[i]]
+				if InterfaceMethodsConform(methods, self.descriptorMethods(iface.methods))
+				{
+					words[i / 64] = words[i / 64] | (one << (i % 64))
+				}
+			}
+		}
+		entries = ""
+		for i = 0; i < len(words); i += 1
+		{
+			if i > 0 { entries = entries + ", " }
+			entries = entries + "i64 " + words[i].str()
+		}
+		append(self.globals, name + " = private constant [" + len(words).str() + " x i64] [" + entries + "], align 8")
+		ret name
+	}
+}

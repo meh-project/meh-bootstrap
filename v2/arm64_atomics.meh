@@ -1,0 +1,103 @@
+@mod mehc
+@dot compiler
+
+fn arm64AtomicAddTsan(n:Node, s:Arm64State, depth:int64) string
+{
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	width = int64(64)
+	if n.text == "rawAtomicAdd32" { width = 32 }
+	assembly = arm64Expr(n.parts[0], s, depth + 1) + "  str x0, [sp, #" + base.str() + "]\n"
+	assembly += arm64Expr(n.parts[1], s, depth + 1) + "  str x0, [sp, #" + (base + 8).str() + "]\n"
+	assembly += "  ldr x0, [sp, #" + base.str() + "]\n  ldr x1, [sp, #" + (base + 8).str() + "]\n"
+	if width == 32 { assembly += "  sxtw x1, w1\n" }
+	assembly += "  mov x2, #4\n  bl ___tsan_atomic" + width.str() + "_fetch_add\n"
+	assembly += "  ldr x10, [sp, #" + (base + 8).str() + "]\n"
+	if width == 32 { assembly += "  add w0, w0, w10\n  sxtw x0, w0\n" }
+	else { assembly += "  add x0, x0, x10\n" }
+	ret assembly
+}
+
+fn arm64AtomicCAS32Tsan(n:Node, s:Arm64State, depth:int64) string
+{
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = ""
+	for i = 0; i < 3; i += 1 { assembly += arm64StoreCallArgument(n.parts[i], arm64ExprType(n.parts[i], s), s, depth + 1, base + i * 8) }
+	assembly += "  ldr x0, [sp, #" + base.str() + "]\n"
+	assembly += "  ldr w9, [sp, #" + (base + 8).str() + "]\n  str w9, [sp, #" + (base + 8).str() + "]\n"
+	assembly += "  add x1, sp, #" + (base + 8).str() + "\n  ldr w2, [sp, #" + (base + 16).str() + "]\n"
+	assembly += "  mov x3, #4\n  mov x4, #2\n  bl ___tsan_atomic32_compare_exchange_strong\n"
+	assembly += "  ldr w0, [sp, #" + (base + 8).str() + "]\n  sxtw x0, w0\n"
+	ret assembly
+}
+
+fn arm64AtomicLoadTsan(n:Node, s:Arm64State, depth:int64) string
+{
+	width = int64(64)
+	if n.text == "rawAtomicLoad32" { width = 32 }
+	assembly = arm64Expr(n.parts[0], s, depth + 1) + "  mov x1, #0\n  bl ___tsan_atomic" + width.str() + "_load\n"
+	if width == 32 { assembly += "  mov w0, w0\n" }
+	ret assembly
+}
+
+fn arm64AtomicCAS32(n:Node, s:Arm64State, depth:int64) string
+{
+	line = n.line
+	if line <= 0 { line = s.sourceLine }
+	if len(n.parts) != 3
+	{
+		s.error = "rawAtomicCAS32 requires an address, expected value and replacement at " + s.sourcePath + ":" + line.str()
+		ret ""
+	}
+	if arm64TsanAtomicFunction(s) { ret arm64AtomicCAS32Tsan(n, s, depth) }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = ""
+	for i = 0; i < 3; i += 1
+	{
+		t = arm64ExprType(n.parts[i], s)
+		if !arm64IntegerType(t)
+		{
+			s.error = "Darwin/arm64 direct backend requires integer rawAtomicCAS32 argument " + (i + 1).str() + "; found '" + arm64TypeKey(t) + "' at " + s.sourcePath + ":" + line.str()
+			ret ""
+		}
+		assembly = assembly + arm64StoreCallArgument(n.parts[i], t, s, depth + 1, base + i * 8)
+	}
+	loop = arm64Label(s)
+	mismatch = arm64Label(s)
+	done = arm64Label(s)
+	assembly = assembly + "  ldr x9, [sp, #" + base.str() + "]\n  ldr x10, [sp, #" + (base + 8).str() + "]\n  ldr x11, [sp, #" + (base + 16).str() + "]\n"
+	// Retrying failed exclusive stores implements strong cmpxchg. The acquire
+	// load also supplies the ordering on a mismatched comparison.
+	ret assembly + loop + ":\n  ldaxr w12, [x9]\n  cmp w12, w10\n  b.ne " + mismatch + "\n  stlxr w13, w11, [x9]\n  cbnz w13, " + loop + "\n  b " + done + "\n" + mismatch + ":\n  clrex\n" + done + ":\n  sxtw x0, w12\n"
+}
+
+fn arm64AtomicLoad(n:Node, s:Arm64State, depth:int64) string
+{
+	line = n.line
+	if line <= 0 { line = s.sourceLine }
+	if len(n.parts) != 1
+	{
+		s.error = n.text + " requires one address at " + s.sourcePath + ":" + line.str()
+		ret ""
+	}
+	if !arm64IntegerType(arm64ExprType(n.parts[0], s))
+	{
+		s.error = n.text + " requires an integer address at " + s.sourcePath + ":" + line.str()
+		ret ""
+	}
+	if arm64TsanAtomicFunction(s) { ret arm64AtomicLoadTsan(n, s, depth) }
+	// Aligned scalar loads implement LLVM's monotonic ordering on ARM64.
+	// Loading w0 also zero-extends the 32-bit result, unlike signed atomic add.
+	register = "x0"
+	if n.text == "rawAtomicLoad32" { register = "w0" }
+	ret arm64Expr(n.parts[0], s, depth + 1) + "  ldr " + register + ", [x0]\n"
+}
+
+fn arm64CpuRelax(n:Node, s:Arm64State) string
+{
+	if len(n.parts) != 0
+	{
+		s.error = "rawCpuRelax requires no arguments at " + s.sourcePath + ":" + s.sourceLine.str()
+		ret ""
+	}
+	ret "  yield\n"
+}

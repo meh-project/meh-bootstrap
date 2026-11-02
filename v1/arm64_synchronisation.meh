@@ -1,0 +1,84 @@
+@mod mehc
+@dot compiler
+
+// Synchronisation handles are raw pointer words, freed explicitly by their owner.
+fn arm64SyncType(t:SType) bool
+{
+	ret t != nil and (t.kind == TK.Mutex or t.kind == TK.WaitGroup)
+}
+
+fn arm64SyncResult(t:SType, method:string) SType
+{
+	if t.kind == TK.Mutex
+	{
+		if method == "trylock" { ret new SType(TK.Bool, 0, "") }
+		if method == "lock" or method == "unlock" { ret new SType(TK.Void, 0, "") }
+	}
+	if t.kind == TK.WaitGroup
+	{
+		if method == "count" { ret new SType(TK.Int, 64, "") }
+		if method == "add" or method == "done" or method == "join" { ret new SType(TK.Void, 0, "") }
+	}
+	ret new SType(TK.Invalid, 0, "")
+}
+
+fn arm64SyncNew(n:Node, t:SType, s:Arm64State) string
+{
+	if len(n.parts) != 0 { s.error = "Darwin/arm64 synchronisation constructor requires no arguments at " + s.sourcePath + ":" + s.sourceLine.str(); ret "" }
+	s.usesCoroutines = true
+	if t.kind == TK.Mutex { ret "  bl _mehfn.mtxNew\n" }
+	ret "  bl _mehfn.wgNew\n"
+}
+
+fn arm64SyncCall(n:Node, s:Arm64State, depth:int64) string
+{
+	t = arm64ExprType(n.parts[0], s)
+	symbol = ""
+	arguments = int64(0)
+	if t.kind == TK.Mutex
+	{
+		match n.text
+		{
+			case "lock": symbol = "mtxLock"
+			case "unlock": symbol = "mtxUnlock"
+			case "trylock": symbol = "mtxTrylock"
+		}
+	}
+	else
+	{
+		match n.text
+		{
+			case "add": { symbol = "wgAdd"; arguments = 1 }
+			case "done": symbol = "wgDone"
+			case "join": symbol = "wgWait"
+			case "count": symbol = "wgCount"
+		}
+	}
+	if len(symbol) == 0 or len(n.extra) != arguments or (arguments == 1 and !arm64IntegerType(arm64ExprType(n.extra[0], s)))
+	{
+		s.error = "Darwin/arm64 unsupported synchronisation method '" + n.text + "' or arguments at " + s.sourcePath + ":" + s.sourceLine.str()
+		ret ""
+	}
+	s.usesCoroutines = true
+	assembly = arm64Expr(n.parts[0], s, depth + 1)
+	if arguments == 1
+	{
+		base = (s.scratchBase + depth * s.scratchStride) * 8
+		assembly += "  str x0, [sp, #" + base.str() + "]\n" + arm64Expr(n.extra[0], s, depth + 1)
+		assembly += "  mov x1, x0\n  ldr x0, [sp, #" + base.str() + "]\n"
+	}
+	assembly += "  bl _mehfn." + symbol + "\n"
+	if n.text == "trylock" { assembly += arm64Normalise(new SType(TK.Bool, 0, "")) }
+	ret assembly
+}
+
+fn arm64SyncFree(n:Node, s:Arm64State, depth:int64) string
+{
+	s.usesCoroutines = true
+	value = n.parts[0]
+	assembly = arm64Expr(value, s, depth + 1)
+	if arm64ExprType(value, s).kind == TK.Mutex { assembly += "  bl _mehfn.mtxFree\n" }
+	else { assembly += "  bl _mehfn.wgFree\n" }
+	if value.kind == N.Name and s.localTypes[value.text] != nil { assembly += "  str xzr, [sp, #" + (arm64Slot(s, value.text) * 8).str() + "]\n" }
+	ret assembly
+}

@@ -1,0 +1,161 @@
+@mod mehc
+@dot compiler
+
+fn arm64InterfaceReferenceType(t:SType, s:Arm64State) bool
+{
+	ret t != nil and t.kind == TK.Interface and (arm64AnyType(t) or HasPrefix(t.name, "fn:") or arm64InterfaceInfo(t, s) != nil)
+}
+
+// Coercing a scalar to any creates a fresh owned box, even for a local name.
+fn arm64OwnedInterfaceArgument(n:Node, t:SType, s:Arm64State) bool
+{
+	ret arm64AnyType(t) and !arm64AnyType(arm64ExprType(n, s)) or arm64OwnedInterfaceValue(n, s)
+}
+
+fn arm64OwnInterface(n:Node, t:SType, s:Arm64State, depth:int64) string
+{
+	if !arm64InterfaceReferenceType(t, s) { ret "" }
+	s.ownedInterfaceTypes[arm64InterfaceName(t, s)] = true
+	if arm64OwnedInterfaceArgument(n, t, s) { ret "" }
+	ret arm64RetainInterface(s, depth)
+}
+
+fn arm64ConsumesInterfaceParameter(sig:FnSig, index:int64, s:Arm64State) bool
+{
+	ret sig != nil and (sig.ownership != "manual" or index < len(sig.params) and sig.params[index].ownership == "take:") and index < len(sig.params) and arm64InterfaceReferenceType(sig.params[index], s) and sig.params[index].ownership == "take:"
+}
+
+fn arm64InterfaceArgumentReference(n:Node, t:SType, sig:FnSig, s:Arm64State) bool
+{
+	if n.kind == N.Group and len(n.parts) == 1 { ret arm64InterfaceArgumentReference(n.parts[0], t, sig, s) }
+	if sig == nil or arm64CExtern(sig) or s.currentSignature != nil and s.currentSignature.ownership == "manual" { ret false }
+	if t.ownership == "take:" or (n.kind == N.Name and len(arm64GlobalKey(n, s)) == 0) or n.kind == N.NilLit { ret false }
+	ret arm64InterfaceReferenceType(t, s)
+}
+
+// Field and indexed arguments can lose their owner during later argument
+// evaluation. Keep a separate call reference in the existing scratch pair.
+fn arm64StoreInterfaceCallArgument(n:Node, t:SType, sig:FnSig, index:int64, s:Arm64State, depth:int64, offset:int64) string
+{
+	if arm64BorrowedPairParameter(sig, index, s)
+	{
+		ret arm64Expr(n, s, depth) + "  str x0, [sp, #" + offset.str() + "]\n  str x1, [sp, #" + (offset + 8).str() + "]\n"
+	}
+	manualTakeTransfer = sig != nil and index < len(sig.params) and sig.params[index].ownership == "take:" and arm64ManualTupleTakeSource(n, s)
+	assembly = arm64StoreCallArgumentWithTransfer(n, t, s, depth, offset, manualTakeTransfer)
+	if arm64InterfaceReferenceType(t, s) and t.ownership != "take:" and arm64MehABITransfersParameter(sig, index)
+	{
+		assembly += "  ldr x0, [sp, #" + offset.str() + "]\n  ldr x1, [sp, #" + (offset + 8).str() + "]\n" + arm64OwnInterface(n, t, s, depth)
+	}
+	if arm64CopiesStructArgument(sig, index, s)
+	{
+		assembly += "  ldr x0, [sp, #" + offset.str() + "]\n" + arm64OwnStruct(n, t, s, depth) + "  str x0, [sp, #" + offset.str() + "]\n"
+	}
+	if !arm64MehABITransfersParameter(sig, index) and arm64InterfaceArgumentReference(n, t, sig, s)
+	{
+		assembly += "  ldr x0, [sp, #" + offset.str() + "]\n  ldr x1, [sp, #" + (offset + 8).str() + "]\n" + arm64OwnInterface(n, t, s, depth)
+	}
+	if arm64CollectionArgumentReference(n, t, sig, index, s)
+	{
+		assembly += "  ldr x0, [sp, #" + offset.str() + "]\n" + arm64OwnCollection(n, t, s, depth)
+	}
+	ret assembly
+}
+
+// Structural interface conformance deliberately ignores ownership qualifiers.
+// Managed tuple arguments cross this backend boundary safely only when both
+// sides declare the same explicit borrow contract; no ownership adapter exists.
+fn arm64InterfaceTupleOwnershipMismatch(classType:SType, interfaceType:SType, s:Arm64State) string
+{
+	classInfo = arm64ClassInfo(classType, s)
+	interfaceInfo = arm64InterfaceInfo(interfaceType, s)
+	if classInfo == nil or interfaceInfo == nil { ret "" }
+	for methodName, required = interfaceInfo.methods
+	{
+		actual = classInfo.methods[methodName]
+		if actual == nil { continue }
+		for index, parameter = required.params
+		{
+			if index >= len(actual.params) { continue }
+			implementation = actual.params[index]
+			if !arm64ManagedPairTuple(parameter, s) { continue }
+			if parameter.ownership != implementation.ownership
+			{
+				ret "managed tuple ownership mismatch for interface method '" + methodName + "' parameter " + (index + 1).str() + ": interface requires '" + parameter.ownership + "' but implementation declares '" + implementation.ownership + "'"
+			}
+		}
+	}
+	ret ""
+}
+
+fn arm64ProtectedInterfaceBorrowResult(n:Node, sig:FnSig, s:Arm64State) bool
+{
+	index = sig.borrowResultParameter
+	if index < 0 or index >= len(sig.params) or !arm64InterfaceReferenceType(sig.params[index], s) { ret false }
+	functionCall = arm64FunctionInvokeCall(n, s)
+	if functionCall != nil { n = functionCall }
+	if n.kind == N.MemberCall and arm64InterfaceInfo(arm64ExprType(n.parts[0], s), s) == nil { index -= 1 }
+	arguments = arm64CallArguments(n)
+	ret index >= 0 and index < len(arguments) and (arm64OwnedInterfaceArgument(arguments[index], sig.params[sig.borrowResultParameter], s) or arm64InterfaceArgumentReference(arguments[index], sig.params[sig.borrowResultParameter], sig, s))
+}
+
+// Store both words before releasing the previous owner. Borrowed parameters
+// acquire ownership only after a replacement has been assigned.
+fn arm64StoreInterfaceSlot(s:Arm64State, slot:int64) string
+{
+	offset = slot * 8
+	assembly = "  ldr x10, [sp, #" + offset.str() + "]\n  ldr x11, [sp, #" + (offset + 8).str() + "]\n  str x0, [sp, #" + offset.str() + "]\n  str x1, [sp, #" + (offset + 8).str() + "]\n"
+	if s.referenceSlots[slot] == nil
+	{
+		if s.manualInterfaceSlots[slot] == nil { ret assembly }
+		assembly += "  mov x0, x10\n  mov x1, x11\n" + arm64ReleaseInterfaceMatch(s)
+		ret assembly + "  ldr x0, [sp, #" + offset.str() + "]\n  ldr x1, [sp, #" + (offset + 8).str() + "]\n"
+	}
+	flag, borrowed = s.borrowedReferenceSlots[slot]
+	done = ""
+	if borrowed
+	{
+		done = arm64Label(s)
+		assembly += "  ldr x12, [sp, #" + (flag * 8).str() + "]\n  mov x13, #1\n  str x13, [sp, #" + (flag * 8).str() + "]\n  cbz x12, " + done + "\n"
+	}
+	assembly += "  mov x0, x10\n  mov x1, x11\n" + arm64ReleaseInterfaceMatch(s)
+	if borrowed { assembly += done + ":\n" }
+	ret assembly + "  ldr x0, [sp, #" + offset.str() + "]\n  ldr x1, [sp, #" + (offset + 8).str() + "]\n"
+}
+
+fn arm64AssignInterface(n:Node, t:SType, slot:int64, s:Arm64State, depth:int64) string
+{
+	assembly = arm64InterfaceValue(n, t, s, depth)
+	if s.referenceSlots[slot] != nil or s.manualInterfaceSlots[slot] != nil { assembly += arm64OwnInterface(n, t, s, depth) }
+	ret assembly + arm64StoreInterfaceSlot(s, slot)
+}
+
+fn arm64ManualDeferCellField(n:Node, s:Arm64State) bool
+{
+	if n.kind != N.Assign or len(n.parts) != 2 { ret false }
+	target = n.parts[0]
+	if target.kind != N.Member or target.text != "value" or len(target.parts) != 1 { ret false }
+	cell = arm64ExprType(target.parts[0], s)
+	ret cell != nil and HasPrefix(cell.name, "__defer_cell_type")
+}
+
+fn arm64StoreInterfaceField(n:Node, t:SType, s:Arm64State, offset:int64, depth:int64) string
+{
+	base = s.scratchBase * 8
+	manualCell = s.currentSignature.ownership == "manual" and arm64ManualDeferCellField(n, s)
+	assembly = arm64InterfaceValue(n.parts[1], t, s, depth)
+	if s.currentSignature.ownership != "manual" or manualCell { assembly += arm64OwnInterface(n.parts[1], t, s, depth) }
+	assembly += "  ldr x9, [sp, #" + base.str() + "]\n" + arm64TsanWriteFieldHook(16, offset, 2, s)
+	assembly += "  ldr x10, [x9, #" + offset.str() + "]\n  ldr x11, [x9, #" + (offset + 8).str() + "]\n  str x0, [x9, #" + offset.str() + "]\n  str x1, [x9, #" + (offset + 8).str() + "]\n"
+	if (s.currentSignature.ownership != "manual" or manualCell) and arm64InterfaceReferenceType(t, s) { assembly += "  mov x0, x10\n  mov x1, x11\n" + arm64ReleaseInterfaceMatch(s) }
+	ret assembly
+}
+
+fn arm64ReleaseInterfaceTemporary(n:Node, s:Arm64State) string
+{
+	if s.currentSignature != nil and s.currentSignature.ownership == "manual" { ret "" }
+	t = arm64ExprType(n, s)
+	if !arm64InterfaceReferenceType(t, s) or !arm64OwnedInterfaceValue(n, s) { ret "" }
+	s.ownedInterfaceTypes[arm64InterfaceName(t, s)] = true
+	ret arm64ReleaseInterfaceMatch(s)
+}

@@ -1,0 +1,58 @@
+@mod mehc
+@dot compiler
+
+// Capture the lvalue once, then reuse ordinary map reads and writes.
+fn arm64MapCompound(n:Node, s:Arm64State, depth:int64) string
+{
+	lhs = n.parts[0]
+	mapType = arm64ExprType(lhs.parts[0], s)
+	keyType = arm64MapKeyFor(mapType, s)
+	valueType = arm64MapValueFor(mapType, s)
+	if !arm64MapStorageType(mapType, s) or (!arm64IntegerType(valueType) and !arm64ScalarFloatType(valueType) and valueType.kind != TK.Str)
+	{
+		s.error = "Darwin/arm64 direct backend supports compound indexed writes to supported scalar maps only at " + s.sourcePath + ":" + n.line.str()
+		ret ""
+	}
+	slot = s.scratchBase + depth * s.scratchStride
+	assembly = arm64Expr(lhs.parts[0], s, depth + 1)
+	tracked = arm64MapOperationOwned(lhs.parts[0], s)
+	if tracked { assembly += arm64OwnCollection(lhs.parts[0], mapType, s, depth + 1) }
+	assembly += "  str x0, [sp, #" + (slot * 8).str() + "]\n"
+	assembly += arm64StoreCallArgument(lhs.parts[1], keyType, s, depth + 1, (slot + 1) * 8) + "  ldr x0, [sp, #" + ((slot + 1) * 8).str() + "]\n"
+	assembly += arm64OwnString(lhs.parts[1], keyType, s, depth + 1)
+	assembly += "  str x0, [sp, #" + ((slot + 1) * 8).str() + "]\n"
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	scope = arm64CopyLocalScope(s)
+	s.locals = scope.locals
+	s.localTypes = scope.types
+	receiver = new Node(N.Name)
+	receiver.text = ".map.compound.receiver." + arm64Label(s)
+	s.locals[receiver.text] = slot
+	s.localTypes[receiver.text] = mapType
+	key = new Node(N.Name)
+	key.text = ".map.compound.key." + arm64Label(s)
+	s.locals[key.text] = slot + 1
+	s.localTypes[key.text] = keyType
+	index = new Node(N.Index)
+	append(index.parts, receiver)
+	append(index.parts, key)
+	binary = new Node(N.Binary)
+	binary.text = n.text
+	binary.line = n.line
+	binary.source = n.source
+	append(binary.parts, index)
+	append(binary.parts, n.parts[1])
+	write = new Node(N.Assign)
+	write.line = n.line
+	write.source = n.source
+	append(write.parts, index)
+	append(write.parts, binary)
+	assembly += arm64MapWrite(write, s, depth + 1)
+	s.locals = parentLocals
+	s.localTypes = parentTypes
+	if len(s.error) > 0 { ret "" }
+	if arm64StringType(keyType) { assembly += "  ldr x0, [sp, #" + ((slot + 1) * 8).str() + "]\n  bl _mehfn.strRelease\n" }
+	if tracked { assembly += "  ldr x0, [sp, #" + (slot * 8).str() + "]\n" + arm64ReleaseCollection(mapType, s) }
+	ret assembly
+}

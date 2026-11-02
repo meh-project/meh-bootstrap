@@ -1,0 +1,79 @@
+@mod mehc
+@dot compiler
+
+fn arm64InterfaceOwnershipSymbol(interfaceName:string, className:string, methodName:string) string
+{
+	ret arm64InterfaceItabName(interfaceName, className) + ".ownership." + arm64LabelComponent(methodName)
+}
+
+// Private interface calls release their receiver and borrowed reference arguments
+// in the caller. Strings transferred to an automatic method need an adapter when
+// its concrete implementation borrows them in manual mode.
+fn arm64InterfaceOwnershipAdapter(symbol:string, target:string, contract:FnSig, implementation:FnSig) string
+{
+	if implementation.ownership != "manual" { ret "" }
+	positions = new([]int64)
+	integerRegister = int64(1)
+	floatRegister = int64(0)
+	stackWords = int64(0)
+	for i, parameter = contract.params
+	{
+		position = integerRegister
+		if arm64ScalarFloatType(parameter)
+		{
+			if floatRegister >= 8 { stackWords += 1 }
+			floatRegister += 1
+		}
+		else
+		{
+			words = arm64ABIWords(parameter)
+			if words == 2 and integerRegister == 7 { integerRegister += 1 }
+			position = integerRegister
+			if integerRegister >= 8
+			{
+				position = -stackWords - 1
+				stackWords += words
+			}
+			integerRegister += words
+		}
+		if arm64ConsumesStringParameter(contract, i) and !arm64ConsumesStringParameter(implementation, i + 1)
+		{
+			append(positions, position)
+		}
+	}
+	if len(positions) == 0 { ret "" }
+	argumentBytes = stackWords * 8
+	resultBase = argumentBytes + len(positions) * 8
+	resultWords = int64(0)
+	if !arm64IndirectResults(contract.results)
+	{
+		for result = contract.results { resultWords += arm64ABIWords(result) }
+	}
+	frame = (resultBase + resultWords * 8 + 16 + 15) / 16 * 16
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + symbol + ":\n" + arm64StackAdjust(frame, true)
+	assembly += arm64StackAddress("x9", frame - 16) + "  stp x29, x30, [x9]\n  mov x29, x9\n"
+	// Forward stack arguments at the new stack base, leaving incoming GP/FP
+	// registers and the indirect result pointer in x8 untouched.
+	for word = 0; word < stackWords; word += 1
+	{
+		assembly += arm64LoadStackWord("x9", frame + word * 8) + arm64StackAddress("x10", word * 8) + "  str x9, [x10]\n"
+	}
+	for i, position = positions
+	{
+		register = "x" + position.str()
+		if position < 0
+		{
+			assembly += arm64LoadStackWord("x10", frame + (-position - 1) * 8)
+			register = "x10"
+		}
+		assembly += arm64StackAddress("x9", argumentBytes + i * 8) + "  str " + register + ", [x9]\n"
+	}
+	assembly += "  bl " + target + "\n"
+	if !arm64IndirectResults(contract.results) { assembly += arm64SaveResultRegisters(contract.results, resultBase) }
+	for i = 0; i < len(positions); i += 1
+	{
+		assembly += arm64LoadStackWord("x0", argumentBytes + i * 8) + "  bl _mehfn.strRelease\n"
+	}
+	if !arm64IndirectResults(contract.results) { assembly += arm64LoadResultRegisters(contract.results, resultBase) }
+	ret assembly + arm64StackAddress("x9", frame - 16) + "  ldp x29, x30, [x9]\n" + arm64StackAdjust(frame, false) + "  ret\n"
+}

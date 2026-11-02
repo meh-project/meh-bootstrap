@@ -1,0 +1,49 @@
+@mod mehc
+@inc arm64
+@inc arm64obj
+
+fn arm64CleanupCallbackReturnCode() Arm64Code
+{
+	i = new arm64.Instruction; i.opcode = arm64.RET; i.rn = arm64.GPR(30, 64)
+	ret arm64CodeJoin([arm64ListBoxLinkCode(true), arm64CodeInstructions([i])])
+}
+fn arm64CleanupCallbackCode(cleanup:Arm64Code) Arm64Code
+{
+	ret arm64CodeJoin([arm64ListBoxLinkCode(false), cleanup, arm64CleanupCallbackReturnCode()])
+}
+fn arm64CollectionSlotCallbackCode(symbol:string, s:Arm64State) Arm64Code
+{
+	ret arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(0, 64), 0, s), arm64JumpCode(symbol)])
+}
+fn arm64PairSlotCallbackCode(cleanup:Arm64Code, s:Arm64State) Arm64Code
+{
+	ret arm64CodeJoin([arm64ListBoxLinkCode(false), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), 8, s),
+		arm64RawValueCode(8, false, arm64.GPR(9, 64), arm64.SP(64), 8, s), arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(9, 64), 0, s),
+		arm64RawValueCode(8, false, arm64.GPR(1, 64), arm64.GPR(9, 64), 8, s), cleanup, arm64CleanupCallbackReturnCode()])
+}
+fn arm64WideSlotCallbackCode(words:int64, cleanup:Arm64Code, s:Arm64State) Arm64Code, error
+{
+	if words < 3 or words > 4095 { ret nil, error("Darwin/arm64 tuple callback requires 3..4095 words") }
+	frame = (words + 2) / 2 * 16
+	allocate, err = arm64StackAdjustInstructions(frame, true); if err != nil { ret nil, err }
+	deallocate, err = arm64StackAdjustInstructions(frame, false); if err != nil { ret nil, err }
+	code = arm64CodeInstructions(allocate)
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(30, 64), arm64.SP(64), frame - 8, s))
+	arm64CodeAppend(code, arm64RawMoveCode(9))
+	for word = 0; word < words; word += 1
+	{
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(10, 64), arm64.GPR(9, 64), word * 8, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(10, 64), arm64.SP(64), word * 8, s))
+	}
+	arm64CodeAppend(code, cleanup)
+	arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(30, 64), arm64.SP(64), frame - 8, s))
+	arm64CodeAppend(code, arm64CodeInstructions(deallocate))
+	i = new arm64.Instruction; i.opcode = arm64.RET; i.rn = arm64.GPR(30, 64); arm64CodeAppend(code, arm64CodeInstructions([i]))
+	ret code, nil
+}
+fn arm64InterfaceChannelCallbackCode(cleanup:Arm64Code) Arm64Code
+{
+	i = new arm64.Instruction; i.opcode = arm64.LDP; i.rd = arm64.GPR(0, 64); i.rt2 = arm64.GPR(1, 64)
+	i.memory = new arm64.MemoryOperand(arm64.GPR(0, 64), arm64.SignedOffset, 0)
+	ret arm64CleanupCallbackCode(arm64CodeJoin([arm64CodeInstructions([i]), cleanup]))
+}

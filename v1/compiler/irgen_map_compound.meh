@@ -1,0 +1,57 @@
+@mod compiler
+
+extend class IrGen
+{
+	// These slots belong to the compound operation, not the enclosing scope.
+	fn bindMapCompoundValue(value:ExprValue) Node
+	{
+		slot = self.temp()
+		name = ".map.compound." + self.counter.str()
+		self.emit("  " + slot + " = alloca " + self.llvmType(value.typ) + ", align 8")
+		self.emit("  store " + self.llvmType(value.typ) + " " + value.value + ", ptr " + slot + ", align 8")
+		self.slots[name] = slot
+		self.slotTypes[name] = value.typ
+		node = new Node(N.Name)
+		node.text = name
+		ret node
+	}
+
+	fn genMapCompound(n:Node)
+	{
+		lhs = n.parts[0]
+		receiver = self.genExpr(lhs.parts[0])
+		self.ownCollectionReceiver(receiver)
+		key = self.genExpr(lhs.parts[1])
+		keyType = self.typeFromTypeName(mapKeyType(receiver.typ))
+		if keyType.kind == TK.Float { key = self.coerceTo(key, keyType) }
+		else if key.typ.kind == TK.Nil { key = new ExprValue("null", keyType) }
+		if !key.owned and self.needsStoreRetain(key.typ)
+		{
+			self.emitManagedRetain(key.value, key.typ)
+			key.owned = true
+		}
+		receiverNode = self.bindMapCompoundValue(receiver)
+		keyNode = self.bindMapCompoundValue(key)
+		index = new Node(N.Index)
+		append(index.parts, receiverNode)
+		append(index.parts, keyNode)
+		binary = new Node(N.Binary)
+		binary.text = n.text
+		binary.source = n.source
+		binary.line = n.line
+		append(binary.parts, index)
+		append(binary.parts, n.parts[1])
+		write = new Node(N.Assign)
+		write.source = n.source
+		write.line = n.line
+		append(write.parts, index)
+		append(write.parts, binary)
+		self.genAssign(write)
+		delete(self.slots, receiverNode.text)
+		delete(self.slotTypes, receiverNode.text)
+		delete(self.slots, keyNode.text)
+		delete(self.slotTypes, keyNode.text)
+		if key.owned and self.needsStoreRetain(key.typ) { self.emitFieldRelease(key.value, key.typ) }
+		if receiver.owned { self.emitFieldRelease(receiver.value, receiver.typ) }
+	}
+}

@@ -1,0 +1,157 @@
+@mod mehc
+@dot compiler
+
+// arm64AssignmentValues extracts ordinary multi-assignment expressions.
+fn arm64AssignmentValues(n:Node) []Node
+{
+	if len(n.parts) > 1 { ret n.parts }
+	if len(n.parts) == 1 and n.parts[0].kind == N.Tuple { ret n.parts[0].parts }
+	ret new([]Node)
+}
+
+fn arm64TuplePairMultiAssign(n:Node, s:Arm64State) bool
+{
+	ret n != nil and n.kind == N.MultiAssign and len(n.parts) == 1 and len(n.extra) == 2 and arm64SupportedPairTuple(arm64ExprType(n.parts[0], s), s)
+}
+
+fn arm64CollectTuplePairAssignment(n:Node, s:Arm64State)
+{
+	if !arm64TuplePairMultiAssign(n, s) { ret }
+	valueType = arm64ExprType(n.parts[0], s)
+	for index, target = n.extra
+	{
+		name = target.text
+		if name == "_" or s.localTypes[name] != nil or s.globalNodes[name] != nil { continue }
+		t = arm64ResolvedPairTupleElement(valueType, index, s)
+		s.locals[name] = s.localCount
+		s.localTypes[name] = t
+		s.localCount += 1
+	}
+}
+
+fn arm64EmitTuplePairAssignment(n:Node, s:Arm64State)
+{
+	if !arm64TuplePairMultiAssign(n, s) { ret }
+	base = s.scratchBase * 8
+	valueType = arm64ExprType(n.parts[0], s)
+	manualMove = arm64ManualOwnedTupleLocal(n.parts[0], s)
+	borrowedSource = arm64ManualBorrowedPairParameter(n.parts[0], s)
+	assembly = arm64Expr(n.parts[0], s, 1) + arm64OwnPairTuple(n.parts[0], valueType, s)
+	assembly += "  str x0, [sp, #" + base.str() + "]\n  str x1, [sp, #" + (base + 8).str() + "]\n"
+	for i = 0; i < 2; i += 1
+	{
+		name = n.extra[i].text
+		if name == "_"
+		{
+			element = arm64ResolvedPairTupleElement(valueType, i, s)
+			if !borrowedSource and arm64ManagedTupleLane(element, s) { assembly += "  ldr x0, [sp, #" + (base + i * 8).str() + "]\n" + arm64ReleaseReference(element, s) }
+			continue
+		}
+		t = s.localTypes[name]
+		if t == nil { t = s.globalTypes[name] }
+		element = arm64ResolvedPairTupleElement(valueType, i, s)
+		if borrowedSource and arm64ManagedTupleLane(element, s) and s.localTypes[name] == nil
+		{
+			s.error = "Darwin/arm64 direct backend does not support escaping borrowed managed tuple parameters to globals at " + s.sourcePath + ":" + arm64TupleSourceLine(n.parts[0], s).str()
+			ret
+		}
+		valid = t != nil and arm64ResultAssignable(t, element, s)
+		if t == nil or !valid
+		{
+			s.error = "Darwin/arm64 direct backend requires compatible tuple destinations at " + s.sourcePath + ":" + n.line.str()
+			ret
+		}
+		register = "x0"
+		if arm64ScalarFloatType(element) { register = "d0" }
+		assembly += "  ldr " + register + ", [sp, #" + (base + i * 8).str() + "]\n" + arm64Normalise(t) + arm64ConvertResult(t, element)
+		if s.localTypes[name] != nil
+		{
+			if borrowedSource and arm64ManagedTupleLane(element, s) { s.manualBorrowedTupleLanes[name] = true }
+			if arm64ScalarFloatType(t) { assembly += arm64StoreFloatLocal(name, arm64Slot(s, name), s) }
+			else if arm64StringType(t) { assembly += arm64StoreStringSlot(s, arm64Slot(s, name)) }
+			else if s.referenceSlots[arm64Slot(s, name)] != nil { assembly += arm64StoreReferenceSlot(s, arm64Slot(s, name)) }
+			else { assembly += "  str x0, [sp, #" + (arm64Slot(s, name) * 8).str() + "]\n" }
+		}
+		else { key = arm64GlobalKey(n.extra[i], s); assembly += arm64StoreOwnedGlobal(key, t, s); s.usedGlobals[key] = true }
+	}
+	if manualMove
+	{
+		sourceSlot = arm64Slot(s, n.parts[0].text)
+		assembly += "  str xzr, [sp, #" + (sourceSlot * 8).str() + "]\n  str xzr, [sp, #" + ((sourceSlot + 1) * 8).str() + "]\n"
+	}
+	s.out += assembly
+}
+
+// arm64CollectValueAssignment registers fresh locals without shadowing globals.
+fn arm64CollectValueAssignment(n:Node, values:[]Node, s:Arm64State)
+{
+	if arm64TuplePairMultiAssign(n, s) { arm64CollectTuplePairAssignment(n, s); ret }
+	if len(values) != len(n.extra) { s.error = "Darwin/arm64 direct backend requires matching multi-assignment values at " + s.sourcePath + ":" + n.line.str(); ret }
+	for i = 0; i < len(values); i += 1
+	{
+		name = n.extra[i].text
+		if name == "_" or s.localTypes[name] != nil or s.globalNodes[name] != nil { continue }
+		t = arm64ExprType(values[i], s)
+		if !arm64LocalValueType(t, s) or arm64ABIWords(t) != 1
+		{
+			s.error = "Darwin/arm64 direct backend requires single-word values in ordinary multi-assignment to '" + name + "' of type '" + arm64TypeKey(t) + "' at " + s.sourcePath + ":" + n.line.str()
+			ret
+		}
+		s.locals[name] = s.localCount
+		s.localTypes[name] = t
+		s.localCount += 1
+	}
+}
+
+// arm64EmitValueAssignment saves every right-hand value before writing targets.
+fn arm64EmitValueAssignment(n:Node, values:[]Node, s:Arm64State)
+{
+	if arm64TuplePairMultiAssign(n, s) { arm64EmitTuplePairAssignment(n, s); ret }
+	if len(values) != len(n.extra) { s.error = "Darwin/arm64 direct backend requires matching multi-assignment values at " + s.sourcePath + ":" + n.line.str(); ret }
+	base = s.scratchBase * 8
+	assembly = ""
+	types = new([]SType)
+	for i = 0; i < len(values); i += 1
+	{
+		name = n.extra[i].text
+		t = s.localTypes[name]
+		if name == "_"
+		{
+			append(types, arm64ExprType(values[i], s))
+			if values[i].kind == N.Call or values[i].kind == N.MemberCall or values[i].kind == N.CallIndirect { assembly = assembly + arm64DiscardCall(values[i], s) }
+			else { assembly += arm64Expr(values[i], s, 1) + arm64ReleaseStringTemporary(values[i], s) + arm64ReleaseCollectionTemporary(values[i], s) + arm64ReleaseClassTemporary(values[i], s) }
+			if len(s.error) > 0 { ret }
+			continue
+		}
+		if t == nil { t = s.globalTypes[name] }
+		if !arm64LocalValueType(t, s) or arm64ABIWords(t) != 1
+		{
+			s.error = "Darwin/arm64 direct backend requires single-word values in ordinary multi-assignment to '" + name + "' of type '" + arm64TypeKey(t) + "' at " + s.sourcePath + ":" + n.line.str()
+			ret
+		}
+		if name != "_" and s.localTypes[name] == nil and !arm64GlobalValueType(t, s) { s.error = arm64GlobalDiagnostic(name, s); ret }
+		if !arm64CanAssign(t, values[i], s)
+		{
+			s.error = "incompatible multi-assignment value for '" + name + "' at " + s.sourcePath + ":" + n.line.str() + " in Darwin/arm64 direct backend"
+			ret
+		}
+		append(types, t)
+		assembly = assembly + arm64StoreCallArgument(values[i], t, s, 1, base + i * 8)
+		if arm64StringType(t) or arm64CollectionType(t) or arm64ClassType(t, s) { assembly += "  ldr x0, [sp, #" + (base + i * 8).str() + "]\n" + arm64OwnString(values[i], t, s, 1) + arm64OwnCollection(values[i], t, s, 1) + arm64OwnClass(values[i], t, s, 1) }
+		if arm64PlainStructType(t, s) { assembly += "  ldr x0, [sp, #" + (base + i * 8).str() + "]\n" + arm64OwnStruct(values[i], t, s, 1) + "  str x0, [sp, #" + (base + i * 8).str() + "]\n" }
+		if len(s.error) > 0 { ret }
+	}
+	for i = 0; i < len(values); i += 1
+	{
+		name = n.extra[i].text
+		if name == "_" { continue }
+		t = types[i]
+		register = "x0"
+		if arm64ScalarFloatType(t) { register = "d0" }
+		assembly = assembly + "  ldr " + register + ", [sp, #" + (base + i * 8).str() + "]\n"
+		if s.localTypes[name] != nil and (arm64StringType(t) or arm64CollectionType(t) or arm64ClassType(t, s) or arm64PlainStructType(t, s)) { assembly += arm64StoreStringSlot(s, arm64Slot(s, name)) }
+		else if s.localTypes[name] != nil { assembly = assembly + "  str " + register + ", [sp, #" + (arm64Slot(s, name) * 8).str() + "]\n" }
+		else { assembly = assembly + arm64StoreOwnedGlobal(name, t, s); s.usedGlobals[name] = true }
+	}
+	s.out = s.out + assembly
+}

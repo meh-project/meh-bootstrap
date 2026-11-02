@@ -1,0 +1,180 @@
+@mod object
+
+// Dyld metadata retains names even when a linked image has no LC_SYMTAB.
+// Traversal is iterative and bounded; shared/cyclic trie nodes are rejected.
+class machoExportNode
+{
+	offset:int64
+	name:string
+}
+
+fn machoULEB(r:objectReader, at:int64, stop:int64) int64, int64
+{
+	value:int64 = 0
+	shift:int64 = 0
+	for at < stop and shift < 63
+	{
+		b = r.n(at, 1)
+		at += 1
+		value = value | ((b & 127) << shift)
+		if b < 128 { ret value, at }
+		shift += 7
+	}
+	r.fail("invalid Mach-O ULEB128")
+	ret 0, at
+}
+
+fn machoExportTrie(r:objectReader, o:Object, offset:int64, size:int64)
+{
+	if size == 0 { ret }
+	if !r.span(offset, size) { ret }
+	pending = new([]machoExportNode)
+	root = new machoExportNode
+	append(pending, root)
+	seen = new(map[int64]bool)
+	for len(pending) > 0 and r.err == nil
+	{
+		n = pending[len(pending) - 1]
+		pending = pending[0:len(pending) - 1]
+		if n.offset >= size or seen[n.offset] { r.fail("invalid Mach-O export trie node"); ret }
+		seen[n.offset] = true
+		at = offset + n.offset
+		terminal, at = machoULEB(r, at, offset + size)
+		if terminal > offset + size - at { r.fail("truncated Mach-O export terminal"); ret }
+		children = at + terminal
+		if terminal > 0
+		{
+			flags, at = machoULEB(r, at, children)
+			s = new Symbol
+			s.name = n.name
+			s.defined = true
+			s.external = true
+			s.weak = (flags & 4) != 0
+			if (flags & 8) != 0
+			{
+				_, at = machoULEB(r, at, children)
+				r.name(at, children - at, true)
+			}
+			else
+			{
+				value, at = machoULEB(r, at, children)
+				s.value = uint(value)
+				if (flags & 3) == 2 { s.kind = KindAbsolute }
+				if (flags & 16) != 0 { _, at = machoULEB(r, at, children) }
+				if at != children { r.fail("invalid Mach-O export terminal size"); ret }
+			}
+			objectAppend(r, o, s)
+		}
+		if children >= offset + size { r.fail("missing Mach-O export children"); ret }
+		count = r.n(children, 1)
+		at = children + 1
+		for i = 0; i < count and r.err == nil; i += 1
+		{
+			edge = r.name(at, offset + size - at, true)
+			if len(edge) == 0 { r.fail("empty Mach-O export edge"); ret }
+			at += len(edge) + 1
+			child, at = machoULEB(r, at, offset + size)
+			if len(n.name) > MaxObjectBytes - r.nameBytes { r.fail("Mach-O export name limit exceeded"); ret }
+			r.nameBytes = r.nameBytes + len(n.name)
+			next = new machoExportNode
+			next.offset = child
+			next.name = n.name + edge
+			append(pending, next)
+		}
+	}
+}
+
+fn machoBindNames(r:objectReader, o:Object, offset:int64, size:int64)
+{
+	if !r.span(offset, size) { ret }
+	at = offset
+	for at < offset + size and r.err == nil
+	{
+		b = r.n(at, 1)
+		at += 1
+		op = b & 0xf0
+		if op == 0x40
+		{
+			s = new Symbol
+			s.name = r.name(at, offset + size - at, true)
+			at += len(s.name) + 1
+			s.external = true
+			s.weak = (b & 1) != 0
+			s.kind = KindUndefined
+			objectAppend(r, o, s)
+		}
+		else if op == 0x20 or op == 0x70 or op == 0x80 or op == 0xa0 { _, at = machoULEB(r, at, offset + size) }
+		else if op == 0x60
+		{
+			// Signed addends may use ten bytes, unlike offsets.
+			terminated = false
+			for j = 0; j < 10 and at < offset + size; j += 1
+			{
+				value = r.n(at, 1)
+				at += 1
+				if j == 9 and value != 0 and value != 127 { r.fail("invalid Mach-O signed addend"); ret }
+				if value < 128 { terminated = true; break }
+			}
+			if !terminated { r.fail("unterminated Mach-O signed addend"); ret }
+		}
+		else if op == 0xc0 { _, at = machoULEB(r, at, offset + size); _, at = machoULEB(r, at, offset + size) }
+		else if op == 0xd0
+		{
+			if (b & 15) == 0 { _, at = machoULEB(r, at, offset + size) }
+			else if (b & 15) != 1 { r.fail("unsupported Mach-O threaded binding") }
+		}
+		else if op != 0 and op != 0x10 and op != 0x30 and op != 0x50 and op != 0x90 and op != 0xb0 { r.fail("invalid Mach-O binding opcode") }
+	}
+}
+
+fn machoChainedNames(r:objectReader, o:Object, offset:int64, size:int64)
+{
+	if size < 28 or !r.span(offset, size) { r.fail("truncated Mach-O chained fixups"); ret }
+	if r.n(offset, 4) != 0 or r.n(offset + 24, 4) != 0 { r.fail("unsupported Mach-O chained fixups encoding"); ret }
+	imports = r.n(offset + 8, 4)
+	strings = r.n(offset + 12, 4)
+	count = r.n(offset + 16, 4)
+	format = r.n(offset + 20, 4)
+	entry:int64 = 4
+	if format == 2 { entry = 8 }
+	else if format == 3 { entry = 16 }
+	else if format != 1 { r.fail("unsupported Mach-O chained import format"); ret }
+	if strings > size or imports > size or count > (size - imports) / entry { r.fail("invalid Mach-O chained imports"); ret }
+	for i = 0; i < count and r.err == nil; i += 1
+	{
+		at = offset + imports + i * entry
+		flags = r.n(at, 4)
+		index = flags >> 9
+		weak = (flags & 256) != 0
+		if format == 3 { index = r.n(at + 4, 4); weak = (flags & 65536) != 0 }
+		s = new Symbol
+		s.name = r.stringAt(offset + strings, size - strings, index)
+		s.external = true
+		s.weak = weak
+		s.kind = KindUndefined
+		objectAppend(r, o, s)
+	}
+}
+
+fn machoDynamicSymbols(r:objectReader, o:Object, header:int64, count:int64)
+{
+	at = header
+	for i = 0; i < count and r.err == nil; i += 1
+	{
+		cmd = r.n(at, 4)
+		size = r.n(at + 4, 4)
+		if cmd == 0x22 or cmd == 0x80000022
+		{
+			if size != 48 { r.fail("invalid Mach-O dyld info command"); ret }
+			for p = at + 16; p <= at + 32; p += 8 { machoBindNames(r, o, r.n(p, 4), r.n(p + 4, 4)) }
+			machoExportTrie(r, o, r.n(at + 40, 4), r.n(at + 44, 4))
+		}
+		if cmd == 0x80000033 or cmd == 0x80000034
+		{
+			if size != 16 { r.fail("invalid Mach-O linkedit command"); ret }
+			if cmd == 0x80000033 { machoExportTrie(r, o, r.n(at + 8, 4), r.n(at + 12, 4)) }
+			else { machoChainedNames(r, o, r.n(at + 8, 4), r.n(at + 12, 4)) }
+		}
+		at += size
+	}
+}

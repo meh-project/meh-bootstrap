@@ -1,0 +1,41 @@
+@mod mehc
+@dot compiler
+
+// Start with scalar homes whose width and lifetime are known. Managed values,
+// incoming stack arguments, unsafe bodies, shadowed bindings and coroutine
+// frames keep the existing representation. Other homes and expression registers
+// stay pinned; address escapes are checked over the complete emitted function.
+// Saved GPRs are conservatively relocated as possible stack addresses. A
+// coroutine leaf may hold numeric scalars in them only when it cannot call
+// (and therefore cannot suspend or grow the stack after assigning locals).
+// External tail branches and indirect control flow are rejected by the CFG.
+fn arm64AllocateFunctionLocals(code:Arm64Code, scope:Arm64LocalScope, s:Arm64State) Arm64LocalAllocation, error
+{
+	offsets = new([]int64)
+	banks = new([]int64)
+	if s.allocateLocals and (!s.usesCoroutines or !arm64CodeHasCall(code)) and !s.currentSignature.unsafe and
+		!s.currentSignature.naked and !s.currentSignature.noreturn and
+		!s.statementBindings and s.cancellationFrameSlot < 0 and s.coroutineScopeSlot < 0
+	{
+		for name, slot = scope.locals
+		{
+			t = scope.types[name]
+			if t == nil or t.width != 64 or (t.kind != TK.Int and t.kind != TK.UInt and t.kind != TK.Float) { continue }
+			bank = int64(0)
+			if t.kind == TK.Float { bank = 1 }
+			append(offsets, slot * 8)
+			append(banks, bank)
+		}
+	}
+	// Keep allocation and save ordering independent of map traversal order.
+	for i = 1; i < len(offsets); i += 1
+	{
+		slot = offsets[i]; bank = banks[i]; j = i - 1
+		for j >= 0 and offsets[j] > slot
+		{
+			offsets[j + 1] = offsets[j]; banks[j + 1] = banks[j]; j -= 1
+		}
+		offsets[j + 1] = slot; banks[j + 1] = bank
+	}
+	ret arm64AllocateLocalCode(code, s.frameSize, s.outgoingSlots * 8, offsets, banks)
+}

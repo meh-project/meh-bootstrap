@@ -1,0 +1,104 @@
+@mod mehc
+@dot compiler
+
+// Match LLVM's runtime exclusion: scheduler implementation locks must not
+// manufacture happens-before edges between otherwise unrelated coroutines.
+// Only the public completion-counter bridges expose runtime atomic ordering.
+fn arm64TsanAtomicFunction(s:Arm64State) bool
+{
+	if !s.tsan { ret false }
+	if s.tsanUserFunction { ret true }
+	if s.currentSignature == nil or s.currentSignature.module != "runtime" or s.currentFunction == nil { ret false }
+	name = s.currentFunction.text
+	ret name == "raceAtomicAdd64" or name == "raceAtomicLoad64"
+}
+
+fn arm64TsanAccessWidth(t:SType, s:Arm64State) int64
+{
+	if t == nil { ret 0 }
+	width = arm64StorageSize(t, s)
+	if width == 1 or width == 2 or width == 4 or width == 8 or width == 16 { ret width }
+	ret 0
+}
+
+fn arm64TsanReadHook(width:int64, address:string, s:Arm64State) string
+{
+	if !s.tsanUserFunction or width == 0 { ret "" }
+	slot = s.tsanValueSlot * 8
+	ret "  str x0, [sp, #" + slot.str() + "]\n  mov x0, " + address + "\n  bl _meh.tsan.read" + width.str() + ".bridge\n  ldr x0, [sp, #" + slot.str() + "]\n"
+}
+
+fn arm64TsanWriteHook(width:int64, address:string, words:int64, s:Arm64State) string
+{
+	if !s.tsanUserFunction or width == 0 { ret "" }
+	slot = s.tsanValueSlot * 8
+	assembly = "  str x0, [sp, #" + slot.str() + "]\n"
+	if words > 1 { assembly += "  str x1, [sp, #" + (slot + 8).str() + "]\n" }
+	assembly += "  mov x0, " + address + "\n  bl _meh.tsan.write" + width.str() + ".bridge\n  ldr x0, [sp, #" + slot.str() + "]\n"
+	if words > 1 { assembly += "  ldr x1, [sp, #" + (slot + 8).str() + "]\n" }
+	ret assembly
+}
+
+fn arm64TsanReadFieldHook(width:int64, offset:int64, s:Arm64State) string
+{
+	if !s.tsanUserFunction or width == 0 { ret "" }
+	ret "  mov x13, x0\n" + arm64PutInt(offset) + "  add x13, x13, x0\n  mov x0, x13\n  bl _meh.tsan.read" + width.str() + ".bridge\n"
+}
+
+fn arm64TsanReadSavedFieldHook(width:int64, offset:int64, slot:int64, s:Arm64State) string
+{
+	if !s.tsanUserFunction or width == 0 { ret "" }
+	ret "  ldr x13, [sp, #" + slot.str() + "]\n" + arm64PutInt(offset) + "  add x13, x13, x0\n  mov x0, x13\n  bl _meh.tsan.read" + width.str() + ".bridge\n"
+}
+
+fn arm64TsanWriteFieldHook(width:int64, offset:int64, words:int64, s:Arm64State) string
+{
+	if !s.tsanUserFunction or width == 0 { ret "" }
+	slot = s.tsanValueSlot * 8
+	assembly = "  str x0, [sp, #" + slot.str() + "]\n"
+	if words > 1 { assembly += "  str x1, [sp, #" + (slot + 8).str() + "]\n" }
+	assembly += "  mov x13, x9\n" + arm64PutInt(offset) + "  add x13, x13, x0\n  mov x0, x13\n  bl _meh.tsan.write" + width.str() + ".bridge\n  ldr x0, [sp, #" + slot.str() + "]\n"
+	if words > 1 { assembly += "  ldr x1, [sp, #" + (slot + 8).str() + "]\n" }
+	ret assembly
+}
+
+fn arm64TsanAccessBridge(name:string, callback:string) string
+{
+	assembly = ".p2align 2\n_meh.tsan." + name + ".bridge:\n  sub sp, sp, #688\n"
+	for i = 0; i < 18; i += 2 { assembly += "  stp x" + i.str() + ", x" + (i + 1).str() + ", [sp, #" + (i * 8).str() + "]\n" }
+	assembly += "  str x30, [sp, #152]\n"
+	for i = 0; i < 32; i += 2 { assembly += "  stp q" + i.str() + ", q" + (i + 1).str() + ", [sp, #" + (160 + i * 16).str() + "]\n" }
+	assembly += "  mrs x9, nzcv\n  str x9, [sp, #672]\n"
+	if HasPrefix(name, "read") or HasPrefix(name, "write") or name == "func.entry" { assembly += "  ldr x0, [sp]\n" }
+	if HasPrefix(name, "read") or HasPrefix(name, "write") { assembly += "  ldr x1, [sp, #152]\n" }
+	assembly += "  bl " + callback + "\n  ldr x9, [sp, #672]\n  msr nzcv, x9\n"
+	for i = 30; i >= 0; i -= 2 { assembly += "  ldp q" + i.str() + ", q" + (i + 1).str() + ", [sp, #" + (160 + i * 16).str() + "]\n" }
+	assembly += "  ldr x30, [sp, #152]\n"
+	for i = 18; i > 0; i -= 2 { assembly += "  ldp x" + (i - 2).str() + ", x" + (i - 1).str() + ", [sp, #" + ((i - 2) * 8).str() + "]\n" }
+	assembly += "  add sp, sp, #688\n  ret\n"
+	ret assembly
+}
+
+fn arm64TsanBridges() string
+{
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n"
+	for width = [1, 2, 4, 8, 16]
+	{
+		assembly += arm64TsanAccessBridge("read" + width.str(), "___tsan_read" + width.str() + "_pc")
+		assembly += arm64TsanAccessBridge("write" + width.str(), "___tsan_write" + width.str() + "_pc")
+	}
+	assembly += arm64TsanAccessBridge("func.entry", "___tsan_func_entry") + arm64TsanAccessBridge("func.exit", "___tsan_func_exit")
+	ret assembly
+}
+
+fn arm64TsanFunctionEntry(lrOffset:int64, s:Arm64State) string
+{
+	if !s.tsanUserFunction { ret "" }
+	ret "  ldr x0, [sp, #" + lrOffset.str() + "]\n  bl _meh.tsan.func.entry.bridge\n"
+}
+
+fn arm64TsanFunctionExit(s:Arm64State) string
+{
+	if !s.tsanUserFunction { ret "" }
+	ret "  bl _meh.tsan.func.exit.bridge\n"
+}

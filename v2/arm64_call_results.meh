@@ -1,0 +1,84 @@
+@mod mehc
+@dot compiler
+
+// Result assignments permit the integer-to-float widening accepted by analysis.
+fn arm64ResultAssignable(target:SType, value:SType, s:Arm64State) bool
+{
+	ret arm64Assignable(target, value, s) or (arm64ScalarFloatType(target) and (arm64IntegerType(value) or arm64ScalarFloatType(value)))
+}
+
+fn arm64ConvertResult(target:SType, value:SType) string
+{
+	if !arm64ScalarFloatType(target) or !arm64IntegerType(value) { ret "" }
+	if value.kind == TK.UInt { ret arm64Normalise(value) + "  ucvtf d0, x0\n" }
+	ret arm64Normalise(value) + "  scvtf d0, x0\n"
+}
+
+// Calls use the same integer widening as assignments, before saving arguments.
+fn arm64CanPassArgument(target:SType, node:Node, s:Arm64State) bool
+{
+	value = arm64ExprType(node, s)
+	ret arm64CanAssign(target, node, s) or (arm64ScalarFloatType(target) and (arm64IntegerType(value) or arm64ScalarFloatType(value)))
+}
+
+// Ordinary Meh calls can pass locally supported managed tuple aggregates.
+// Keep the broader ABI value predicate scalar-only so result and external
+// boundaries do not become accepted accidentally.
+fn arm64ABIParameterType(t:SType, sig:FnSig, s:Arm64State) bool
+{
+	if t != nil and t.kind == TK.Tuple and arm64ManagedWideTuple(t, s)
+	{
+		ret sig != nil and !sig.isExtern and !arm64CExtern(sig) and !arm64MehABIExtern(sig) and (sig.ownership != "manual" or t.ownership == "take:" or t.ownership == "borrow:" or t.ownership == "")
+	}
+	ret arm64ABIValueType(t, s)
+}
+
+// Register result storage uses a full word for scalars and two for interfaces.
+fn arm64ResultSlotOffset(results:[]SType, index:int64) int64
+{
+	words = int64(0)
+	for i = 0; i < index; i += 1 { words += arm64ABIWords(results[i]) }
+	ret words * 8
+}
+
+fn arm64ResultWordRegister(results:[]SType, index:int64, word:int64) string
+{
+	floating = arm64ScalarFloatType(results[index])
+	register = int64(0)
+	for i = 0; i < index; i += 1
+	{
+		if arm64ScalarFloatType(results[i]) == floating
+		{
+			if floating { register += 1 }
+			else { register += arm64ABIWords(results[i]) }
+		}
+	}
+	if floating { ret "d" + register.str() }
+	ret "x" + (register + word).str()
+}
+
+fn arm64SaveResultRegisters(results:[]SType, base:int64) string
+{
+	assembly = ""
+	for i = 0; i < len(results); i += 1
+	{
+		for word = 0; word < arm64ABIWords(results[i]); word += 1
+		{
+			assembly += "  str " + arm64ResultWordRegister(results, i, word) + ", [sp, #" + (base + arm64ResultSlotOffset(results, i) + word * 8).str() + "]\n"
+		}
+	}
+	ret assembly
+}
+
+fn arm64LoadResultRegisters(results:[]SType, base:int64) string
+{
+	assembly = ""
+	for i = 0; i < len(results); i += 1
+	{
+		for word = 0; word < arm64ABIWords(results[i]); word += 1
+		{
+			assembly += "  ldr " + arm64ResultWordRegister(results, i, word) + ", [sp, #" + (base + arm64ResultSlotOffset(results, i) + word * 8).str() + "]\n"
+		}
+	}
+	ret assembly
+}

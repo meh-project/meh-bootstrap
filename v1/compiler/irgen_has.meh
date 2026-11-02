@@ -1,0 +1,85 @@
+@mod compiler
+@dot syntax
+
+extend class IrGen
+{
+	fn hasRequiredWords(n:Node) []int64
+	{
+		required = new(map[string]bool)
+		for member = n.more { required[member.text] = true }
+		words = new([]int64)
+		for i = 0; i < (len(self.interfaceOrder) + 63) / 64; i += 1 { append(words, 0) }
+		for i = 0; i < len(self.interfaceOrder); i += 1
+		{
+			if required[self.interfaceOrder[i]] { words[i / 64] = words[i / 64] | (1 << (i % 64)) }
+		}
+		ret words
+	}
+
+	fn genHas(n:Node) ExprValue
+	{
+		// Always evaluate and release the operand, including impossible checks.
+		left = self.genExpr(n.parts[0])
+		result = "false"
+		if left.typ.kind == TK.Struct
+		{
+			info = self.structs[left.typ.name]
+			conforms = info != nil and info.isClass
+			if conforms
+			{
+				methods = self.descriptorMethods(info.methods)
+				for member = n.more
+				{
+					iface = self.interfaces[member.text]
+					if !InterfaceMethodsConform(methods, self.descriptorMethods(iface.methods)) { conforms = false }
+				}
+			}
+			if conforms
+			{
+				result = self.temp()
+				self.emit("  " + result + " = icmp ne ptr " + left.value + ", null")
+			}
+		}
+		else if left.typ.kind == TK.Interface
+		{
+			data = self.temp()
+			self.emit("  " + data + " = extractvalue %meh.iface " + left.value + ", 0")
+			nonnull = self.temp()
+			self.emit("  " + nonnull + " = icmp ne ptr " + data + ", null")
+			startBlock = self.currentBlock
+			checkLabel = self.newLabel("has.check")
+			doneLabel = self.newLabel("has.done")
+			self.emit("  br i1 " + nonnull + ", label %" + checkLabel + ", label %" + doneLabel)
+			self.emitBlock(checkLabel)
+			table = self.temp()
+			self.emit("  " + table + " = extractvalue %meh.iface " + left.value + ", 1")
+			descriptorSlot = self.temp()
+			self.emit("  " + descriptorSlot + " = getelementptr ptr, ptr " + table + ", i64 " + (1 + self.ifaceMethodCount(left.typ.name)).str())
+			descriptor = self.temp()
+			self.emit("  " + descriptor + " = load ptr, ptr " + descriptorSlot)
+			words = self.hasRequiredWords(n)
+			matches = "true"
+			for i = 0; i < len(words); i += 1
+			{
+				if words[i] == 0 { continue }
+				wordSlot = self.temp()
+				self.emit("  " + wordSlot + " = getelementptr i64, ptr " + descriptor + ", i64 " + i.str())
+				word = self.temp()
+				self.emit("  " + word + " = load i64, ptr " + wordSlot + ", align 8")
+				masked = self.temp()
+				self.emit("  " + masked + " = and i64 " + word + ", " + words[i].str())
+				equal = self.temp()
+				self.emit("  " + equal + " = icmp eq i64 " + masked + ", " + words[i].str())
+				combined = self.temp()
+				self.emit("  " + combined + " = and i1 " + matches + ", " + equal)
+				matches = combined
+			}
+			self.emit("  br label %" + doneLabel)
+			self.emitBlock(doneLabel)
+			result = self.temp()
+			self.emit("  " + result + " = phi i1 [ false, %" + startBlock + " ], [ " + matches + ", %" + checkLabel + " ]")
+		}
+		self.releaseOwnedTemp(left)
+		ret new ExprValue(result, makeType(TK.Bool))
+	}
+}

@@ -1,0 +1,93 @@
+@mod json
+
+// json: serialisation. Lives in write.meh, a sibling of json.meh.
+
+// Marshal serialises a JsonValue to compact JSON text.
+fn Marshal(v:JsonValue) string
+{
+	ret jsonWriteValue("", v)
+}
+
+fn jsonWriteValue(out:string, v:JsonValue) string
+{
+	if v.IsNull()
+	{
+		ret out + "null"
+	}
+	if v.IsBool()
+	{
+		if v.Bool()
+		{
+			ret out + "true"
+		}
+		ret out + "false"
+	}
+	if v.IsNumber()
+	{
+		ret out + v.Num().str()
+	}
+	if v.IsString()
+	{
+		ret jsonWriteString(out, v.Str())
+	}
+	if v.IsArray()
+	{
+		out = out + "["
+		for i = 0; i < v.Len(); i += 1
+		{
+			if i > 0
+			{
+				out = out + ","
+			}
+			out = jsonWriteValue(out, v.At(i))
+		}
+		ret out + "]"
+	}
+	out = out + "{"
+	for i = 0; i < len(v.obj); i += 1
+	{
+		if i > 0
+		{
+			out = out + ","
+		}
+		out = jsonWriteString(out, v.obj[i].key)
+		out = out + ":"
+		out = jsonWriteValue(out, v.obj[i].val)
+	}
+	ret out + "}"
+}
+
+fn jsonWriteString(out:string, text:string) string
+{
+	out = out + "\""
+	bs = strbytes(text)
+	for i = 0; i < len(bs); i += 1
+	{
+		b = bs[i]
+		if b == 34
+		{
+			out = out + "\\\""
+		}
+		else if b == 92
+		{
+			out = out + "\\\\"
+		}
+		else if b == 10
+		{
+			out = out + "\\n"
+		}
+		else if b == 13
+		{
+			out = out + "\\r"
+		}
+		else if b == 9
+		{
+			out = out + "\\t"
+		}
+		else
+		{
+			out = out + str(bs, i, 1)
+		}
+	}
+	ret out + "\""
+}

@@ -1,0 +1,117 @@
+@mod mehc
+@dot compiler
+@dot strings
+
+fn arm64IndexedListIteration(n:Node, s:Arm64State) bool
+{
+	ret n.kind == N.For and !n.flag and len(n.parts) == 1 and n.parts[0].kind == N.MultiAssign and len(n.parts[0].extra) == 2 and len(n.extra) == 1 and len(n.more) == 0 and arm64ReferenceListType(arm64ExprType(n.extra[0], s))
+}
+
+fn arm64ListLoopSource(n:Node) Node
+{
+	if n.parts[0].kind == N.MultiAssign { ret n.extra[0] }
+	ret n.parts[0].parts[0]
+}
+
+fn arm64ListLoopValue(n:Node) string
+{
+	if n.parts[0].kind == N.MultiAssign { ret n.parts[0].extra[1].text }
+	ret n.parts[0].text
+}
+
+fn arm64CollectListIteration(n:Node, s:Arm64State)
+{
+	listType = arm64ExprType(arm64ListLoopSource(n), s)
+	isChannel = listType.kind == TK.Chan
+	isSet = arm64SetType(listType)
+	if (!isChannel and !isSet and (!arm64ReferenceListType(listType) or !arm64ListTypeFor(listType, s))) or (isSet and !arm64SetSupported(listType, s)) or (isChannel and !arm64ChannelElementSupported(arm64ChannelElement(listType, s), s))
+	{
+		s.error = "Darwin/arm64 direct backend supports iteration over supported lists, sets and channels only at " + s.sourcePath + ":" + n.line.str()
+		ret
+	}
+	if len(n.text2) == 0 { n.text2 = "$list-loop-" + s.nextLabel.str(); s.nextLabel += 1 }
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	scope = arm64CopyLocalScope(s)
+	s.locals = scope.locals
+	s.localTypes = scope.types
+	for hidden = [n.text2, n.text2 + ".index"]
+	{
+		s.locals[hidden] = s.localCount
+		s.localTypes[hidden] = new SType(TK.UInt, 64, "")
+		s.localCount += 1
+	}
+	s.localTypes[n.text2] = listType
+	name = arm64ListLoopValue(n)
+	element = arm64ListElementFor(listType, s)
+	if isSet { element = arm64SetElement(listType, s) }
+	if isChannel { element = arm64ChannelElement(listType, s) }
+	s.locals[name] = s.localCount
+	s.localTypes[name] = element
+	s.localCount += arm64ABIWords(element)
+	if n.parts[0].kind == N.MultiAssign and n.parts[0].extra[0].text != "_"
+	{
+		indexName = n.parts[0].extra[0].text
+		s.locals[indexName] = s.localCount
+		s.localTypes[indexName] = new SType(TK.Int, 64, "")
+		s.localCount += 1
+	}
+	arm64CollectLocals(n.tail, s)
+	arm64RegisterIterationDefers(n.tail, scope, s)
+	s.blockScopes[n.text2] = scope
+	s.locals = parentLocals
+	s.localTypes = parentTypes
+}
+
+fn arm64EmitListIteration(n:Node, s:Arm64State, epilogue:string)
+{
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	listType = arm64ExprType(arm64ListLoopSource(n), s)
+	if listType.kind == TK.Chan { arm64EmitChannelIteration(n, s, epilogue); ret }
+	if arm64SetType(listType) { arm64EmitSetIteration(n, s, epilogue); ret }
+	element = arm64ListElementFor(listType, s)
+	assembly = arm64Expr(arm64ListLoopSource(n), s, 1) + arm64OwnCollection(arm64ListLoopSource(n), listType, s, 1)
+	scope = s.blockScopes[n.text2]
+	if scope == nil { s.error = "Darwin/arm64 direct backend is missing list loop locals at " + s.sourcePath + ":" + n.line.str(); ret }
+	s.locals = scope.locals
+	s.localTypes = scope.types
+	listSlot = arm64Slot(s, n.text2) * 8
+	indexSlot = arm64Slot(s, n.text2 + ".index") * 8
+	valueSlot = arm64Slot(s, arm64ListLoopValue(n)) * 8
+	startLabel = arm64Label(s)
+	endLabel = arm64Label(s)
+	incrementLabel = arm64Label(s)
+	s.out += assembly + arm64StoreStringSlot(s, listSlot / 8) + "  str xzr, [sp, #" + indexSlot.str() + "]\n  ldr x9, [sp, #" + listSlot.str() + "]\n  cbz x9, " + endLabel + "\n"
+	lengthLoad = "  ldr x10, [x9, #8]\n"
+	itemsLoad = "  ldr x9, [x9, #24]\n"
+	if s.tsanUserFunction
+	{
+		lengthLoad = "  add x13, x9, #8\n" + arm64TsanReadHook(8, "x13", s) + "  ldr x10, [x13]\n"
+		itemsLoad = "  add x13, x9, #24\n" + arm64TsanReadHook(8, "x13", s) + "  ldr x9, [x13]\n"
+	}
+	s.out = s.out + startLabel + ":\n  ldr x9, [sp, #" + listSlot.str() + "]\n" + lengthLoad + "  ldr x11, [sp, #" + indexSlot.str() + "]\n  cmp x11, x10\n  b.ge " + endLabel + "\n" + itemsLoad
+	if n.parts[0].kind == N.MultiAssign and n.parts[0].extra[0].text != "_" { s.out += "  str x11, [sp, #" + (arm64Slot(s, n.parts[0].extra[0].text) * 8).str() + "]\n" }
+	if element.kind == TK.UInt and element.width == 8 { s.out = s.out + "  add x9, x9, x11\n" + arm64TsanReadHook(1, "x9", s) + "  ldrb w0, [x9]\n" }
+	else
+	{
+		s.out += "  add x12, x9, x11, lsl #3\n" + arm64TsanReadHook(8, "x12", s) + "  ldr x0, [x12]\n"
+		if arm64InterfaceListElement(element, s) { s.out += arm64TsanReadHook(16, "x0", s) }
+	}
+	s.out += arm64Normalise(element)
+	if arm64StringType(element) { s.out += arm64RetainString(s, 1) }
+	else if arm64CollectionType(element) { s.out += arm64RetainCollection(element, s, 1) }
+	else if arm64ClassType(element, s) { s.out += arm64RetainClass(s, 1) }
+	else if arm64PlainStructType(element, s) { s.out += arm64CopyStruct(element, s, 1) }
+	if arm64InterfaceListElement(element, s)
+	{
+		s.out += "  ldp x0, x1, [x0]\n" + arm64RetainInterface(s, 1)
+		s.out += "  str x0, [sp, #" + valueSlot.str() + "]\n  str x1, [sp, #" + (valueSlot + 8).str() + "]\n"
+	}
+	else { s.out += arm64StoreStringSlot(s, valueSlot / 8) }
+	arm64EmitCollectionLoopBody(n, scope, parentLocals, listSlot / 8, s, epilogue, endLabel, incrementLabel)
+	s.out = s.out + incrementLabel + ":\n  ldr x9, [sp, #" + indexSlot.str() + "]\n  add x9, x9, #1\n  str x9, [sp, #" + indexSlot.str() + "]\n  b " + startLabel + "\n" + endLabel + ":\n"
+	s.out += arm64ClearStringSlot(s, listSlot / 8)
+	s.locals = parentLocals
+	s.localTypes = parentTypes
+}

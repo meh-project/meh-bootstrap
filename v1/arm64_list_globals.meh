@@ -1,0 +1,12 @@
+@mod mehc
+@dot compiler
+
+// arm64EmptyListGlobal emits an immortal, mutable empty list header, matching
+// LLVM's default global list value and the byte-list backing storage layout.
+fn arm64EmptyListGlobal(label:string, t:SType) string
+{
+	data = ".section __DATA,__data\n.p2align 3\n" + label + ":\n  .quad 2147483647\n  .quad 0\n  .quad 0\n  .quad " + label + ".items\n"
+	element = arm64ListElement(t)
+	if element.kind == TK.UInt and element.width == 8 { data = data + "  .quad 0\n  .quad 0\n" }
+	ret data + label + ".items:\n  .byte 0\n"
+}

@@ -1,0 +1,295 @@
+@mod mehc
+@dot compiler
+
+fn arm64ChannelElement(t:SType, s:Arm64State) SType
+{
+	if t == nil or t.kind != TK.Chan or !HasPrefix(t.name, "chan:") { ret new SType(TK.Invalid, 0, "") }
+	ret arm64DeclaredType(Substring(t.name, 5, len(t.name) - 5), s)
+}
+
+// Compare channels by their resolved element type, not by the source spelling
+// of a module-qualified element name.
+fn arm64SameChannelType(left:SType, right:SType, s:Arm64State) bool
+{
+	if left == nil or right == nil or left.kind != TK.Chan or right.kind != TK.Chan { ret false }
+	leftKey = arm64TypeKey(arm64ChannelElement(left, s))
+	rightKey = arm64TypeKey(arm64ChannelElement(right, s))
+	ret len(leftKey) > 0 and leftKey == rightKey
+}
+
+fn arm64ChannelElementSupported(t:SType, s:Arm64State) bool
+{
+	if arm64ScalarChannelTuple(t, s) { ret true }
+	if arm64ScalarWideChannelTuple(t) { ret true }
+	if arm64ManagedChannelPairTuple(t, s) { ret true }
+	if arm64ManagedChannelWideTuple(t, s) { ret true }
+	ret arm64ValueType(t) or arm64ScalarFloatType(t) or arm64StringType(t) or t.kind == TK.Buffer or arm64SyncType(t) or arm64CollectionReleasable(t, s) or arm64ClassReleasable(t, s) or arm64PlainStructType(t, s) or arm64InterfaceReferenceType(t, s) or arm64ChannelFieldsReleasable(t, s, new([]string))
+}
+
+fn arm64ScalarWideChannelTuple(t:SType) bool
+{
+	words = arm64WideTupleWords(t)
+	ret arm64ScalarTupleLayout(t) and words >= 3
+}
+
+fn arm64ManagedChannelWideTuple(t:SType, s:Arm64State) bool
+{
+	words = arm64WideTupleWords(t)
+	if !arm64ManagedWideTuple(t, s) or words < 3 { ret false }
+	for index = 0; index < arm64TupleLaneCount(t); index += 1
+	{
+		element = arm64TupleElement(t, index, s)
+		if arm64ValueType(element) or arm64ScalarFloatType(element) or arm64StringType(element) or arm64ClassReleasable(element, s) or arm64InterfaceReferenceType(element, s) { continue }
+		ret false
+	}
+	ret true
+}
+
+fn arm64WideChannelTuple(t:SType, s:Arm64State) bool
+{
+	ret arm64ScalarWideChannelTuple(t) or arm64ManagedChannelWideTuple(t, s)
+}
+
+// Channel storage is inline. This first managed tuple slice covers two lanes
+// that can be retained and released independently as class, string or scalar.
+fn arm64ManagedChannelPairTuple(t:SType, s:Arm64State) bool
+{
+	if !arm64SupportedPairTuple(t, s) or !arm64ManagedPairTuple(t, s) { ret false }
+	for index = 0; index < 2; index += 1
+	{
+		element = arm64ResolvedPairTupleElement(t, index, s)
+		if arm64ValueType(element) or arm64ScalarFloatType(element) or arm64StringType(element) or arm64ClassReleasable(element, s) { continue }
+		ret false
+	}
+	ret true
+}
+
+fn arm64ScalarChannelTuple(t:SType, s:Arm64State) bool
+{
+	if !arm64SupportedPairTuple(t, s) or arm64ManagedPairTuple(t, s) { ret false }
+	for index = 0; index < 2; index += 1
+	{
+		element = arm64ResolvedPairTupleElement(t, index, s)
+		if !arm64ValueType(element) and !arm64ScalarFloatType(element) { ret false }
+	}
+	ret true
+}
+
+fn arm64ChannelFieldsReleasable(t:SType, s:Arm64State, visited:[]string) bool
+{
+	if t == nil or t.kind != TK.Chan { ret false }
+	element = arm64ChannelElement(t, s)
+	ret arm64ValueType(element) or arm64ScalarFloatType(element) or arm64StringType(element) or element.kind == TK.Buffer or arm64SyncType(element) or arm64ManagedChannelPairTuple(element, s) or arm64ManagedChannelWideTuple(element, s) or arm64InterfaceReferenceType(element, s) or arm64CollectionFieldsReleasable(element, s, visited) or arm64ClassFieldsReleasable(element, s, visited) or arm64PlainStructFieldsReleasable(element, s, visited) or arm64ChannelFieldsReleasable(element, s, visited)
+}
+
+fn arm64ReleaseChannel(t:SType, s:Arm64State) string
+{
+	element = arm64ChannelElement(t, s)
+	callback = "  mov x1, #0\n"
+	if arm64InterfaceReferenceType(element, s)
+	{
+		s.usesInterfaceChannels = true
+		callback = "  adrp x1, _meh.channel.release_interface@PAGE\n  add x1, x1, _meh.channel.release_interface@PAGEOFF\n"
+	}
+	else if arm64ManagedChannelPairTuple(element, s) or arm64ManagedChannelWideTuple(element, s)
+	{
+		symbol = arm64MapTupleSlotCallback(element, s)
+		callback = "  adrp x1, " + symbol + "@PAGE\n  add x1, x1, " + symbol + "@PAGEOFF\n"
+	}
+	else if element.kind == TK.Buffer or arm64SyncType(element) or arm64StringType(element) or arm64CollectionType(element) or arm64ClassType(element, s) or arm64PlainStructType(element, s) or element.kind == TK.Chan
+	{
+		symbol = arm64CollectionCallback(element, s, true)
+		callback = "  adrp x1, " + symbol + "@PAGE\n  add x1, x1, " + symbol + "@PAGEOFF\n"
+	}
+	ret callback + "  bl _mehfn.chanFree\n"
+}
+
+fn arm64ChannelDiagnostic(s:Arm64State) string
+{
+	ret "Darwin/arm64 direct backend requires a supported channel element at " + s.sourcePath + ":" + s.sourceLine.str()
+}
+
+fn arm64ChannelPayloadCallback(element:SType, register:string, s:Arm64State) string
+{
+	symbol = ""
+	if arm64InterfaceReferenceType(element, s)
+	{
+		s.usesInterfaceChannels = true
+		symbol = "_meh.channel.release_interface"
+	}
+	else if arm64ManagedChannelPairTuple(element, s) or arm64ManagedChannelWideTuple(element, s) { symbol = arm64MapTupleSlotCallback(element, s) }
+	else if element.kind == TK.Buffer or arm64SyncType(element) or arm64StringType(element) or arm64CollectionType(element) or arm64ClassType(element, s) or arm64PlainStructType(element, s) or element.kind == TK.Chan { symbol = arm64CollectionCallback(element, s, true) }
+	if len(symbol) == 0 { ret "  mov " + register + ", #0\n" }
+	ret "  adrp " + register + ", " + symbol + "@PAGE\n  add " + register + ", " + register + ", " + symbol + "@PAGEOFF\n"
+}
+
+fn arm64ChannelReceive(n:Node, s:Arm64State) bool
+{
+	ret n.kind == N.Recv or (n.kind == N.MemberCall and n.text == "recv" and len(n.parts) == 1 and arm64ExprType(n.parts[0], s).kind == TK.Chan)
+}
+
+fn arm64ChannelNew(n:Node, t:SType, s:Arm64State, depth:int64) string
+{
+	element = arm64ChannelElement(t, s)
+	if !arm64ChannelElementSupported(element, s) { s.error = arm64ChannelDiagnostic(s); ret "" }
+	if len(n.parts) > 1 or (len(n.parts) == 1 and !arm64IntegerType(arm64ExprType(n.parts[0], s))) { s.error = "Darwin/arm64 direct backend requires an integer channel capacity at " + s.sourcePath + ":" + s.sourceLine.str(); ret "" }
+	assembly = "  mov x1, #0\n"
+	if len(n.parts) == 1 { assembly = arm64Expr(n.parts[0], s, depth + 1) + "  mov x1, x0\n" }
+	ret assembly + arm64PutInt(arm64StorageSize(element, s)) + "  bl _mehfn.chanNew\n"
+}
+
+fn arm64ChannelOperation(channel:Node, value:Node, operation:string, s:Arm64State, depth:int64) string
+{
+	t = arm64ExprType(channel, s)
+	element = arm64ChannelElement(t, s)
+	if !arm64ChannelElementSupported(element, s) { s.error = arm64ChannelDiagnostic(s); ret "" }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = arm64Expr(channel, s, depth + 1)
+	if operation == "close" { ret assembly + "  bl _mehfn.chanClose\n" }
+	if operation == "free"
+	{
+		assembly += arm64ReleaseChannel(t, s)
+		if channel.kind == N.Name and s.localTypes[channel.text] != nil { assembly += "  str xzr, [sp, #" + (arm64Slot(s, channel.text) * 8).str() + "]\n" }
+		ret assembly
+	}
+	assembly += "  str x0, [sp, #" + base.str() + "]\n"
+	if arm64WideChannelTuple(element, s)
+	{
+		words = arm64WideTupleWords(element)
+		size = arm64StorageSize(element, s)
+		if operation == "send"
+		{
+			if value == nil or !arm64CanPassArgument(element, value, s) { s.error = "Darwin/arm64 direct backend requires a compatible channel send value at " + s.sourcePath + ":" + s.sourceLine.str(); ret "" }
+			// Copy the tuple to the frame before allocating stable transfer storage;
+			// allocation may move a coroutine stack.
+			assembly += arm64Expr(value, s, depth + 1) + arm64StoreWideTuple(element, base + 16)
+			if arm64ManagedChannelWideTuple(element, s) { assembly += arm64OwnWideTupleSlot(value, element, base + 16, depth + 1, s) }
+		}
+		assembly += arm64PutInt(size) + "  bl _mehfn.coroChannelAlloc\n  str x0, [sp, #" + (base + 8).str() + "]\n"
+		if operation == "send"
+		{
+			for word = 0; word < words; word += 1
+			{
+				assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldr x10, [sp, #" + (base + 16 + word * 8).str() + "]\n  str x10, [x9, #" + (word * 8).str() + "]\n"
+			}
+			if arm64ManagedChannelWideTuple(element, s)
+			{
+				symbol = arm64MapTupleSlotCallback(element, s)
+				assembly += "  ldr x0, [sp, #" + base.str() + "]\n  ldr x1, [sp, #" + (base + 8).str() + "]\n  adrp x2, " + symbol + "@PAGE\n  add x2, x2, " + symbol + "@PAGEOFF\n  bl _mehfn.chanSendOwned\n"
+			}
+			else { assembly += "  ldr x0, [sp, #" + base.str() + "]\n  ldr x1, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.chanSend\n" }
+			ret assembly + "  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.coroChannelTransferRelease\n"
+		}
+		assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  mov x10, #0\n"
+		for word = 0; word < words; word += 1 { assembly += "  str x10, [x9, #" + (word * 8).str() + "]\n" }
+		assembly += arm64ChannelPayloadCallback(element, "x2", s) + "  ldr x0, [sp, #" + base.str() + "]\n  mov x1, x9\n  bl _mehfn.chanRecvOwned\n  str x0, [sp, #" + (base + 32).str() + "]\n"
+		for word = 0; word < words; word += 1
+		{
+			assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldr x10, [x9, #" + (word * 8).str() + "]\n  str x10, [sp, #" + (base + 40 + word * 8).str() + "]\n"
+		}
+		assembly += "  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.coroChannelTransferRelease\n"
+		ret assembly + arm64StackAddress("x0", base + 40)
+	}
+	if operation == "send"
+	{
+		if value == nil or !arm64CanPassArgument(element, value, s) { s.error = "Darwin/arm64 direct backend requires a compatible channel send value at " + s.sourcePath + ":" + s.sourceLine.str(); ret "" }
+		if arm64InterfaceReferenceType(element, s)
+		{
+			assembly += arm64InterfaceValue(value, element, s, depth + 1) + arm64OwnInterface(value, element, s, depth + 1)
+			assembly += "  str x0, [sp, #" + (base + 16).str() + "]\n  str x1, [sp, #" + (base + 24).str() + "]\n" + arm64ChannelTransferAcquire(base)
+			assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldr x0, [sp, #" + (base + 16).str() + "]\n  ldr x1, [sp, #" + (base + 24).str() + "]\n  stp x0, x1, [x9]\n"
+			ret assembly + arm64ChannelOwnedSend(base, element, s)
+		}
+		if arm64ScalarChannelTuple(element, s)
+		{
+			assembly += arm64Expr(value, s, depth + 1) + arm64PairTupleNormalise(element)
+			assembly += "  stp x0, x1, [sp, #" + (base + 16).str() + "]\n" + arm64ChannelTransferAcquire(base)
+			assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldp x10, x11, [sp, #" + (base + 16).str() + "]\n  stp x10, x11, [x9]\n"
+			ret assembly + arm64ChannelTransferCall(base, "chanSend")
+		}
+		if arm64ManagedChannelPairTuple(element, s)
+		{
+			assembly += arm64Expr(value, s, depth + 1) + arm64PairTupleNormalise(element) + arm64OwnPairTuple(value, element, s)
+			assembly += "  stp x0, x1, [sp, #" + (base + 16).str() + "]\n" + arm64ChannelTransferAcquire(base)
+			assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldp x10, x11, [sp, #" + (base + 16).str() + "]\n  stp x10, x11, [x9]\n"
+			symbol = arm64MapTupleSlotCallback(element, s)
+			assembly += "  ldr x0, [sp, #" + base.str() + "]\n  ldr x1, [sp, #" + (base + 8).str() + "]\n  adrp x2, " + symbol + "@PAGE\n  add x2, x2, " + symbol + "@PAGEOFF\n  bl _mehfn.chanSendOwned\n  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.coroChannelTransferRelease\n"
+			ret assembly
+		}
+		assembly += arm64Expr(value, s, depth + 1) + arm64Normalise(element) + arm64OwnString(value, element, s, depth + 1) + arm64OwnCollection(value, element, s, depth + 1) + arm64OwnClass(value, element, s, depth + 1) + arm64OwnStruct(value, element, s, depth + 1)
+		if arm64ScalarFloatType(element) { assembly += arm64ConvertResult(element, arm64ExprType(value, s)) }
+		register = "x0"
+		if arm64ScalarFloatType(element) { register = "d0" }
+		// Nested operands finish before acquiring the coroutine's single area.
+		assembly += "  str " + register + ", [sp, #" + (base + 16).str() + "]\n" + arm64ChannelTransferAcquire(base)
+		assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldr x10, [sp, #" + (base + 16).str() + "]\n  str x10, [x9]\n"
+		if element.kind == TK.Buffer or arm64SyncType(element)
+		{
+			symbol = arm64CollectionCallback(element, s, true)
+			assembly += "  ldr x0, [sp, #" + base.str() + "]\n  ldr x1, [sp, #" + (base + 8).str() + "]\n  adrp x2, " + symbol + "@PAGE\n  add x2, x2, " + symbol + "@PAGEOFF\n  bl _mehfn.chanSendOwned\n  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.coroChannelTransferRelease\n"
+			ret assembly
+		}
+		ret assembly + arm64ChannelOwnedSend(base, element, s)
+	}
+	assembly += arm64ChannelTransferAcquire(base) + arm64ChannelTransferReceive(base, element, s)
+	if arm64ScalarChannelTuple(element, s) or arm64ManagedChannelPairTuple(element, s) { ret assembly + "  ldp x0, x1, [sp, #" + (base + 16).str() + "]\n" + arm64PairTupleNormalise(element) }
+	if arm64WideChannelTuple(element, s) { ret assembly + arm64StackAddress("x0", base + 40) }
+	if arm64InterfaceReferenceType(element, s) { ret assembly + "  ldr x0, [sp, #" + (base + 16).str() + "]\n  ldr x1, [sp, #" + (base + 24).str() + "]\n" }
+	if arm64ScalarFloatType(element) { ret assembly + "  ldr d0, [sp, #" + (base + 16).str() + "]\n" }
+	ret assembly + "  ldr x0, [sp, #" + (base + 16).str() + "]\n" + arm64Normalise(element)
+}
+
+fn arm64ChannelTransferAcquire(base:int64) string
+{
+	ret "  bl _mehfn.coroChannelTransferAcquire\n  str x0, [sp, #" + (base + 8).str() + "]\n"
+}
+
+fn arm64ChannelTransferAcquireElement(base:int64, element:SType, s:Arm64State) string
+{
+	if arm64WideChannelTuple(element, s) { ret arm64PutInt(arm64StorageSize(element, s)) + "  bl _mehfn.coroChannelAlloc\n  str x0, [sp, #" + (base + 8).str() + "]\n" }
+	ret arm64ChannelTransferAcquire(base)
+}
+
+// Preserve both the payload and readiness before releasing native fallback
+// storage. Range receives also use this path so no waiter points at a stack.
+fn arm64ChannelTransferReceive(base:int64, element:SType, s:Arm64State) string
+{
+	assembly = "  ldr x9, [sp, #" + (base + 8).str() + "]\n  str xzr, [x9]\n"
+	if arm64ScalarChannelTuple(element, s) or arm64ManagedChannelPairTuple(element, s) { assembly = "  ldr x9, [sp, #" + (base + 8).str() + "]\n  stp xzr, xzr, [x9]\n" }
+	if arm64WideChannelTuple(element, s)
+	{
+		assembly = "  ldr x9, [sp, #" + (base + 8).str() + "]\n"
+		for word = 0; word < arm64WideTupleWords(element); word += 1 { assembly += "  str xzr, [x9, #" + (word * 8).str() + "]\n" }
+	}
+	if arm64InterfaceReferenceType(element, s) { assembly += "  str xzr, [x9, #8]\n" }
+	assembly += arm64ChannelPayloadCallback(element, "x2", s) + "  ldr x0, [sp, #" + base.str() + "]\n  mov x1, x9\n  bl _mehfn.chanRecvOwned\n  str x0, [sp, #" + (base + 32).str() + "]\n"
+	if arm64ScalarChannelTuple(element, s) or arm64ManagedChannelPairTuple(element, s)
+	{
+		assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldp x10, x11, [x9]\n  stp x10, x11, [sp, #" + (base + 16).str() + "]\n"
+		ret assembly + "  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.coroChannelTransferRelease\n"
+	}
+	if arm64WideChannelTuple(element, s)
+	{
+		for word = 0; word < arm64WideTupleWords(element); word += 1 { assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldr x10, [x9, #" + (word * 8).str() + "]\n  str x10, [sp, #" + (base + 40 + word * 8).str() + "]\n" }
+		ret assembly + "  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.coroChannelTransferRelease\n"
+	}
+	assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldr x0, [x9]\n  str x0, [sp, #" + (base + 16).str() + "]\n"
+	if arm64InterfaceReferenceType(element, s) { assembly += "  ldr x1, [x9, #8]\n  str x1, [sp, #" + (base + 24).str() + "]\n" }
+	ret assembly + "  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.coroChannelTransferRelease\n"
+}
+
+fn arm64ChannelTransferCall(base:int64, name:string) string
+{
+	ret "  ldr x0, [sp, #" + base.str() + "]\n  ldr x1, [sp, #" + (base + 8).str() + "]\n  bl _mehfn." + name + "\n  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.coroChannelTransferRelease\n"
+}
+
+fn arm64ChannelOwnedSend(base:int64, element:SType, s:Arm64State) string
+{
+	ret arm64ChannelPayloadCallback(element, "x2", s) + "  ldr x0, [sp, #" + base.str() + "]\n  ldr x1, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.chanSendOwned\n  ldr x0, [sp, #" + (base + 8).str() + "]\n  bl _mehfn.coroChannelTransferRelease\n"
+}
+
+fn arm64ChannelCallbacks(s:Arm64State) string
+{
+	if !s.usesInterfaceChannels { ret "" }
+	ret ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n_meh.channel.release_interface:\n  str x30, [sp, #-16]!\n  ldp x0, x1, [x0]\n" + arm64ReleaseInterfaceMatch(s) + "  ldr x30, [sp], #16\n  ret\n"
+}

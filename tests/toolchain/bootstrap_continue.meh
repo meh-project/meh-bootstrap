@@ -1,0 +1,58 @@
+class Entry
+{
+	value:int64
+	fn init(value:int64) { self.value = value }
+}
+
+fn checkMap()
+{
+	entries = new(map[string]Entry)
+	for i = 0; i < 8; i += 1 { entries[i.str()] = new Entry(i) }
+	visited = 0
+	for key, entry = entries
+	{
+		visited += 1
+		if entry.value >= 0 { continue }
+		eprintln("map visited an invalid entry: " + key)
+		exit(1)
+	}
+	if visited != 8 { eprintln("map continue exited the loop"); exit(1) }
+}
+
+fn checkSet()
+{
+	values = new(set[string])
+	values.add("one")
+	values.add("two")
+	values.add("three")
+	visited = 0
+	for value = values
+	{
+		visited += 1
+		if len(value) > 0 { continue }
+		exit(1)
+	}
+	if visited != 3 { eprintln("set continue exited the loop"); exit(1) }
+}
+
+fn checkString()
+{
+	visited = 0
+	for rune = "aø日"
+	{
+		visited += 1
+		if rune != 0 { continue }
+		exit(1)
+	}
+	if visited != 3 { eprintln("string continue exited the loop"); exit(1) }
+}
+
+fn main()
+{
+	if len(argv) != 1 { exit(2) }
+	if argv[0] == "map" { checkMap() }
+	else if argv[0] == "set" { checkSet() }
+	else if argv[0] == "string" { checkString() }
+	else { exit(2) }
+	println("bootstrap continue ok")
+}

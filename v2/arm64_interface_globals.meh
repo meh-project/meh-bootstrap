@@ -1,0 +1,21 @@
+@mod mehc
+@dot compiler
+
+fn arm64StoreInterfaceGlobal(key:string, s:Arm64State) string
+{
+	assembly = "  adrp x9, _var." + key + "@PAGE\n  add x9, x9, _var." + key + "@PAGEOFF\n  ldr x10, [x9]\n  ldr x11, [x9, #8]\n  str x0, [x9]\n  str x1, [x9, #8]\n"
+	if s.tsanUserFunction
+	{
+		assembly = "  adrp x9, _var." + key + "@PAGE\n  add x9, x9, _var." + key + "@PAGEOFF\n" + arm64TsanWriteHook(16, "x9", 2, s) + "  ldr x10, [x9]\n  ldr x11, [x9, #8]\n  str x0, [x9]\n  str x1, [x9, #8]\n"
+	}
+	if s.currentSignature.ownership != "manual" { assembly += "  mov x0, x10\n  mov x1, x11\n" + arm64ReleaseInterfaceMatch(s) }
+	ret assembly
+}
+
+fn arm64AssignInterfaceGlobal(key:string, n:Node, t:SType, s:Arm64State, depth:int64) string
+{
+	assembly = arm64InterfaceValue(n, t, s, depth)
+	if s.currentSignature.ownership != "manual" { assembly += arm64OwnInterface(n, t, s, depth) }
+	s.usedGlobals[key] = true
+	ret assembly + arm64StoreInterfaceGlobal(key, s)
+}

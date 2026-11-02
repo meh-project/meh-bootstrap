@@ -1,0 +1,133 @@
+@mod mehc
+@dot compiler
+
+// A C record can occupy several registers, but its private Meh argument is a
+// heap pointer. Save all incoming registers before allocating those copies.
+class Arm64LibraryRecordArguments
+{
+	registerBase:int64
+	argumentBase:int64
+	bytes:int64
+	locations:[]int64
+	words:[]int64
+	layouts:[]LibraryTupleLayout
+	fn init(sig:FnSig, s:Arm64State)
+	{
+		self.locations = new([]int64)
+		self.words = new([]int64)
+		self.layouts = new([]LibraryTupleLayout)
+		argumentWords = int64(0)
+		for t = sig.params { argumentWords += arm64ABIWords(t) }
+		// Reserve enough outgoing stack slots for every internal argument.
+		self.registerBase = (argumentWords * 8 + 15) / 16 * 16
+		self.argumentBase = self.registerBase + 128
+		self.bytes = self.argumentBase + argumentWords * 8
+		integerRegister = int64(0)
+		floatRegister = int64(0)
+		stackOffset = int64(0)
+		argumentWord = int64(0)
+		for t = sig.params
+		{
+			layout:LibraryTupleLayout
+			if arm64PlainStructType(t, s) { layout = LibraryRecordLayout(arm64ClassInfo(t, s), s.structInfos) }
+			append(self.layouts, layout)
+			append(self.words, argumentWord)
+			argumentWord += arm64ABIWords(t)
+			words = arm64ABIWords(t)
+			floating = arm64ScalarFloatType(t)
+			if layout != nil
+			{
+				words = (layout.size + 7) / 8
+				if layout.indirect { words = 1 }
+				floating = layout.homogeneousFloat
+			}
+			register = integerRegister
+			if floating { register = floatRegister }
+			if register + words > 8 { register = 8 }
+			if register < 8
+			{
+				offset = self.registerBase + register * 8
+				if floating { offset += 64 }
+				append(self.locations, offset)
+			}
+			else
+			{
+				size = words * 8
+				if t.kind == TK.Bool { size = 1 }
+				alignment = size
+				if alignment > 8 { alignment = 8 }
+				stackOffset = (stackOffset + alignment - 1) / alignment * alignment
+				append(self.locations, -stackOffset - 1)
+				stackOffset += size
+			}
+			if floating { floatRegister = register + words }
+			else { integerRegister = register + words }
+		}
+	}
+
+	fn source(index:int64, frame:int64) string
+	{
+		offset = self.locations[index]
+		if offset < 0 { offset = frame - offset - 1 }
+		assembly = arm64StackAddress("x12", offset)
+		if self.layouts[index] != nil and self.layouts[index].indirect { assembly += "  ldr x12, [x12]\n" }
+		ret assembly
+	}
+
+	fn prepare(sig:FnSig, frame:int64, s:Arm64State) string
+	{
+		assembly = ""
+		for register = 0; register < 8; register += 1
+		{
+			assembly += arm64StackAddress("x9", self.registerBase + register * 8) + "  str x" + register.str() + ", [x9]\n"
+			assembly += arm64StackAddress("x9", self.registerBase + 64 + register * 8) + "  str d" + register.str() + ", [x9]\n"
+		}
+		for index, t = sig.params
+		{
+			offset = self.argumentBase + self.words[index] * 8
+			layout = self.layouts[index]
+			if layout != nil
+			{
+				retainFields = "  mov x1, xzr\n"
+				if !arm64CopiesStructArgument(sig, index, s) { retainFields = "  mov x1, #1\n" }
+				assembly += self.source(index, frame) + "  mov x0, x12\n" + retainFields + "  bl " + arm64LibraryRecordSymbol(t, s, false) + "\n"
+				assembly += arm64StackAddress("x9", offset) + "  str x0, [x9]\n"
+			}
+			else
+			{
+				assembly += self.source(index, frame)
+				for word = 0; word < arm64ABIWords(t); word += 1
+				{
+					load = "ldr x10"
+					if t.kind == TK.Bool { load = "ldrb w10" }
+					assembly += "  " + load + ", [x12, #" + (word * 8).str() + "]\n"
+					assembly += arm64StackAddress("x9", offset + word * 8) + "  str x10, [x9]\n"
+				}
+			}
+		}
+		ret assembly + arm64LoadCallArguments(sig.params, self.argumentBase, 0)
+	}
+
+	fn cleanup(sig:FnSig, s:Arm64State) string
+	{
+		assembly = ""
+		for index, t = sig.params
+		{
+			operation = ""
+			if self.layouts[index] != nil
+			{
+				if !arm64CopiesStructArgument(sig, index, s) { operation = arm64ReleaseStruct(t, s) }
+			}
+			else if t.ownership != "borrow:" and sig.ownership != "manual" and !arm64BorrowedResultParameter(sig, index)
+			{
+				if t.kind == TK.Err { operation = "  bl _mehfn.strRelease\n" }
+				else if arm64InterfaceReferenceType(t, s) and !arm64ConsumesInterfaceParameter(sig, index, s)
+				{
+					operation = arm64StackAddress("x9", self.argumentBase + self.words[index] * 8 + 8) + "  ldr x1, [x9]\n" + arm64ReleaseInterfaceMatch(s)
+				}
+			}
+			if len(operation) > 0 { assembly += arm64StackAddress("x9", self.argumentBase + self.words[index] * 8) + "  ldr x0, [x9]\n" + operation }
+		}
+		ret assembly
+	}
+}

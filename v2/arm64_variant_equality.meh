@@ -1,0 +1,78 @@
+@mod mehc
+@dot compiler
+
+// Equality reads private operand snapshots and only the active packed payload.
+fn arm64VariantEquals(info:StructInfo, symbol:string) string
+{
+	if !arm64ScalarVariant(info) { ret arm64ManagedVariantEquals(info, symbol) }
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + symbol + ":\n  ldr w11, [x0]\n  ldr w12, [x1]\n  cmp w11, w12\n  b.ne L" + symbol + ".false\n"
+	for tag, c = info.variantCases
+	{
+		assembly += arm64PutIntRegister(tag, "x13") + "  cmp w11, w13\n  b.eq L" + symbol + ".case." + tag.str() + "\n"
+	}
+	assembly += "  b L" + symbol + ".false\n"
+	for tag, c = info.variantCases
+	{
+		assembly += "L" + symbol + ".case." + tag.str() + ":\n  add x9, x0, #4\n  add x10, x1, #4\n"
+		for field = c.fields
+		{
+			if arm64ScalarFloatType(field.typ)
+			{
+				assembly += "  ldr d0, [x9]\n  ldr d1, [x10]\n  fcmp d0, d1\n"
+			}
+			else if field.typ.kind == TK.Bool
+			{
+				assembly += "  ldrb w11, [x9]\n  ldrb w12, [x10]\n  cmp w11, w12\n"
+			}
+			else
+			{
+				assembly += "  ldr x11, [x9]\n  ldr x12, [x10]\n  cmp x11, x12\n"
+			}
+			stride = arm64VariantStride(field.typ).str()
+			assembly += "  b.ne L" + symbol + ".false\n  add x9, x9, #" + stride + "\n  add x10, x10, #" + stride + "\n"
+		}
+		assembly += "  mov x0, #1\n  ret\n"
+	}
+	ret assembly + "L" + symbol + ".false:\n  mov x0, #0\n  ret\n"
+}
+
+// String comparison calls preserve both operand bases and the return address.
+fn arm64ManagedVariantEquals(info:StructInfo, symbol:string) string
+{
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.p2align 2\n" + symbol + ":\n  stp x0, x1, [sp, #-32]!\n  str x30, [sp, #16]\n  ldr w11, [x0]\n  ldr w12, [x1]\n  cmp w11, w12\n  b.ne L" + symbol + ".false\n"
+	for tag, c = info.variantCases
+	{
+		assembly += arm64PutIntRegister(tag, "x13") + "  cmp w11, w13\n  b.eq L" + symbol + ".case." + tag.str() + "\n"
+	}
+	assembly += "  b L" + symbol + ".false\n"
+	for tag, c = info.variantCases
+	{
+		assembly += "L" + symbol + ".case." + tag.str() + ":\n"
+		offset:int64 = 4
+		for field = c.fields
+		{
+			assembly += "  ldp x9, x10, [sp]\n" + arm64PutIntRegister(offset, "x13") + "  add x9, x9, x13\n  add x10, x10, x13\n"
+			if arm64ScalarFloatType(field.typ)
+			{
+				assembly += "  ldr d0, [x9]\n  ldr d1, [x10]\n  fcmp d0, d1\n"
+			}
+			else if field.typ.kind == TK.Bool
+			{
+				assembly += "  ldrb w11, [x9]\n  ldrb w12, [x10]\n  cmp w11, w12\n"
+			}
+			else if field.typ.kind == TK.Str
+			{
+				assembly += "  ldr x0, [x9]\n  ldr x1, [x10]\n  bl _mehfn.strCmp\n  cmp w0, #0\n"
+			}
+			else
+			{
+				// Interface identity uses its data word, like LLVM's compareValue.
+				assembly += "  ldr x11, [x9]\n  ldr x12, [x10]\n  cmp x11, x12\n"
+			}
+			assembly += "  b.ne L" + symbol + ".false\n"
+			offset += arm64VariantStride(field.typ)
+		}
+		assembly += "  b L" + symbol + ".true\n"
+	}
+	ret assembly + "L" + symbol + ".true:\n  mov x0, #1\n  b L" + symbol + ".done\nL" + symbol + ".false:\n  mov x0, #0\nL" + symbol + ".done:\n  ldr x30, [sp, #16]\n  add sp, sp, #32\n  ret\n"
+}

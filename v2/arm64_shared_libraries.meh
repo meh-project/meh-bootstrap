@@ -1,0 +1,73 @@
+@mod mehc
+@dot compiler
+@dot strings
+
+fn arm64SharedLabel(symbol:string) string
+{
+	ret "\"_" + Replace(Replace(symbol, "\\", "\\\\"), "\"", "\\\"") + "\""
+}
+
+// Managed entry points receive LLVM's raw Meh arguments and return the private
+// result convention. C entry points keep their separate by-value adapters.
+fn arm64SharedEntry(name:string, s:Arm64State, g:IrGen) string
+{
+	sig = s.signatures[name]
+	arguments = new Arm64MehABIArguments(sig.params)
+	argumentWords = len(arguments.locations)
+	registerBase = (argumentWords * 8 + 15) / 16 * 16
+	argumentBase = registerBase + 128
+	resultBase = argumentBase + argumentWords * 8
+	resultWords = int64(0)
+	for t = sig.results { resultWords += arm64ABIWords(t) }
+	frame = (resultBase + resultWords * 8 + 32 + 15) / 16 * 16
+	symbol = arm64SharedLabel(g.abiAliasSymbol(name))
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.globl " + symbol + "\n.p2align 2\n" + symbol + ":\n"
+	assembly += arm64StackAdjust(frame, true) + arm64StackAddress("x9", frame - 16) + "  stp x29, x30, [x9]\n  mov x29, x9\n"
+	assembly += arm64StackAddress("x9", frame - 24) + "  str x28, [x9]\n  mov x28, xzr\n"
+	assembly += arguments.store(registerBase, argumentBase, frame)
+	assembly += arm64LoadCallArguments(sig.params, argumentBase, 0)
+	assembly += "  bl " + arm64Symbol(name, sig, s.primaryModule) + "\n"
+	if !arm64IndirectResults(sig.results) { assembly += arm64SaveResultRegisters(sig.results, resultBase) }
+	word = int64(0)
+	for index, t = sig.params
+	{
+		borrowsInternally = t.kind == TK.Err or arm64InterfaceReferenceType(t, s) and !arm64ConsumesInterfaceParameter(sig, index, s)
+		if borrowsInternally and t.ownership != "borrow:" and sig.ownership != "manual" and !arm64BorrowedResultParameter(sig, index)
+		{
+			assembly += arm64StackAddress("x9", argumentBase + word * 8) + "  ldr x0, [x9]\n"
+			if arm64InterfaceReferenceType(t, s)
+			{
+				assembly += arm64StackAddress("x9", argumentBase + (word + 1) * 8) + "  ldr x1, [x9]\n" + arm64ReleaseInterfaceMatch(s)
+			}
+			else { assembly += "  bl _mehfn.strRelease\n" }
+		}
+		word += arm64ABIWords(t)
+	}
+	if !arm64IndirectResults(sig.results) { assembly += arm64LoadResultRegisters(sig.results, resultBase) }
+	assembly += arm64StackAddress("x9", frame - 24) + "  ldr x28, [x9]\n" + arm64StackAddress("x9", frame - 16) + "  ldp x29, x30, [x9]\n"
+	ret assembly + arm64StackAdjust(frame, false) + "  ret\n"
+}
+
+fn arm64SharedABI(a:Analyzer, items:[]Node, s:Arm64State, o:BuildOptions, triple:string) string
+{
+	g = arm64LibraryMetadata(a, items, s, o, triple)
+	contract = g.abiContract(items)
+	if len(contract) == 0 { ret "" }
+	assembly = ""
+	for name, _ = s.libraryExports
+	{
+		// The analyser stores bare parameter types; ABI metadata expects the
+		// emitter's source-name/type pairs, as used by the contract above.
+		if g.abiSignatureEligible(g.libraryFunctionSignature(s.functions[name])) { assembly += arm64SharedEntry(name, s, g) }
+	}
+	// Imported record values use the deallocator named in their ABI contract.
+	for name, used = s.usedDeallocs
+	{
+		if !used or s.structInfos[name].isClass { continue }
+		symbol = arm64SharedLabel(name + "_dealloc")
+		assembly += ".section __TEXT,__text,regular,pure_instructions\n.globl " + symbol + "\n.p2align 2\n" + symbol + ":\n  b " + arm64ClassDeallocSymbol(name) + "\n"
+	}
+	assembly += ".section __DATA,__meh_abi,regular,no_dead_strip\n.p2align 3\n.globl _meh_abi_descriptor\n_meh_abi_descriptor:\n"
+	for value = strbytes(contract) { assembly += "  .byte " + uint64(value).str() + "\n" }
+	ret assembly
+}

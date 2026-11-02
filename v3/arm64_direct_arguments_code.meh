@@ -1,0 +1,138 @@
+@mod mehc
+@dot compiler
+@inc arm64
+
+fn arm64DirectArgumentsCode(n:Node, s:Arm64State, depth:int64) Arm64Code
+{
+	target = s.functions[n.text]
+	sig = s.signatures[n.text]
+	callArguments = arm64DirectCallPartArguments(n, s)
+	if target == nil or sig == nil
+	{
+		s.error = "direct backend call target '" + n.text + "' is not a function in this source file"
+		ret new Arm64Code
+	}
+	if len(callArguments) != len(sig.params)
+	{
+		s.error = "call to '" + n.text + "' has the wrong number of arguments"
+		ret new Arm64Code
+	}
+	if arm64CExtern(sig) and !arm64ValidateCExtern(sig, n.text, s) { ret new Arm64Code }
+	code = arm64RegisterBorrowedArgumentTemporariesCode(callArguments, sig, s, depth, 0)
+	scratchWord = int64(0)
+	for i = 0; i < len(callArguments); i += 1
+	{
+		borrowedManagedTuple = (sig.params[i].ownership == "borrow:" or sig.ownership == "manual" and sig.params[i].ownership == "") and (arm64ManagedPairTuple(sig.params[i], s) or arm64ManagedWideTuple(sig.params[i], s))
+		borrowedTupleTemporary = (arm64ManagedPairTuple(sig.params[i], s) or arm64ManagedWideTuple(sig.params[i], s)) and arm64BorrowedTupleTemporaryArgument(callArguments[i], sig, i, s)
+		if borrowedManagedTuple and !arm64TupleArgumentIsLocal(callArguments[i]) and !borrowedTupleTemporary
+		{
+			s.error = "Darwin/arm64 direct backend requires a local value for borrowed managed tuple arguments at " + s.sourcePath + ":" + arm64TupleSourceLine(callArguments[i], s).str()
+			ret new Arm64Code
+		}
+		borrowedSource = arm64ManualBorrowedPairParameter(callArguments[i], s) or arm64ManualBorrowedWideTupleParameter(callArguments[i], s) or arm64ManualBorrowedTupleLane(callArguments[i], s)
+		borrowedDestination = arm64BorrowedPairParameter(sig, i, s) or arm64BorrowedWideParameter(sig, i, s)
+		if borrowedSource and !borrowedDestination
+		{
+			s.error = "Darwin/arm64 direct backend does not support forwarding borrowed managed tuple parameters at " + s.sourcePath + ":" + arm64TupleSourceLine(callArguments[i], s).str()
+			ret new Arm64Code
+		}
+		if !arm64CanPassArgument(sig.params[i], callArguments[i], s)
+		{
+			s.error = "call to '" + n.text + "' has an incompatible argument " + (i + 1).str() + ": expected '" + arm64TypeKey(sig.params[i]) + "' but found '" + arm64TypeKey(arm64ExprType(callArguments[i], s)) + "' at " + s.sourcePath + ":" + s.sourceLine.str()
+			ret new Arm64Code
+		}
+		offset = (s.scratchBase + depth * s.scratchStride + scratchWord) * 8
+		if arm64CExtern(sig) and sig.params[i].kind == TK.Str
+		{
+			done = arm64Label(s)
+			arm64CodeAppend(code, arm64ExpressionCode(callArguments[i], s, depth + 1))
+			if arm64OwnedString(callArguments[i], s) { arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), (s.scratchBase + depth * s.scratchStride) * 8 + arm64CStringOwnerOffset(sig.params, i, s), s)) }
+			arm64CodeAppend(code, arm64ZeroBranchCode(arm64.GPR(0, 64), done))
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(0, 64), 8, s))
+			arm64CodeAppend(code, arm64LabelCode(done))
+			arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), offset, s))
+		}
+		else if arm64CExtern(sig) and arm64CRecordLarge(sig.params[i], s)
+		{
+			temporary = (s.scratchBase + (depth + 1) * s.scratchStride) * 8
+			arm64CodeAppend(code, arm64ExpressionCode(callArguments[i], s, depth + 1))
+			arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), temporary, s))
+			if (s.currentSignature == nil or s.currentSignature.ownership != "manual") and arm64OwnedStruct(callArguments[i], s)
+			{
+				owner = (s.scratchBase + depth * s.scratchStride) * 8 + arm64CRecordOwnerOffset(sig.params, i, s)
+				arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), owner, s))
+			}
+			if arm64CRecordPacked(sig.params[i], s) { arm64CodeAppend(code, arm64CRecordPackedArgumentCode(sig.params[i], offset, temporary, s)) }
+			else
+			{
+				value = arm64Label(s); done = arm64Label(s)
+				arm64CodeAppend(code, arm64NonzeroBranchCode(arm64.GPR(0, 64), value))
+				arm64CodeAppend(code, arm64ZeroStructCode(sig.params[i], s))
+				arm64CodeAppend(code, arm64JumpCode(done))
+				arm64CodeAppend(code, arm64LabelCode(value))
+				arm64CodeAppend(code, arm64CopyStructCode(sig.params[i], s, depth + 1))
+				arm64CodeAppend(code, arm64LabelCode(done))
+				arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), offset, s))
+			}
+		}
+		else if arm64CExtern(sig) and arm64CRecordSupported(sig.params[i], s)
+		{
+			arm64CodeAppend(code, arm64ExpressionCode(callArguments[i], s, depth + 1))
+			if (s.currentSignature == nil or s.currentSignature.ownership != "manual") and arm64OwnedStruct(callArguments[i], s)
+			{
+				owner = (s.scratchBase + depth * s.scratchStride) * 8 + arm64CRecordOwnerOffset(sig.params, i, s)
+				arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), owner, s))
+			}
+			arm64CodeAppend(code, arm64CRecordArgumentCode(sig.params[i], offset, s))
+		}
+		else
+		{
+			arm64CodeAppend(code, arm64StoreInterfaceCallArgumentCode(callArguments[i], sig.params[i], sig, i, s, depth + 1, offset))
+			if arm64ManagedWideTuple(sig.params[i], s) and !arm64BorrowedWideParameter(sig, i, s) { arm64CodeAppend(code, arm64OwnWideTupleSlotCode(callArguments[i], sig.params[i], offset, depth + 2, s)) }
+		}
+		if !arm64CExtern(sig) and arm64ConsumesStringParameter(sig, i)
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), offset, s))
+			arm64CodeAppend(code, arm64OwnStringCode(callArguments[i], sig.params[i], s, depth + 1))
+		}
+		if arm64ConsumesCollectionParameter(sig, i, s)
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), offset, s))
+			arm64CodeAppend(code, arm64OwnCollectionCode(callArguments[i], sig.params[i], s, depth + 1))
+		}
+		if arm64ConsumesClassParameter(sig, i, s) or arm64ClassArgumentReference(callArguments[i], sig.params[i], sig, s)
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), offset, s))
+			arm64CodeAppend(code, arm64OwnClassCode(callArguments[i], sig.params[i], s, depth + 1))
+		}
+		arm64CodeAppend(code, arm64ActivateBorrowedArgumentTemporaryCode(callArguments, sig, s, depth, 0, offset))
+		if arm64CExtern(sig) and arm64CRecordSupported(sig.params[i], s) { scratchWord += arm64CRecordWords(sig.params[i], s) }
+		else { scratchWord += arm64ABIWords(sig.params[i]) }
+	}
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	if arm64CExtern(sig)
+	{
+		arguments = new Arm64CABIArguments(sig.params, s)
+		largeResult = len(sig.results) == 1 and arm64CRecordLarge(sig.results[0], s)
+		if largeResult
+		{
+			if arm64CRecordPacked(sig.results[0], s) { arm64CodeAppend(code, arm64IntegerCode(arm64CRecordLayout(sig.results[0], s).size, s)); arm64CodeAppend(code, arm64CallCode("_mehfn.runtimeRawAlloc")) }
+			else { arm64CodeAppend(code, arm64ZeroStructCode(sig.results[0], s)) }
+			arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), arm64CRecordResultOffset(s, depth), s))
+		}
+		load, err = arguments.loadCode(base)
+		if err != nil { s.error = err.str(); ret new Arm64Code }; arm64CodeAppend(code, load)
+		if largeResult { arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(8, 64), arm64.SP(64), arm64CRecordResultOffset(s, depth), s)) }
+		ret code
+	}
+	if arm64MehABIExtern(sig)
+	{
+		arguments = new Arm64MehABIArguments(sig.params)
+		load, err = arguments.loadCode(base)
+		if err != nil { s.error = err.str(); ret new Arm64Code }; arm64CodeAppend(code, load)
+		ret code
+	}
+	load, err = arm64LoadCallArgumentsCode(sig.params, base, 0, arm64.SP(64))
+	if err != nil { s.error = err.str(); ret new Arm64Code }; arm64CodeAppend(code, load)
+	ret code
+}

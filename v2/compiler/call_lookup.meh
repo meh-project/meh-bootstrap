@@ -1,0 +1,99 @@
+@mod compiler
+@dot syntax
+
+// Keep syntax built-ins ahead of declared functions in both analysis and
+// side-effect-free queries. Callable variables retain their earlier precedence.
+fn hasEarlyBuiltinCallPrecedence(name:string) bool
+{
+	ret name == "wait" or name == "cancel" or name == "move" or name == "take" or
+		name == "share" or name == "detach"
+}
+
+fn hasBuiltinCallPrecedence(name:string) bool
+{
+	ret hasEarlyBuiltinCallPrecedence(name) or isNumericTypeName(name) or isRawPrimitive(name) or name == "error" or
+		name == "print" or name == "println" or name == "eprint" or name == "eprintln" or
+		name == "format" or name == "str" or name == "len" or name == "cap" or
+		name == "free" or name == "close" or name == "delete" or name == "exit" or
+		name == "type" or name == "list" or name == "set" or name == "append"
+}
+
+extend class Analyzer
+{
+	fn directCallName(name:string) string
+	{
+		qualified = self.curModule + "." + name
+		if self.functions[qualified] != nil and self.functions[name] != nil and self.functions[name].module != self.curModule { ret qualified }
+		ret name
+	}
+
+	fn directCallAccessError(name:string, sig:FnSig) string
+	{
+		mod = self.intrinsicModules[name]
+		if mod != "" and mod != self.moduleName and !self.moduleLoaded(mod) and sig.module == "" { ret "unknown function '" + name + "'" }
+		owner = sig.module
+		if owner != "" and owner != self.curModule and owner != "runtime" and self.isLowerFirst(name)
+		{
+			ret "cannot call '" + name + "' from module '" + self.curModule + "': lowercase functions are private to their module"
+		}
+		if owner == "" { owner = self.intrinsicModules[name] }
+		if owner != "" and owner != self.curModule and owner != "runtime" and !self.isDotModule(owner) and self.moduleLoaded(owner)
+		{
+			ret "cannot call '" + name + "' unqualified: module '" + owner + "' was imported with @inc; use '" + owner + "." + name + "'"
+		}
+		ret ""
+	}
+
+	fn visibleGlobalCallback(name:string) VarInfo
+	{
+		name = self.globalKey(name, self.curModule)
+		value = self.globals[name]
+		owner = self.globalModules[name]
+		if value == nil or !StrHasPrefix(value.typ.name, "fn:") or self.globalBindingHidden(owner) or !self.moduleBindingVisible(owner) { ret nil }
+		ret value
+	}
+
+	fn moduleCallSignature(module:string, name:string) FnSig
+	{
+		sig = self.functions[module + "." + name]
+		if sig != nil and (sig.module == module or self.intrinsicModules[name] == module) { ret sig }
+		ret nil
+	}
+
+	fn receiverFieldType(object:SType, name:string) SType
+	{
+		if object.kind != TK.Struct { ret nil }
+		info = self.structs[object.name]
+		if info == nil { ret nil }
+		for field = info.fields
+		{
+			if field.name == name { ret field.typ }
+		}
+		ret nil
+	}
+
+	fn receiverFunctionFieldType(object:SType, name:string) SType
+	{
+		fieldType = self.receiverFieldType(object, name)
+		if fieldType != nil and StrHasPrefix(fieldType.name, "fn:") { ret fieldType }
+		ret nil
+	}
+
+	fn receiverMethodSignature(object:SType, name:string) FnSig
+	{
+		if object.kind == TK.Interface
+		{
+			info = self.interfaces[object.name]
+			if info != nil { ret info.methods[name] }
+		}
+		if object.kind == TK.Struct
+		{
+			info = self.structs[object.name]
+			if info == nil { ret nil }
+			// Callable fields take precedence over declared methods.
+			if self.receiverFunctionFieldType(object, name) != nil { ret nil }
+			ret info.methods[name]
+		}
+		ret nil
+	}
+}

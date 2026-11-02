@@ -1,0 +1,77 @@
+@mod mehc
+@dot compiler
+@dot strings
+
+fn arm64DebugQuote(value:string) string
+{
+	value = Replace(Replace(value, "\\", "\\\\"), "\"", "\\\"")
+	ret "\"" + Replace(Replace(Replace(value, "\n", "\\n"), "\r", "\\r"), "\t", "\\t") + "\""
+}
+
+fn arm64DebugLocation(path:string, line:int64, s:Arm64State) string
+{
+	if !s.debugInfo or line <= 0 { ret "" }
+	if len(path) == 0 { path = s.debugPath }
+	id = s.debugFiles[path]
+	assembly = ""
+	if id == 0
+	{
+		id = len(s.debugFiles) + 1
+		s.debugFiles[path] = id
+		assembly = ".file " + id.str() + " " + arm64DebugQuote(path) + "\n"
+	}
+	if s.debugFile != id or s.debugLine != line
+	{
+		assembly += ".loc " + id.str() + " " + line.str() + " 0\n"
+		s.debugFile = id
+		s.debugLine = line
+	}
+	ret assembly
+}
+
+fn arm64DebugFunction(function:Node, symbol:string, end:string, s:Arm64State) string
+{
+	if !s.debugInfo { ret "" }
+	path = function.source
+	if len(path) == 0 { path = s.debugPath }
+	line = function.line
+	if line <= 0 { line = 1 }
+	name = "Lmeh_debug_name_" + len(s.debugEntries).str()
+	append(s.debugStrings, name + ":\n  .asciz " + arm64DebugQuote(function.text) + "\n")
+	append(s.debugEntries, "  .byte 2\n  .long " + name + " - Lmeh_debug_strings\n  .long " + s.debugFiles[path].str() + "\n  .long " + line.str() + "\n  .quad " + symbol + "\n  .long " + end + " - " + symbol + "\n  .byte 1,156\n")
+	ret end + ":\n.cfi_endproc\n"
+}
+
+// DWARF 4 compile-unit and subprogram DIEs accompany llvm-mc's line table.
+// String-table references let Darwin's linker recognise the compile unit.
+// Parameter/local-variable DIEs are not emitted.
+fn arm64DebugInfo(s:Arm64State) string
+{
+	if !s.debugInfo or len(s.debugEntries) == 0 { ret "" }
+	ret ".section __DWARF,__debug_abbrev,regular,debug\n" +
+		"  .byte 1,17,1,37,14,19,5,3,14,27,14,16,23,17,1,18,6,0,0\n" +
+		"  .byte 2,46,0,3,14,58,6,59,6,17,1,18,6,64,24,63,25,0,0\n  .byte 0\n" +
+		".section __DWARF,__debug_str,regular,debug\nLmeh_debug_strings:\n" +
+		"Lmeh_debug_producer:\n  .asciz \"mehc Darwin/arm64\"\nLmeh_debug_path:\n  .asciz " + arm64DebugQuote(s.debugPath) + "\nLmeh_debug_directory:\n  .asciz \".\"\n" +
+		Join(s.debugStrings, "") +
+		".section __DWARF,__debug_info,regular,debug\n" +
+		"  .long Lmeh_debug_info_end - Lmeh_debug_info_version\nLmeh_debug_info_version:\n  .short 4\n  .long 0\n  .byte 8\n  .byte 1\n" +
+		"  .long Lmeh_debug_producer - Lmeh_debug_strings\n  .short 2\n  .long Lmeh_debug_path - Lmeh_debug_strings\n  .long Lmeh_debug_directory - Lmeh_debug_strings\n  .long 0\n" +
+		"  .quad Lmeh_debug_text_begin\n  .long Lmeh_debug_text_end - Lmeh_debug_text_begin\n" +
+		Join(s.debugEntries, "") + "  .byte 0\nLmeh_debug_info_end:\n"
+}
+
+fn arm64DebugBundle(outPath:string, o:BuildOptions) int64
+{
+	if !o.debugInfo { ret 0 }
+	args = [findTool("dsymutil"), outPath, "-o", outPath + ".dSYM"]
+	printVerbose(o, args)
+	so,se,code,err = runCmd(args)
+	if len(err) > 0 or code != "0"
+	{
+		diagnosticMessage("error: generating the direct backend debug symbol bundle failed")
+		showOut(so, se)
+		ret 1
+	}
+	ret 0
+}

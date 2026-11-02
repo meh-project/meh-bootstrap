@@ -1,0 +1,73 @@
+@mod mehc
+@dot compiler
+
+// Registration follows every case, while value operations follow only its tag.
+fn arm64VariantPayloadDispatch(info:StructInfo, symbol:string, slot:int64) string
+{
+	assembly = "  ldr x9, [sp, #" + slot.str() + "]\n  ldr w10, [x9]\n"
+	for tag, c = info.variantCases
+	{
+		assembly += arm64PutIntRegister(tag, "x11") + "  cmp w10, w11\n  b.eq L" + symbol + ".payload." + tag.str() + "\n"
+	}
+	ret assembly + "  b L" + symbol + ".payload.done\n"
+}
+
+fn arm64VariantPayloadAddress(offset:int64, slot:int64) string
+{
+	ret "  ldr x9, [sp, #" + slot.str() + "]\n" + arm64PutIntRegister(offset, "x10") + "  add x9, x9, x10\n"
+}
+
+fn arm64VariantCopyPayload(info:StructInfo, symbol:string, s:Arm64State, tsan:bool) string
+{
+	assembly = arm64VariantPayloadDispatch(info, symbol, 16)
+	for tag, c = info.variantCases
+	{
+		assembly += "L" + symbol + ".payload." + tag.str() + ":\n"
+		offset:int64 = 4
+		for field = c.fields
+		{
+			operation = arm64StructFieldCopy(field.typ, s, tsan)
+			if len(operation) > 0 { assembly += arm64VariantPayloadAddress(offset, 16) + "  ldr x0, [x9]\n" + operation }
+			offset += arm64VariantStride(field.typ)
+		}
+		assembly += "  b L" + symbol + ".payload.done\n"
+	}
+	ret assembly + "L" + symbol + ".payload.done:\n"
+}
+
+fn arm64VariantReleasePayload(info:StructInfo, symbol:string, s:Arm64State) string
+{
+	assembly = arm64VariantPayloadDispatch(info, symbol, 0)
+	for tag, c = info.variantCases
+	{
+		assembly += "L" + symbol + ".payload." + tag.str() + ":\n"
+		offset:int64 = 4
+		for field = c.fields
+		{
+			t = field.typ
+			operation = ""
+			if arm64StringType(t) { operation = "  bl _mehfn.strRelease\n" }
+			else if arm64CollectionReleasable(t, s) { operation = arm64ReleaseCollection(t, s) }
+			else if arm64ClassReleasable(t, s) { operation = arm64ReleaseClass(t, s) }
+			else if arm64InterfaceReferenceType(t, s) { operation = "  ldr x1, [x9, #8]\n" + arm64ReleaseInterfaceMatch(s) }
+			if len(operation) > 0 { assembly += arm64VariantPayloadAddress(offset, 0) + "  ldr x0, [x9]\n" + operation }
+			offset += arm64VariantStride(t)
+		}
+		assembly += "  b L" + symbol + ".payload.done\n"
+	}
+	ret assembly + "L" + symbol + ".payload.done:\n"
+}
+
+fn arm64VariantZeroPayload(info:StructInfo, s:Arm64State) string
+{
+	assembly = ""
+	if len(info.variantCases) == 0 { ret assembly }
+	// Other legal managed fields use null as their zero value.
+	offset:int64 = 4
+	for field = info.variantCases[0].fields
+	{
+		if field.typ.kind == TK.Str { assembly += arm64StringValue("", s) + arm64VariantPayloadAddress(offset, 8) + "  str x0, [x9]\n" }
+		offset += arm64VariantStride(field.typ)
+	}
+	ret assembly
+}

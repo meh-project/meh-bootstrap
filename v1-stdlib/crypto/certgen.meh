@@ -1,0 +1,325 @@
+@mod crypto
+@inc os
+@inc rand
+@inc big
+
+// CertificateKeyAlgorithm selects the private-key algorithm used by the
+// certificate generator.
+const CertificateKeyEd25519:int64 = 1
+// CertificateKeyECDSAP256 identifies a standard-library constant.
+const CertificateKeyECDSAP256:int64 = 2
+// CertificateKeyRSA2048 identifies a standard-library constant.
+const CertificateKeyRSA2048:int64 = 3
+
+// CertificateKind selects whether the returned certificate is self-signed or
+// accompanied by a local CA and leaf certificate.
+const CertificateSelfSigned:int64 = 1
+// CertificateLocalCA identifies a standard-library constant.
+const CertificateLocalCA:int64 = 2
+
+// GeneratedCertificate contains DER values for a certificate and its key.
+// Local-CA generation also fills in the CA fields.
+class GeneratedCertificate
+{
+	CertificateDER:[]byte
+	PrivateKeyDER:[]byte
+	CACertificateDER:[]byte
+	CAPrivateKeyDER:[]byte
+	fn init()
+	{
+		self.CertificateDER = bytes(0)
+		self.PrivateKeyDER = bytes(0)
+		self.CACertificateDER = bytes(0)
+		self.CAPrivateKeyDER = bytes(0)
+	}
+}
+
+fn certgenLength(length:int64) []byte
+{
+	if length < 128 { out = bytes(1); out[0] = lowByte(uint(length)); ret out }
+	if length < 256 { out = bytes(2); out[0] = 129; out[1] = lowByte(uint(length)); ret out }
+	out = bytes(3); out[0] = 130; out[1] = lowByte(uint(length >> 8)); out[2] = lowByte(uint(length)); ret out
+}
+
+fn certgenTLV(tag:byte, content:[]byte) []byte
+{
+	out = new([]byte); append(out, tag)
+	length = certgenLength(len(content)); for i = 0; i < len(length); i += 1 { append(out, length[i]) }
+	for i = 0; i < len(content); i += 1 { append(out, content[i]) }
+	ret out
+}
+
+fn certgenJoin(a:[]byte, b:[]byte) []byte
+{
+	out = new([]byte)
+	for i = 0; i < len(a); i += 1 { append(out, a[i]) }
+	for i = 0; i < len(b); i += 1 { append(out, b[i]) }
+	ret out
+}
+
+fn certgenSequence(content:[]byte) []byte { ret certgenTLV(48, content) }
+fn certgenSet(content:[]byte) []byte { ret certgenTLV(49, content) }
+fn certgenInteger(content:[]byte) []byte
+{
+	if len(content) == 0 { content = bytes(1); content[0] = 0 }
+	if (uint(content[0]) & 128) != 0 { pref = bytes(1); pref[0] = 0; content = certgenJoin(pref, content) }
+	ret certgenTLV(2, content)
+}
+fn certgenOID(content:[]byte) []byte { ret certgenTLV(6, content) }
+fn certgenNull() []byte { out = bytes(2); out[0] = 5; ret out }
+fn certgenOctet(content:[]byte) []byte { ret certgenTLV(4, content) }
+fn certgenBit(content:[]byte) []byte
+{
+	prefix = bytes(1); prefix[0] = 0; ret certgenTLV(3, certgenJoin(prefix, content))
+}
+fn certgenUTF8(content:string) []byte { ret certgenTLV(12, strbytes(content)) }
+fn certgenExplicit(tag:byte, content:[]byte) []byte { ret certgenTLV(160 | tag, content) }
+
+fn certgenAlgorithm(oid:[]byte) []byte { ret certgenSequence(certgenOID(oid)) }
+
+fn certgenEdExtensions(ca:bool, name:string) []byte
+{
+	bcOID = bytes(3); bcOID[0] = 55; bcOID[1] = 29; bcOID[2] = 19
+	kuOID = bytes(3); kuOID[0] = 55; kuOID[1] = 29; kuOID[2] = 15
+	ekuOID = bytes(3); ekuOID[0] = 55; ekuOID[1] = 29; ekuOID[2] = 37
+	bcValue = certgenSequence(bytes(0)); if ca { caValue = bytes(1); caValue[0] = 1; bcValue = certgenSequence(certgenJoin(certgenTLV(1, caValue), certgenInteger(bytes(1)))) }
+	bc = certgenSequence(certgenJoin(certgenOID(bcOID), certgenOctet(bcValue)))
+	kuBits = bytes(2); kuBits[0] = 0; kuBits[1] = 128
+	ku = certgenSequence(certgenJoin(certgenOID(kuOID), certgenOctet(certgenBit(kuBits))))
+	serverOID = bytes(8); serverOID[0] = 43; serverOID[1] = 6; serverOID[2] = 1; serverOID[3] = 5; serverOID[4] = 5; serverOID[5] = 7; serverOID[6] = 3; serverOID[7] = 1
+	eku = certgenSequence(certgenJoin(certgenOID(ekuOID), certgenOctet(certgenSequence(certgenOID(serverOID)))))
+	all = certgenJoin(certgenJoin(bc, ku), eku)
+	ret certgenExplicit(3, certgenSequence(all))
+}
+
+fn certgenEdTBS(subject:string, issuer:string, serial:[]byte, publicKey:[]byte, ca:bool) []byte
+{
+	version = certgenExplicit(0, certgenInteger(bytes(1)))
+	version[2] = 2
+	alg = certgenAlgorithm(bytes(3)); alg[2] = 101; alg[3] = 112
+	spki = certgenSequence(certgenJoin(alg, certgenBit(publicKey)))
+	validity = certgenSequence(certgenJoin(certgenTLV(24, strbytes("20200101000000Z")), certgenTLV(24, strbytes("20991231235959Z"))))
+	issuerName = certgenName(issuer); name = certgenName(subject)
+	body = certgenJoin(version, certgenInteger(serial))
+	body = certgenJoin(body, alg); body = certgenJoin(body, issuerName); body = certgenJoin(body, validity)
+	body = certgenJoin(body, name); body = certgenJoin(body, spki); body = certgenJoin(body, certgenEdExtensions(ca, subject))
+	ret certgenSequence(body)
+}
+
+fn certgenEdCertificate(subject:string, issuer:string, serial:[]byte, key:Ed25519PrivateKey, ca:bool) []byte
+{
+	alg = certgenAlgorithm(bytes(3)); alg[2] = 101; alg[3] = 112
+	tbs = certgenEdTBS(subject, issuer, serial, key.publicKey.encoded, ca)
+	signature, e = Ed25519Sign(key, tbs); if e != nil { ret bytes(0) }
+	ret certgenSequence(certgenJoin(certgenJoin(tbs, alg), certgenBit(signature)))
+}
+
+fn certgenECDSAAlgorithm() []byte
+{
+	ec = bytes(7); ec[0] = 42; ec[1] = 134; ec[2] = 72; ec[3] = 206; ec[4] = 61; ec[5] = 2; ec[6] = 1
+	curve = bytes(8); curve[0] = 42; curve[1] = 134; curve[2] = 72; curve[3] = 206; curve[4] = 61; curve[5] = 3; curve[6] = 1; curve[7] = 7
+	ret certgenSequence(certgenJoin(certgenOID(ec), certgenOID(curve)))
+}
+
+fn certgenECDSAPublic(key:ECDSAPublicKey) []byte
+{
+	out = bytes(65); out[0] = 4
+	x = ecdsaToBytes(key.point.x, 32); y = ecdsaToBytes(key.point.y, 32)
+	for i = 0; i < 32; i += 1 { out[i + 1] = x[i]; out[i + 33] = y[i] }
+	ret out
+}
+
+fn certgenECDSAPKCS8(scalar:big.BigInt, publicKey:ECDSAPublicKey) []byte
+{
+	version = certgenInteger(bytes(1)); version[2] = 0
+	private = certgenInteger(ecdsaToBytes(scalar, 32))
+	public = certgenExplicit(1, certgenBit(certgenECDSAPublic(publicKey)))
+	sec1 = certgenSequence(certgenJoin(certgenJoin(certgenJoin(version, certgenOctet(ecdsaToBytes(scalar, 32))), public), bytes(0)))
+	ret certgenSequence(certgenJoin(certgenJoin(version, certgenECDSAAlgorithm()), certgenOctet(sec1)))
+}
+
+fn certgenECDSATBS(subject:string, serial:[]byte, publicKey:ECDSAPublicKey, ca:bool) []byte
+{
+	version = certgenExplicit(0, certgenInteger(bytes(1))); version[2] = 2
+	signatureAlgorithm = certgenSequence(certgenOID(bytes(8)))
+	signatureAlgorithm[2] = 42; signatureAlgorithm[3] = 134; signatureAlgorithm[4] = 72; signatureAlgorithm[5] = 206; signatureAlgorithm[6] = 61; signatureAlgorithm[7] = 4; signatureAlgorithm[8] = 3; signatureAlgorithm[9] = 2
+	name = certgenName(subject); validity = certgenSequence(certgenJoin(certgenTLV(24, strbytes("20200101000000Z")), certgenTLV(24, strbytes("20991231235959Z"))))
+	spki = certgenSequence(certgenJoin(certgenECDSAAlgorithm(), certgenBit(certgenECDSAPublic(publicKey))))
+	body = certgenJoin(version, certgenInteger(serial)); body = certgenJoin(body, signatureAlgorithm); body = certgenJoin(body, name); body = certgenJoin(body, validity); body = certgenJoin(body, name); body = certgenJoin(body, spki); body = certgenJoin(body, certgenEdExtensions(ca, subject))
+	ret certgenSequence(body)
+}
+
+fn certgenECDSACertificate(subject:string, serial:[]byte, key:ECDSAPrivateKey, ca:bool) []byte, error
+{
+	tbs = certgenECDSATBS(subject, serial, key.publicKey, ca); signature, e = ECDSASignSHA256(key, SHA256(tbs)); if e != nil { ret bytes(0), e }
+	alg = certgenSequence(certgenOID(bytes(8))); alg[2] = 42; alg[3] = 134; alg[4] = 72; alg[5] = 206; alg[6] = 61; alg[7] = 4; alg[8] = 3; alg[9] = 2
+	ret certgenSequence(certgenJoin(certgenJoin(tbs, alg), certgenBit(signature))), nil
+}
+
+fn certgenRSASmallRemainder(value:big.BigInt, divisor:int64) int64
+{
+	rem:uint64 = 0; d:uint64 = uint(divisor)
+	for i = len(value.limbs) - 1; i >= 0; i -= 1
+	{
+		limb = value.limbs[i]
+		rem = ((rem << 32) + ((limb >> 32) & uint(0xFFFFFFFF))) % d
+		rem = ((rem << 32) + (limb & uint(0xFFFFFFFF))) % d
+	}
+	ret int(rem)
+}
+
+fn certgenRSAPrimeCandidate(value:big.BigInt) bool
+{
+	primes = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509, 521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647, 653, 659, 661, 673, 677, 683, 691, 701, 709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809, 811, 821, 823, 827, 829, 839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929, 937, 941, 947, 953, 967, 971, 977, 983, 991, 997]
+	for small = primes { if certgenRSASmallRemainder(value, small) == 0 { ret false } }
+	ret value.isPrime()
+}
+
+fn certgenRSAAlgorithm() []byte
+{
+	oid = bytes(9); oid[0] = 42; oid[1] = 134; oid[2] = 72; oid[3] = 134; oid[4] = 247; oid[5] = 13; oid[6] = 1; oid[7] = 1; oid[8] = 1
+	ret certgenSequence(certgenJoin(certgenOID(oid), certgenNull()))
+}
+
+fn certgenRSASignatureAlgorithm() []byte
+{
+	oid = bytes(9); oid[0] = 42; oid[1] = 134; oid[2] = 72; oid[3] = 134; oid[4] = 247; oid[5] = 13; oid[6] = 1; oid[7] = 1; oid[8] = 11
+	ret certgenSequence(certgenJoin(certgenOID(oid), certgenNull()))
+}
+
+fn certgenRSAPublic(key:RSAPrivateKey) []byte
+{
+	public = certgenSequence(certgenJoin(certgenInteger(ecdsaToBytes(key.modulus, 256)), certgenInteger(ecdsaToBytes(key.exponent, 3))))
+	ret certgenBit(public)
+}
+
+fn certgenRSAPKCS8(key:RSAPrivateKey, p:big.BigInt, q:big.BigInt, dp:big.BigInt, dq:big.BigInt, qi:big.BigInt) []byte
+{
+	version = certgenInteger(bytes(1)); version[2] = 0
+	items = version; items = certgenJoin(items, certgenInteger(ecdsaToBytes(key.modulus, 256))); items = certgenJoin(items, certgenInteger(ecdsaToBytes(key.exponent, 3))); items = certgenJoin(items, certgenInteger(ecdsaToBytes(key.privateExponent, 256)))
+	items = certgenJoin(items, certgenInteger(ecdsaToBytes(p, 128))); items = certgenJoin(items, certgenInteger(ecdsaToBytes(q, 128))); items = certgenJoin(items, certgenInteger(ecdsaToBytes(dp, 128))); items = certgenJoin(items, certgenInteger(ecdsaToBytes(dq, 128))); items = certgenJoin(items, certgenInteger(ecdsaToBytes(qi, 128)))
+	ret certgenSequence(certgenJoin(certgenJoin(version, certgenRSAAlgorithm()), certgenOctet(certgenSequence(items))))
+}
+
+fn certgenRSATBS(subject:string, serial:[]byte, key:RSAPrivateKey, ca:bool) []byte
+{
+	version = certgenExplicit(0, certgenInteger(bytes(1))); version[2] = 2; name = certgenName(subject)
+	validity = certgenSequence(certgenJoin(certgenTLV(24, strbytes("20200101000000Z")), certgenTLV(24, strbytes("20991231235959Z"))))
+	spki = certgenSequence(certgenJoin(certgenRSAAlgorithm(), certgenRSAPublic(key)))
+	body = certgenJoin(version, certgenInteger(serial)); body = certgenJoin(body, certgenRSASignatureAlgorithm()); body = certgenJoin(body, name); body = certgenJoin(body, validity); body = certgenJoin(body, name); body = certgenJoin(body, spki); body = certgenJoin(body, certgenEdExtensions(ca, subject))
+	ret certgenSequence(body)
+}
+
+fn certgenRSACertificate(subject:string, serial:[]byte, key:RSAPrivateKey, ca:bool) []byte, error
+{
+	tbs = certgenRSATBS(subject, serial, key, ca); signature, e = RSASignSHA256(key, SHA256(tbs)); if e != nil { ret bytes(0), e }
+	ret certgenSequence(certgenJoin(certgenJoin(tbs, certgenRSASignatureAlgorithm()), certgenBit(signature))), nil
+}
+
+fn certgenRSACopy(value:big.BigInt, width:int64) big.BigInt
+{
+	ret ecdsaFromBytes(ecdsaToBytes(value, width))
+}
+
+fn certgenRSAGenerate() RSAPrivateKey, big.BigInt, big.BigInt, big.BigInt, big.BigInt, big.BigInt, error
+{
+	p = new big.BigInt; q = new big.BigInt
+	for
+	{
+		raw, e = rand.Bytes(128); if e != nil { ret nil, nil, nil, nil, nil, nil, e }
+		raw[0] = raw[0] | 128; raw[127] = raw[127] | 1; p = ecdsaFromBytes(raw)
+		if certgenRSAPrimeCandidate(p) and certgenRSASmallRemainder(p, 65537) != 1 { break }
+	}
+	for
+	{
+		raw, e = rand.Bytes(128); if e != nil { ret nil, nil, nil, nil, nil, nil, e }
+		raw[0] = raw[0] | 128; raw[127] = raw[127] | 1; q = ecdsaFromBytes(raw)
+		if q.cmp(p) != 0 and certgenRSAPrimeCandidate(q) and certgenRSASmallRemainder(q, 65537) != 1 { break }
+	}
+	one = big.Big(1); pminus = certgenRSACopy(p, 128); pminus.sub(one); qminus = certgenRSACopy(q, 128); qminus.sub(one); phi = certgenRSACopy(pminus, 128); phi.mul(qminus)
+	exponent = big.Big(65537); privateExponent, e = exponent.modInverse(phi); if e != nil { ret nil, nil, nil, nil, nil, nil, error("crypto: RSA exponent inverse failed") }
+	n = certgenRSACopy(p, 128); n.mul(q); key = new RSAPrivateKey(n, exponent, privateExponent, 256)
+	dp = privateExponent.mod(pminus); dq = privateExponent.mod(qminus); qi, e = q.modInverse(p); if e != nil { ret nil, nil, nil, nil, nil, nil, error("crypto: RSA CRT inverse failed") }
+	ret key, p, q, dp, dq, qi, nil
+}
+
+fn certgenName(commonName:string) []byte
+{
+	commonNameOID = bytes(3); commonNameOID[0] = 85; commonNameOID[1] = 4; commonNameOID[2] = 3
+	attribute = certgenSequence(certgenJoin(certgenOID(commonNameOID), certgenUTF8(commonName)))
+	ret certgenSequence(certgenSet(attribute))
+}
+
+fn certgenPem(label:string, der:[]byte) string
+{
+	b64 = Base64Encode(der); out = "-----BEGIN " + label + "-----\n"; pos:int64 = 0
+	for pos < len(b64)
+	{
+		width = 64; if pos + width > len(b64) { width = len(b64) - pos }
+		out = out + str(strbytes(b64), pos, width) + "\n"; pos += width
+	}
+	ret out + "-----END " + label + "-----\n"
+}
+
+fn certgenEdPKCS8(seed:[]byte) []byte
+{
+	alg = certgenAlgorithm(bytes(3)); alg[2] = 101; alg[3] = 112
+	version = certgenInteger(bytes(1)); version[2] = 0
+	ret certgenSequence(certgenJoin(certgenJoin(version, alg), certgenOctet(seed)))
+}
+
+// GenerateCertificate creates an in-memory certificate and matching PKCS#8
+// key. RSA and ECDSA produce self-signed certificates; Ed25519 also supports
+// the local-CA mode.
+fn GenerateCertificate(subject:string, algorithm:int64, kind:int64) GeneratedCertificate, error
+{
+	if kind != CertificateSelfSigned and kind != CertificateLocalCA { ret nil, error("crypto: invalid certificate kind") }
+	if algorithm == CertificateKeyRSA2048
+	{
+		if kind == CertificateLocalCA { ret nil, error("crypto: local CA generation is currently available for Ed25519 only") }
+		key, p, q, dp, dq, qi, e = certgenRSAGenerate(); if e != nil { ret nil, e }
+		keyDER = certgenRSAPKCS8(key, p, q, dp, dq, qi)
+		key, e = NewRSAPrivateKeyPKCS8DER(keyDER); if e != nil { ret nil, e }
+		serial, e = rand.Bytes(16); if e != nil { ret nil, e }; serial[0] = lowByte(uint(serial[0]) & 127)
+		certificate, e = certgenRSACertificate(subject, serial, key, false); if e != nil { ret nil, e }
+		out = new GeneratedCertificate; out.PrivateKeyDER = keyDER; out.CertificateDER = certificate; ret out, nil
+	}
+	if algorithm == CertificateKeyECDSAP256
+	{
+		field = new ECDSAField
+		raw, e = rand.Bytes(32); if e != nil { ret nil, e }
+		scalar = ecdsaFromBytes(raw).mod(field.n); if scalar.isZero() { scalar = big.Big(1) }
+		privateKey = new ECDSAPrivateKey(scalar, nil)
+		publicKey, e = NewECDSAPublicKey(p256PrivateMultiply(privateKey.privateWords)); if e != nil { ret nil, e }
+		keyDER = certgenECDSAPKCS8(scalar, publicKey)
+		key, e = NewECDSAPrivateKeyPKCS8DER(keyDER); if e != nil { ret nil, e }
+		serial, e = rand.Bytes(16); if e != nil { ret nil, e }; serial[0] = lowByte(uint(serial[0]) & 127)
+		if kind == CertificateLocalCA { ret nil, error("crypto: local CA generation is currently available for Ed25519 only") }
+		certificate, e = certgenECDSACertificate(subject, serial, key, false); if e != nil { ret nil, e }
+		out = new GeneratedCertificate; out.PrivateKeyDER = keyDER; out.CertificateDER = certificate; ret out, nil
+	}
+	if algorithm != CertificateKeyEd25519 { ret nil, error("crypto: requested certificate algorithm is not implemented") }
+	seed, e = rand.Bytes(32); if e != nil { ret nil, e }
+	keyDER = certgenEdPKCS8(seed); key, e = NewEd25519PrivateKeyPKCS8DER(keyDER); if e != nil { ret nil, e }
+	serial, e = rand.Bytes(16); if e != nil { ret nil, e }; serial[0] = lowByte(uint(serial[0]) & 127)
+	out = new GeneratedCertificate; out.PrivateKeyDER = keyDER
+	if kind == CertificateSelfSigned { out.CertificateDER = certgenEdCertificate(subject, subject, serial, key, false); ret out, nil }
+	caSeed, e = rand.Bytes(32); if e != nil { ret nil, e }
+	caKeyDER = certgenEdPKCS8(caSeed); caKey, e = NewEd25519PrivateKeyPKCS8DER(caKeyDER); if e != nil { ret nil, e }
+	caSerial, e = rand.Bytes(16); if e != nil { ret nil, e }; caSerial[0] = lowByte(uint(caSerial[0]) & 127)
+	caName = subject + " CA"
+	out.CACertificateDER = certgenEdCertificate(caName, caName, caSerial, caKey, true)
+	out.CAPrivateKeyDER = caKeyDER
+	out.CertificateDER = certgenEdCertificate(subject, caName, serial, key, false)
+	ret out, nil
+}
+
+// GenerateCertificateFiles creates a certificate and writes PEM files using
+// base.crt and base.key. Private-key permissions are restricted to the owner.
+fn GenerateCertificateFiles(base:string, subject:string, algorithm:int64, kind:int64) error
+{
+	generated, e = GenerateCertificate(subject, algorithm, kind); if e != nil { ret e }
+	e = os.Writefile(base + ".crt", certgenPem("CERTIFICATE", generated.CertificateDER)); if e != nil { ret e }
+	e = os.Writefile(base + ".key", certgenPem("PRIVATE KEY", generated.PrivateKeyDER)); if e != nil { ret e }
+	ret os.Chmod(base + ".key", 0o600)
+}

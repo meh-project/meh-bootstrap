@@ -1,0 +1,154 @@
+@mod mehc
+@dot compiler
+
+fn arm64CExtern(sig:FnSig) bool
+{
+	ret sig != nil and sig.isExtern and len(sig.abiSymbol) == 0
+}
+
+fn arm64CResult(t:SType, s:Arm64State) string
+{
+	if t.kind != TK.Str and t.kind != TK.Err { ret "" }
+	if t.kind == TK.Str { ret "  bl _mehfn.strFromCstring\n" }
+	done = arm64Label(s)
+	ret "  cbz x0, " + done + "\n  bl _mehfn.strFromCstring\n" + done + ":\n"
+}
+
+// Cleanup calls can overwrite both words of an interface result.
+fn arm64PreserveCResult(cleanup:string, sig:FnSig, s:Arm64State, depth:int64, preserveResult:bool) string
+{
+	if len(cleanup) == 0 or !preserveResult { ret cleanup }
+	offset = (s.scratchBase + (depth + 1) * s.scratchStride) * 8
+	ret arm64SaveResultRegisters(sig.results, offset) + cleanup + arm64LoadResultRegisters(sig.results, offset)
+}
+
+// Wrap C string results before releasing arguments: a returned data pointer
+// can refer into an argument. Tuple results are wrapped and stored first.
+fn arm64CleanupCStringArguments(arguments:[]Node, sig:FnSig, s:Arm64State, depth:int64, preserveResult:bool) string
+{
+	if s.currentSignature != nil and s.currentSignature.ownership == "manual" { ret "" }
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	cleanup = ""
+	for i = 0; i < len(arguments); i += 1
+	{
+		if sig.params[i].kind != TK.Str or !arm64OwnedString(arguments[i], s) { continue }
+		cleanup += "  ldr x0, [sp, #" + (base + arm64CStringOwnerOffset(sig.params, i, s)).str() + "]\n  bl _mehfn.strRelease\n"
+	}
+	ret arm64PreserveCResult(cleanup, sig, s, depth, preserveResult)
+}
+
+// Class-to-interface coercions and fresh interface values create a call
+// reference. C borrows that pair, so release it after the native call.
+fn arm64CleanupCInterfaceArguments(arguments:[]Node, sig:FnSig, s:Arm64State, depth:int64, preserveResult:bool) string
+{
+	manual = s.currentSignature != nil and s.currentSignature.ownership == "manual"
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	word = int64(0)
+	cleanup = ""
+	for i, t = sig.params
+	{
+		owned = i < len(arguments) and arm64InterfaceReferenceType(t, s) and arm64OwnedInterfaceArgument(arguments[i], t, s)
+		// Implicit boxes and borrowed class conversions create bridge-owned
+		// references even when the caller manages its source ownership.
+		if manual and owned
+		{
+			actual = arm64ExprType(arguments[i], s)
+			owned = (arm64AnyType(t) and !arm64AnyType(actual)) or (!arm64AnyType(t) and arm64ClassType(actual, s) and !arm64OwnedClass(arguments[i], s))
+		}
+		if owned
+		{
+			s.ownedInterfaceTypes[arm64InterfaceName(t, s)] = true
+			cleanup += "  ldr x0, [sp, #" + (base + word * 8).str() + "]\n  ldr x1, [sp, #" + (base + word * 8 + 8).str() + "]\n" + arm64ReleaseInterfaceMatch(s)
+		}
+		if arm64CRecordSupported(t, s) { word += arm64CRecordWords(t, s) }
+		else { word += arm64ABIWords(t) }
+	}
+	ret arm64PreserveCResult(cleanup, sig, s, depth, preserveResult)
+}
+
+fn arm64COutArgument(sig:FnSig, base:int64, s:Arm64State) string
+{
+	params = new([]SType)
+	for t = sig.params { append(params, t) }
+	// The bridge's final output pointer follows the same packed arguments.
+	append(params, new SType(TK.UInt, 64, ""))
+	arguments = new Arm64CABIArguments(params, s)
+	location = arguments.locations[len(arguments.locations) - 1]
+	if location >= 0 { ret arm64StackAddress("x" + (location / 8).str(), base) }
+	ret arm64StackAddress("x9", base) + arm64StackAddress("x10", -location - 1) + "  str x9, [x10]\n"
+}
+
+fn arm64CExternTupleLayout(results:[]SType, s:Arm64State) LibraryTupleLayout
+{
+	parts = new([]LibraryTupleLayout)
+	for t = results
+	{
+		part:LibraryTupleLayout
+		if arm64CRecordSupported(t, s) { part = arm64CRecordLayout(t, s) }
+		append(parts, part)
+	}
+	layout = new LibraryTupleLayout(results)
+	layout.configure(results, parts)
+	ret layout
+}
+
+fn arm64CExternResultFieldOffset(results:[]SType, index:int64, s:Arm64State) int64
+{
+	ret arm64CExternTupleLayout(results, s).offsets[index]
+}
+
+fn arm64CExternTuplePrivateOffset(results:[]SType, index:int64, s:Arm64State) int64
+{
+	offset = (arm64CExternTupleLayout(results, s).size + 7) / 8 * 8
+	for i = 0; i < index; i += 1
+	{
+		if arm64CRecordSupported(results[i], s) { offset += 8 }
+	}
+	ret offset
+}
+
+fn arm64CExternTupleRecordCount(results:[]SType, s:Arm64State) int64
+{
+	count = int64(0)
+	for t = results { if arm64CRecordSupported(t, s) { count += 1 } }
+	ret count
+}
+
+// Copy every C string field before any destination can release an argument
+// that the returned pointers refer into, including borrowed local arguments.
+fn arm64WrapCResults(sig:FnSig, base:int64, s:Arm64State) string
+{
+	assembly = ""
+	for i = 0; i < len(sig.results); i += 1
+	{
+		if !arm64StringType(sig.results[i]) { continue }
+		offset = base + arm64CExternResultFieldOffset(sig.results, i, s)
+		assembly += "  ldr x0, [sp, #" + offset.str() + "]\n" + arm64CResult(sig.results[i], s) + "  str x0, [sp, #" + offset.str() + "]\n"
+	}
+	ret assembly
+}
+
+fn arm64ValidateCExtern(sig:FnSig, name:string, s:Arm64State) bool
+{
+	for t = sig.params
+	{
+		if arm64CRecordSupported(t, s) { continue }
+		if arm64InterfaceReferenceType(t, s) { continue }
+		if arm64ABIWords(t) != 1 or (t.kind == TK.Struct and !arm64ClassType(t, s))
+		{
+			s.error = "Darwin/arm64 direct backend supports scalar and pointer-sized C arguments only for '" + name + "' at " + s.sourcePath + ":" + s.sourceLine.str()
+			ret false
+		}
+	}
+	for t = sig.results
+	{
+		if arm64CRecordSupported(t, s) { continue }
+		if arm64InterfaceReferenceType(t, s) { continue }
+		if arm64ABIWords(t) != 1 or (t.kind == TK.Struct and !arm64ClassType(t, s))
+		{
+			s.error = "Darwin/arm64 direct backend supports scalar and pointer-sized C results only for '" + name + "' at " + s.sourcePath + ":" + s.sourceLine.str()
+			ret false
+		}
+	}
+	ret true
+}

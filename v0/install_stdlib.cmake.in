@@ -1,0 +1,10 @@
+file(GLOB meh_stdlib_modules LIST_DIRECTORIES true "@MEH_ROOT@/v1-stdlib/*")
+foreach(meh_module IN LISTS meh_stdlib_modules)
+	if(IS_DIRECTORY "${meh_module}")
+		get_filename_component(meh_name "${meh_module}" NAME)
+		file(WRITE "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/stdlib/${meh_name}/manifest.json"
+			"{\n  \"name\": \"grimdork.net/stdlib/${meh_name}\",\n  \"latest\": \"@MEH_INSTALL_VERSION@\"\n}\n")
+	endif()
+endforeach()
+file(REMOVE "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/VERSION" "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/share/meh/VERSION")
+file(REMOVE_RECURSE "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/share/meh")

@@ -1,0 +1,170 @@
+@mod mehc
+@dot compiler
+
+// arm64FormatKind matches the packed argument tags consumed by fmtRender.
+fn arm64FormatKind(t:SType, s:Arm64State) int64
+{
+	if t.kind == TK.Bool { ret 1 }
+	if arm64IntegerType(t) { if t.kind == TK.UInt { ret 3 }; ret 2 }
+	if arm64ScalarFloatType(t) { ret 4 }
+	if t.kind == TK.Str or t.kind == TK.Err { ret 5 }
+	if arm64ListTypeFor(t, s) { ret 7 }
+	if arm64MapType(t) { ret 100 }
+	ret -1
+}
+
+// arm64FormatList allocates a temporary argument list and saves its header.
+fn arm64FormatList(count:int64, slot:int64) string
+{
+	assembly = "  mov x1, #0\n"
+	if count > 0
+	{
+		assembly = arm64PutInt(count * 8) + "  bl _mehfn.runtimeRawAlloc\n  mov x1, x0\n"
+	}
+	ret assembly + arm64PutInt(count) + "  bl _mehfn.listNew\n  str x0, [sp, #" + slot.str() + "]\n"
+}
+
+// arm64FormatItem stores a value in a saved argument list's item array.
+fn arm64FormatItem(slot:int64, index:int64, register:string) string
+{
+	ret "  ldr x9, [sp, #" + slot.str() + "]\n  ldr x9, [x9, #24]\n  str " + register + ", [x9, #" + (index * 8).str() + "]\n"
+}
+
+// arm64FormatCall renders a string through the shared runtime format engine.
+fn arm64FormatCall(n:Node, s:Arm64State, depth:int64) string
+{
+	line = n.line
+	if line <= 0 { line = s.sourceLine }
+	if len(n.parts) == 0 or arm64ExprType(n.parts[0], s).kind != TK.Str
+	{
+		s.error = "Darwin/arm64 direct backend requires a string argument to format at " + s.sourcePath + ":" + line.str()
+		ret ""
+	}
+	counts = [int64((len(n.parts) - 1) * 2), int64(0), int64(0), int64(0), int64(0)]
+	kinds = new([]int64)
+	for i = 1; i < len(n.parts); i += 1
+	{
+		t = arm64ExprType(n.parts[i], s)
+		kind = arm64FormatKind(t, s)
+		if kind < 0
+		{
+			s.error = "Darwin/arm64 direct backend does not support format argument " + i.str() + " of type '" + arm64TypeKey(t) + "' at " + s.sourcePath + ":" + line.str()
+			ret ""
+		}
+		append(kinds, kind)
+		if kind == 4 { counts[1] += 1 }
+		else if kind == 5 { counts[2] += 1 }
+		else if kind == 7 { counts[3] += 1 }
+		else if kind == 100 { counts[4] += 1 }
+	}
+	if counts[3] > 93
+	{
+		s.error = "Darwin/arm64 direct backend supports at most 93 list arguments to format at " + s.sourcePath + ":" + line.str()
+		ret ""
+	}
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	assembly = arm64Expr(n.parts[0], s, depth + 1) + "  str x0, [sp, #" + base.str() + "]\n"
+	// Transfer owned format strings to the consuming renderer. Borrowed strings
+	// need an additional reference so the caller's value survives the call.
+	if len(arm64ReleaseStringTemporary(n.parts[0], s)) == 0 { assembly += "  bl _mehfn.strRetain\n" }
+	for i = 0; i < len(counts); i += 1
+	{
+		slot = base + (i + 1) * 8
+		if i == 0 or counts[i] > 0 { assembly = assembly + arm64FormatList(counts[i], slot) }
+		else { assembly = assembly + "  str xzr, [sp, #" + slot.str() + "]\n" }
+	}
+	indices = [int64(0), int64(0), int64(0), int64(0), int64(0)]
+	for i = 0; i < len(kinds); i += 1
+	{
+		kind = kinds[i]
+		t = arm64ExprType(n.parts[i + 1], s)
+		assembly = assembly + arm64Expr(n.parts[i + 1], s, depth + 1) + arm64Normalise(t)
+		if kind == 4
+		{
+			assembly = assembly + arm64FormatItem(base + 16, indices[1], "d0") + arm64PutInt(indices[1])
+			indices[1] += 1
+		}
+		else if kind == 5
+		{
+			assembly += arm64FormatItem(base + 24, indices[2], "x0")
+			// The string list owns its elements, including temporary results.
+			if len(arm64ReleaseStringTemporary(n.parts[i + 1], s)) == 0 { assembly += "  bl _mehfn.strRetain\n" }
+			assembly += arm64PutInt(indices[2])
+			indices[2] += 1
+		}
+		assembly = assembly + arm64FormatItem(base + 8, i * 2 + 1, "x0")
+		if kind == 7 or kind == 100
+		{
+			listIndex = int64(3)
+			descriptor = arm64TypeKey(arm64ListElementFor(t, s))
+			if kind == 100 { listIndex = 4; descriptor = t.name }
+			assembly = assembly + arm64PutInt(kind + indices[listIndex]) + arm64FormatItem(base + 8, i * 2, "x0")
+			assembly = assembly + arm64StringValue(descriptor, s) + arm64FormatItem(base + (listIndex + 1) * 8, indices[listIndex], "x0")
+			indices[listIndex] += 1
+		}
+		else { assembly = assembly + arm64PutInt(kind) + arm64FormatItem(base + 8, i * 2, "x0") }
+	}
+	for i = 1; i <= 5; i += 1
+	{
+		assembly = assembly + "  ldr x0, [sp, #" + (base + i * 8).str() + "]\n  bl _mehfn.listRetain\n"
+	}
+	if n.text == "format" { assembly += "  mov x6, #0\n" }
+	else
+	{
+		fd = "1"
+		if n.text == "eprint" or n.text == "eprintln" { fd = "2" }
+		assembly += "  mov x0, #" + fd + "\n  bl _mehfn.fmtDestinationAnsi\n  eor x6, x0, #1\n"
+	}
+	for i = 0; i <= 5; i += 1 { assembly = assembly + "  ldr x" + i.str() + ", [sp, #" + (base + i * 8).str() + "]\n" }
+	assembly = assembly + "  bl _mehfn.fmtRender\n  str x0, [sp, #" + (base + 48).str() + "]\n"
+	// Packed collection pointers are borrowed by the renderer. Release owned
+	// argument temporaries after rendering, while their saved pointers remain.
+	for i = 0; i < len(kinds); i += 1
+	{
+		if kinds[i] != 7 and kinds[i] != 100 { continue }
+		cleanup = arm64ReleaseCollectionTemporary(n.parts[i + 1], s)
+		if len(cleanup) == 0 { continue }
+		assembly += "  ldr x9, [sp, #" + (base + 8).str() + "]\n  ldr x9, [x9, #24]\n  ldr x0, [x9, #" + ((i * 2 + 1) * 8).str() + "]\n" + cleanup
+	}
+	for i = 1; i <= 5; i += 1
+	{
+		assembly = assembly + "  ldr x0, [sp, #" + (base + i * 8).str() + "]\n"
+		if i >= 3 { assembly = assembly + "  adrp x1, _mehfn.strRelease@GOTPAGE\n  ldr x1, [x1, _mehfn.strRelease@GOTPAGEOFF]\n" }
+		else { assembly = assembly + "  mov x1, #0\n" }
+		assembly = assembly + "  bl _mehfn.listRelease\n"
+	}
+	ret assembly + "  ldr x0, [sp, #" + (base + 48).str() + "]\n"
+}
+
+// Keep simple literal/scalar output on its existing syscall path.
+fn arm64OutputNeedsRenderer(n:Node, s:Arm64State) bool
+{
+	if n.parts[0].kind != N.StringLit { ret arm64ExprType(n.parts[0], s).kind == TK.Str }
+	bytes = strbytes(DecodeString(n.parts[0].text))
+	for i = 0; i < len(bytes); i += 1
+	{
+		if bytes[i] == 123
+		{
+			if i + 1 >= len(bytes) or bytes[i + 1] != 125 { ret true }
+			i += 1
+		}
+		else if bytes[i] == 125 { ret true }
+	}
+	for i = 1; i < len(n.parts); i += 1
+	{
+		t = arm64ExprType(n.parts[i], s)
+		if arm64ListTypeFor(t, s) or arm64MapType(t) { ret true }
+	}
+	ret false
+}
+
+fn arm64FormattedOutput(n:Node, fd:string, s:Arm64State) string
+{
+	base = (s.scratchBase + s.scratchStride) * 8
+	assembly = arm64FormatCall(n, s, 1)
+	if len(s.error) > 0 { ret "" }
+	assembly += "  str x0, [sp, #" + base.str() + "]\n  ldr x1, [x0, #8]\n  ldr x2, [x0, #24]\n  mov x0, #" + fd + "\n  bl _mehfn.runtimeWriteLiteral\n"
+	assembly += "  ldr x0, [sp, #" + base.str() + "]\n  bl _mehfn.strRelease\n"
+	if n.text == "println" or n.text == "eprintln" { assembly += arm64WriteStatic(fd, "\n", s) }
+	ret assembly
+}

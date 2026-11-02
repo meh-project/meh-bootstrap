@@ -1,0 +1,66 @@
+@mod mehc
+@dot compiler
+
+// LLVM keeps scalar floats widened to double and only rounds explicit float32
+// conversions. Collections retain their separate representation validation.
+fn arm64ScalarFloatType(t:SType) bool
+{
+	ret t != nil and t.kind == TK.Float and (t.width == 32 or t.width == 64)
+}
+
+fn arm64FloatLiteralRegister(n:Node, destination:string, s:Arm64State) string
+{
+	if n.text == "0.0" { ret "  fmov " + destination + ", xzr\n" }
+	if n.text == "0.5" or n.text == "1.0" or n.text == "2.0"
+	{
+		ret "  fmov " + destination + ", #" + n.text + "\n"
+	}
+	label = ".Lmehfloat" + s.nextLabel.str()
+	s.nextLabel += 1
+	append(s.stringData, ".section __TEXT,__const\n.p2align 3\n" + label + ":\n  .double " + n.text + "\n")
+	ret "  adrp x9, " + label + "@PAGE\n  ldr " + destination + ", [x9, " + label + "@PAGEOFF]\n"
+}
+
+fn arm64RoundFloat(t:SType) string
+{
+	if t != nil and t.kind == TK.Float and t.width == 32 { ret "  fcvt s0, d0\n  fcvt d0, s0\n" }
+	ret ""
+}
+
+fn arm64FloatLocalRHS(n:Node, s:Arm64State) string
+{
+	for n.kind == N.Group and len(n.parts) == 1 { n = n.parts[0] }
+	if n.kind != N.Name or !arm64ScalarFloatType(s.localTypes[n.text]) { ret "" }
+	// Local floats already have the widened representation used by expressions.
+	// Load after the left expression so its writes remain visible to the RHS.
+	register = s.floatRegisters[n.text]
+	if len(register) > 0 { ret "  fmov d1, " + register + "\n" }
+	ret "  ldr d1, [sp, #" + (arm64Slot(s, n.text) * 8).str() + "]\n"
+}
+
+fn arm64CachedFloatLeftOperand(n:Node, s:Arm64State) string
+{
+	for n.kind == N.Group and len(n.parts) == 1 { n = n.parts[0] }
+	if n.kind != N.Name { ret "" }
+	t = s.localTypes[n.text]
+	if t == nil or t.kind != TK.Float or t.width != 64 { ret "" }
+	ret s.floatRegisters[n.text]
+}
+
+// A compound statement has no expression result. Pure cached operands can
+// update the float64 home directly without staging through the result ABI.
+fn arm64CachedFloatCompound(n:Node, s:Arm64State) string
+{
+	if !s.optimiseMachine or n.kind != N.Compound or len(n.parts) != 2 or
+		n.parts[0].kind != N.Name { ret "" }
+	target = arm64CachedFloatLeftOperand(n.parts[0], s)
+	if len(target) == 0 or len(arm64FloatArithmetic(n.text)) == 0 { ret "" }
+	right = arm64CachedFloatLeftOperand(n.parts[1], s)
+	if len(right) > 0 { ret arm64FloatArithmeticDestination(n.text, target, target, right) }
+	if n.parts[1].kind != N.FloatLit { ret "" }
+	if n.text == "/" and n.parts[1].text == "2.0"
+	{
+		ret "  fmov d1, #0.5\n" + arm64FloatArithmeticDestination("*", target, target, "d1")
+	}
+	ret arm64FloatLiteralRegister(n.parts[1], "d1", s) + arm64FloatArithmeticDestination(n.text, target, target, "d1")
+}

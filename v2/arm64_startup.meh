@@ -1,0 +1,86 @@
+@mod mehc
+@dot compiler
+
+fn arm64EntryPoint(withArguments:bool, s:Arm64State, o:BuildOptions, embedded:Arm64EmbeddedAssembly) string
+{
+	fullRuntime = o.runtimeMode == "full"
+	if s.usesCoroutines or fullRuntime or o.leakcheck or embedded.count > 0 { withArguments = true }
+	assembly = ".section __TEXT,__text,regular,pure_instructions\n.globl _main\n.p2align 2\n_main:\n"
+	// Emitted runtime wrappers read this executable's globals rather than the
+	// runtime library's copies. Initialise only the startup globals they use.
+	names = ["runtimeArgc", "runtimeArgv", "runtimeEnvp"]
+	for i = 0; i < len(names); i += 1
+	{
+		name = names[i]
+		if !s.usedGlobals[name] or s.globalModules[name] != "runtime" { continue }
+		if i == 0 { assembly += "  mov w0, w0\n" }
+		assembly += "  adrp x9, _var." + name + "@PAGE\n  add x9, x9, _var." + name + "@PAGEOFF\n  str x" + i.str() + ", [x9]\n"
+	}
+	voidMain = len(s.signatures["main"].results) == 0
+	if !withArguments and !voidMain { ret assembly + "  b _meh.user.main\n" }
+	// Only the C entry point records argc/argv. Calls to the Meh main function
+	// use the ordinary ABI and must not replace the saved startup arguments.
+	assembly += "  sub sp, sp, #32\n  stp x29, x30, [sp, #16]\n  add x29, sp, #16\n  str x28, [sp, #8]\n  mov x28, xzr\n"
+	if withArguments
+	{
+		assembly += "  str x2, [sp]\n  mov w0, w0\n  bl _mehfn.runtimeSetArgs\n  ldr x0, [sp]\n  bl _mehfn.runtimeSetEnvironment\n"
+	}
+	if fullRuntime { assembly += "  bl _mehfn.runtimeStartup\n  bl _mehfn.runtimeTelemetryStartup\n" }
+	else if o.leakcheck { assembly += "  bl _mehfn.runtimeLeakStartup\n" }
+	if embedded.count > 0
+	{
+		if !fullRuntime { assembly += "  bl _mehfn.runtimeStartupBase\n" }
+		assembly += embedded.init
+	}
+	if s.usesCoroutines
+	{
+		assembly += "  adrp x0, _meh.user.main@PAGE\n  add x0, x0, _meh.user.main@PAGEOFF\n  adrp x1, Lmeh_co.main@PAGE\n  add x1, x1, Lmeh_co.main@PAGEOFF\n  bl _mehfn.coroRuntimeMain\n  mov w0, #0\n"
+		if !voidMain { assembly += "  adrp x9, Lmeh_main_exit_status@PAGE\n  add x9, x9, Lmeh_main_exit_status@PAGEOFF\n  ldr w0, [x9]\n" }
+	}
+	else { assembly += "  bl _meh.user.main\n" }
+	if fullRuntime or o.leakcheck
+	{
+		// Shutdown calls may clobber the user's result. The environment slot is
+		// no longer needed after startup, so use it to preserve that result.
+		assembly += "  str x0, [sp]\n"
+		if fullRuntime { assembly += "  bl _mehfn.runtimeTelemetryShutdown\n" }
+		else { assembly += "  bl _mehfn.runtimeLeakShutdown\n" }
+		assembly += "  ldr x0, [sp]\n"
+	}
+	if voidMain { assembly += "  mov w0, #0\n" }
+	assembly += "  ldr x28, [sp, #8]\n  ldp x29, x30, [sp, #16]\n  add sp, sp, #32\n  ret\n"
+	if s.usesCoroutines
+	{
+		assembly += "Lmeh_co.main:\n  stp x29, x30, [sp, #-16]!\n  mov x29, sp\n  bl _meh.user.main\n"
+		if !voidMain { assembly += "  adrp x9, Lmeh_main_exit_status@PAGE\n  add x9, x9, Lmeh_main_exit_status@PAGEOFF\n  str w0, [x9]\n" }
+		assembly += "  ldp x29, x30, [sp]\n  add sp, sp, #16\n  ret\n"
+		if !voidMain { assembly += ".section __DATA,__data\n.p2align 2\nLmeh_main_exit_status:\n  .long 0\n.section __TEXT,__text,regular,pure_instructions\n" }
+	}
+	ret assembly
+}
+
+fn arm64AssemblyNeedsRuntime(source:string) bool
+{
+	symbols = [
+		"_mehfn.runtimeWriteLiteral", "_mehfn.divZero", "_mehfn.arithOverflow", "_mehfn.strCmp",
+		"_mehfn.strConcat", "_mehfn.strAppend", "_mehfn.strRelease",
+		"_mehfn.strRetain", "_mehfn.atoi", "_mehfn.atou",
+		"_mehfn.atof", "_mehfn.runtimeStartup", "_mehfn.runtimeStartupBase", "_mehfn.embedRegister", "_mehfn.runtimeExit",
+		"_mehfn.runtimeTelemetry", "_mehfn.runtimeLeak",
+		"_mehfn.bytesSetlen", "_mehfn.osLocal", "_mehfn.strFromCstring",
+		"_mehfn.runtimeRawAlloc", "_mehfn.listNew", "_mehfn.bytesNew",
+		"_mehfn.listRetain", "_mehfn.listRelease", "_mehfn.bytesRetain",
+		"_mehfn.bytesRelease", "_mehfn.mapRetain", "_mehfn.mapRelease",
+		"_mehfn.retain", "_mehfn.release",
+		"_mehfn.listBounds", "_mehfn.bytesSlice", "_mehfn.strSlice",
+		"_mehfn.bytesAppend", "_mehfn.listGrow", "_mehfn.mapNew",
+		"_mehfn.mapGet", "_mehfn.mapSet", "_mehfn.mapIter",
+		"_mehfn.mapLen", "_mehfn.mapDelete", "_mehfn.set",
+		"_mehfn.chan", "_mehfn.classAlloc", "_mehfn.buffer",
+		"_mehfn.anyBox", "_mehfn.spawn", "_mehfn.coroScope",
+		"_mehfn.join", "_mehfn.cancel", "_mehfn.pool",
+		"_mehfn.mtx", "_mehfn.wg"
+	]
+	for symbol = symbols { if Contains(source, symbol) { ret true } }
+	ret false
+}

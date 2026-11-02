@@ -1,0 +1,404 @@
+@mod compiler
+@dot os
+@dot strings
+@inc object
+@inc json
+
+// DynLib is a verified Meh shared-library contract declared with @dynlib. It
+// carries the exported functions and struct layouts a consumer must match.
+class DynLib
+{
+	path:string
+	library:string
+	modulePath:string
+	functions:map[string]JsonValue
+	types:map[string]JsonValue
+	fn init()
+	{
+		self.path = ""
+		self.library = ""
+		self.modulePath = ""
+		self.functions = new(map[string]JsonValue)
+		self.types = new(map[string]JsonValue)
+	}
+}
+
+// dynlibAbiSection locates the embedded contract section in a parsed object.
+fn dynlibAbiSection(o:object.Object) object.Section, bool
+{
+	if o.format == object.FormatMachO or o.format == object.FormatFatMachO
+	{
+		section, found = object.FindSection(o, "__DATA", "__meh_abi")
+		ret section, found
+	}
+	section, found = object.FindSection(o, "", ".data.meh.abi")
+	if found { ret section, true }
+	platform, ok = object.FindSection(o, "", ".data$meh_abi")
+	ret platform, ok
+}
+
+// dynlibCanonicalTarget removes the Darwin deployment suffix used by LLVM.
+// The shared ABI is target-architecture and OS specific, not deployment-OS
+// specific; this also lets `mehc check` inspect a native contract without a
+// build-only deployment-target preparation pass.
+fn dynlibCanonicalTarget(target:string) string
+{
+	if HasPrefix(target, "aarch64-apple-macos") { ret "aarch64-apple-darwin" }
+	if HasPrefix(target, "x86_64-apple-macos") { ret "x86_64-apple-darwin" }
+	ret target
+}
+
+extend class Analyzer
+{
+	fn recordDynlibTypeId(name:string, typeId:string)
+	{
+		if len(name) == 0 or len(typeId) == 0 { ret }
+		previous, known = self.dynlibTypeIds[name]
+		if known and previous != typeId { self.dynlibTypeConflict = name }
+		else { self.dynlibTypeIds[name] = typeId }
+	}
+
+	// registerDynlib reads and validates the embedded contract of a shared
+	// library named by @dynlib. Type signatures and layouts are checked later,
+	// once every declaration has been registered.
+	fn registerDynlib(path:string, baseDir:string, site:Node)
+	{
+		full = path
+		if !HasPrefix(path, "/") { full = baseDir + "/" + path }
+		if !Exists(full)
+		{
+			self.error("shared library does not exist: " + path)
+			ret
+		}
+		data, readErr = ReadfileBytes(full)
+		if readErr != nil
+		{
+			self.error("could not read shared library '" + path + "': " + readErr.str())
+			ret
+		}
+		parsed, parseErr = object.Parse(data)
+		if parseErr != nil
+		{
+			self.error("'" + path + "' is not a recognised object: " + parseErr.str())
+			ret
+		}
+		section, found = dynlibAbiSection(parsed)
+		if !found
+		{
+			self.error("'" + path + "' has no embedded Meh ABI contract")
+			ret
+		}
+		if section.offset < 0 or section.size <= 0 or section.offset + section.size > len(data)
+		{
+			self.error("invalid Meh ABI section extent in '" + path + "'")
+			ret
+		}
+		contract = str(data, section.offset, section.size)
+		value, jsonErr = json.Parse(contract)
+		if jsonErr != nil
+		{
+			self.error("embedded Meh ABI contract in '" + path + "' is invalid: " + jsonErr.str())
+			ret
+		}
+		if value.Get("schema").Str() != "meh-shared-abi/v1"
+		{
+			self.error("unsupported Meh shared ABI schema in '" + path + "'")
+			ret
+		}
+		sharedAbi = int(value.Get("sharedAbi").Num())
+		if sharedAbi != MehSharedABIVersion
+		{
+			self.error("library '" + path + "' needs shared ABI " + sharedAbi.str() + ", but this compiler provides " + MehSharedABIVersion.str())
+			ret
+		}
+		runtimeAbi = int(value.Get("requiresRuntimeAbi").Num())
+		if runtimeAbi != MehRuntimeABIVersion
+		{
+			self.error("library '" + path + "' needs runtime ABI " + runtimeAbi.str() + ", but this compiler provides " + MehRuntimeABIVersion.str())
+			ret
+		}
+		target = dynlibCanonicalTarget(value.Get("target").Str())
+		buildTarget = dynlibCanonicalTarget(self.targetTriple)
+		if target != buildTarget
+		{
+			self.error("library '" + path + "' targets '" + target + "', but this build targets '" + buildTarget + "'")
+			ret
+		}
+		lib = new DynLib
+		lib.path = full
+		lib.library = value.Get("library").Str()
+		lib.modulePath = value.Get("modulePath").Str()
+		functions = value.Get("functions")
+		for i = 0; i < functions.Len(); i += 1
+		{
+			f = functions.At(i)
+			lib.functions[f.Get("name").Str()] = f
+			params = f.Get("params")
+			for j = 0; j < params.Len(); j += 1
+			{
+				p = params.At(j)
+				if p.Get("kind").Str() == "handle" or p.Get("kind").Str() == "interface"
+				{
+					self.recordDynlibTypeId(p.Get("type").Str(), p.Get("typeId").Str())
+				}
+			}
+			results = f.Get("results")
+			for j = 0; j < results.Len(); j += 1
+			{
+				r = results.At(j)
+				if r.Get("kind").Str() == "handle" or r.Get("kind").Str() == "interface"
+				{
+					self.recordDynlibTypeId(r.Get("type").Str(), r.Get("typeId").Str())
+				}
+			}
+		}
+		types = value.Get("types")
+		for i = 0; i < types.Len(); i += 1
+		{
+			t = types.At(i)
+			name = t.Get("name").Str()
+			lib.types[name] = t
+			self.recordDynlibTypeId(name, t.Get("typeId").Str())
+		}
+		append(self.dynlibs, lib)
+	}
+
+	// dynlibPaths returns the unique library files to link.
+	fn dynlibPaths() []string
+	{
+		out = new([]string)
+		seen = new(map[string]bool)
+		for lib = self.dynlibs
+		{
+			if !seen[lib.path]
+			{
+				seen[lib.path] = true
+				append(out, lib.path)
+			}
+		}
+		ret out
+	}
+
+	fn dynlibExports(name:string) bool
+	{
+		for lib = self.dynlibs
+		{
+			_, found = lib.functions[name]
+			if found { ret true }
+		}
+		ret false
+	}
+
+	// verifyDynlibs binds @dynlib exports to matching extern declarations and
+	// rejects a signature or struct layout that does not match the library.
+	fn verifyDynlibs()
+	{
+		if len(self.dynlibs) == 0 { ret }
+		id = abiIdentityFor("", "", "")
+		order = self.functionOrder
+		for i = 0; i < len(order); i += 1
+		{
+			key = order[i]
+			sig = self.functions[key]
+			if sig != nil and sig.isExtern
+			{
+				plain = key
+				if len(sig.module) > 0 and HasPrefix(key, sig.module + ".")
+				{
+					plain = Substring(key, len(sig.module) + 1, len(key) - len(sig.module) - 1)
+				}
+				owner = new DynLib
+				declaration = NewNull()
+				ambiguous = false
+				for lib = self.dynlibs
+				{
+					exported, found = lib.functions[plain]
+					if found
+					{
+						if !declaration.IsNull() { ambiguous = true }
+						else
+						{
+							owner = lib
+							declaration = exported
+						}
+					}
+				}
+				if ambiguous
+				{
+					self.error("extern function '" + plain + "' is exported by more than one @dynlib library")
+					ret
+				}
+				if !declaration.IsNull()
+				{
+					if !self.verifyDynlibSignature(owner, plain, sig, declaration, id) { ret }
+					sig.abiSymbol = declaration.Get("abiSymbol").Str()
+					self.functions[key] = sig
+					self.dynlibAbiSymbols[key] = sig.abiSymbol
+					bare = self.functions[plain]
+					if bare != nil and bare.module == sig.module
+					{
+						self.functions[plain] = sig
+						self.dynlibAbiSymbols[plain] = sig.abiSymbol
+					}
+				}
+			}
+		}
+		if len(self.dynlibTypeConflict) > 0
+		{
+			self.error("shared libraries export conflicting identities for type " + self.dynlibTypeConflict)
+		}
+	}
+
+	fn verifyDynlibSignature(lib:DynLib, name:string, sig:FnSig, declaration:JsonValue, id:AbiIdentity) bool
+	{
+		params = declaration.Get("params")
+		if params.Len() != len(sig.params)
+		{
+			self.error("function '" + name + "' does not match the declaration in '" + lib.path + "'")
+			ret false
+		}
+		for i = 0; i < len(sig.params); i += 1
+		{
+			if !self.verifyDynlibValue(lib, params.At(i), sig.params[i], id, false) { ret false }
+		}
+		results = declaration.Get("results")
+		if results.Len() != len(sig.results)
+		{
+			self.error("function '" + name + "' does not match the declaration in '" + lib.path + "'")
+			ret false
+		}
+		for i = 0; i < len(sig.results); i += 1
+		{
+			if !self.verifyDynlibValue(lib, results.At(i), sig.results[i], id, true) { ret false }
+		}
+		ret true
+	}
+
+	fn verifyDynlibValue(lib:DynLib, expected:JsonValue, t:SType, id:AbiIdentity, result:bool) bool
+	{
+		kind = expected.Get("kind").Str()
+		if t.kind == TK.Str
+		{
+			if kind != "string" or expected.Get("ownership").Str() != abiStringOwnership(t, result) or
+				expected.Get("retain").Str() != "mehfn.strRetain" or expected.Get("release").Str() != "mehfn.strRelease"
+			{
+				self.error("string has incompatible ownership or runtime routines in '" + lib.path + "'")
+				ret false
+			}
+			ret true
+		}
+		if t.kind == TK.Err
+		{
+			if kind != "error" or expected.Get("ownership").Str() != abiErrorOwnership(t, result) or !expected.Get("nil").Bool() or
+				expected.Get("retain").Str() != "mehfn.strRetain" or expected.Get("release").Str() != "mehfn.strRelease"
+			{
+				self.error("error has incompatible ownership or runtime routines in '" + lib.path + "'")
+				ret false
+			}
+			ret true
+		}
+		container = abiContainerKind(t)
+		if len(container) > 0
+		{
+			if kind != container or expected.Get("type").Str() != t.name or expected.Get("ownership").Str() != abiContainerOwnership(t, result) or
+				expected.Get("retain").Str() != abiContainerRetain(t) or expected.Get("release").Str() != abiContainerRelease(t)
+			{
+				self.error(container + " has incompatible ownership or runtime routines in '" + lib.path + "'")
+				ret false
+			}
+			ret true
+		}
+		if t.kind == TK.Interface and t.name == "any"
+		{
+			if kind != "any" or expected.Get("type").Str() != "any" or expected.Get("ownership").Str() != abiHandleOwnership(t, result) or
+				expected.Get("representation").Str() != "{box,providerTable}" or !expected.Get("nil").Bool() or
+				expected.Get("typeIdentity").Str() != "canonical-type-name-and-layout" or
+				expected.Get("retain").Str() != "mehfn.retain" or expected.Get("release").Str() != "mehfn.release(providerTable[0])"
+			{
+				self.error("any has incompatible representation or ownership in '" + lib.path + "'")
+				ret false
+			}
+			ret true
+		}
+		if t.kind == TK.Interface
+		{
+			if kind != "interface" or expected.Get("type").Str() != t.name or expected.Get("ownership").Str() != abiHandleOwnership(t, result)
+			{
+				self.error("opaque interface " + t.name + " does not match the declaration in '" + lib.path + "'")
+				ret false
+			}
+			exported, found = lib.types[t.name]
+			if !found or exported.Get("kind").Str() != "interface"
+			{
+				self.error("library '" + lib.path + "' does not export interface " + t.name)
+				ret false
+			}
+			canonical = abiInterfaceCanonicalParameters(self.interfaces, t.name, false)
+			if len(canonical) == 0 or abiHash(canonical) != exported.Get("layoutHash").Str()
+			{
+				self.error("opaque interface " + t.name + " has incompatible methods in '" + lib.path + "'")
+				ret false
+			}
+			ret true
+		}
+		if abiHandleType(self.structs, t)
+		{
+			if kind != "handle" or expected.Get("type").Str() != t.name
+			{
+				self.error("opaque handle " + t.name + " does not match the declaration in '" + lib.path + "'")
+				ret false
+			}
+			if expected.Get("ownership").Str() != abiHandleOwnership(t, result)
+			{
+				self.error("opaque handle " + t.name + " has incompatible ownership in '" + lib.path + "'")
+				ret false
+			}
+			ret true
+		}
+		tag = abiScalarTag(t)
+		if len(tag) > 0
+		{
+			if tag != kind
+			{
+				self.error("type " + tag + " does not match " + kind + " in '" + lib.path + "'")
+				ret false
+			}
+			ret true
+		}
+		if t.kind != TK.Struct
+		{
+			self.error("type " + typeName(t) + " cannot cross the Meh ABI of '" + lib.path + "'")
+			ret false
+		}
+		if kind != "struct" or expected.Get("type").Str() != t.name
+		{
+			self.error("struct " + t.name + " does not match the declaration in '" + lib.path + "'")
+			ret false
+		}
+		if expected.Get("ownership").Str() != abiOwnership(t, result) or expected.Get("representation").Str() != "pointer" or
+			expected.Get("copy").Str() != "deep" or expected.Get("release").Str() != t.name + "_dealloc"
+		{
+			self.error("struct " + t.name + " has incompatible ownership or release rule in '" + lib.path + "'")
+			ret false
+		}
+		exported, found = lib.types[t.name]
+		if !found
+		{
+			self.error("library '" + lib.path + "' does not export struct " + t.name)
+			ret false
+		}
+		layout, reason = abiTypeLayout(self.structs, id, t.name, new(map[string]bool), new(map[string]AbiType))
+		if len(reason) > 0
+		{
+			self.error("struct " + t.name + " cannot cross the Meh ABI: " + reason)
+			ret false
+		}
+		want = exported.Get("layoutHash").Str()
+		if layout.hash != want
+		{
+			self.error("struct " + t.name + " has layout hash " + layout.hash + ", but '" + lib.path + "' exports " + want)
+			ret false
+		}
+		ret true
+	}
+}
