@@ -13,7 +13,7 @@ fail()
 }
 
 [ -x "$compiler" ] || fail "compiler not found: $compiler"
-if [ "$compiler" = "${MEH_STAGE1:-$root/build/standalone-v0/mehc}" ]; then
+if "$compiler" --version | grep -q '^meh '; then
 	MEH_RUNTIME="$root/v0/runtime/meh_runtime.cpp" \
 		MEH_CACHE_DIR="$tmp/cache" "$compiler" build \
 			"$root/tests/toolchain/collection_string_concat.meh" \
