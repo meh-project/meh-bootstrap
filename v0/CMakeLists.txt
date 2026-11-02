@@ -426,6 +426,7 @@ if(BUILD_TESTING)
 		meh_wycheproof_crypto_api meh_builtin_matrix
 		PROPERTIES TIMEOUT 900)
     endif()
+add_test(NAME meh_frozen_sources COMMAND sh ${MEH_ROOT}/tests/toolchain/frozen_sources_test.sh)
 add_test(NAME meh_bootstrap_continue COMMAND sh ${MEH_ROOT}/tests/toolchain/bootstrap_continue_test.sh ${MEH_TEST_COMPILER})
 add_test(NAME meh_bootstrap_collection_string COMMAND sh ${MEH_ROOT}/tests/toolchain/bootstrap_collection_string_test.sh ${MEH_TEST_COMPILER})
 add_test(NAME meh_frozen_stdlib_manifest COMMAND sh ${MEH_ROOT}/tests/toolchain/frozen_stdlib_manifest_test.sh ${MEH_ROOT}/mehc)
