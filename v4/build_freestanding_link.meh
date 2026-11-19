@@ -1,0 +1,171 @@
+@mod mehc
+@inc os
+@inc compiler
+@inc strings
+@inc gzip
+@inc object
+
+fn validateFreestandingElf(path:string, triple:string, o:BuildOptions) bool
+{
+	data, readErr = readBuildCacheBytes(path, buildCacheRecordMaxLimit)
+	if readErr != nil { diagnosticMessage("error: could not read freestanding ELF output"); ret false }
+	image, imageErr = object.ParseELFImage(data)
+	if imageErr != nil { diagnosticMessage("error: " + imageErr.str()); ret false }
+	machine:int64 = 183
+	if strings.HasPrefix(triple, "x86_64-") { machine = 62 }
+	if image.bits != 64 or image.encoding != 1 or image.machine != machine or image.type != 2
+	{
+		diagnosticMessage("error: linked output is not an ELF executable for '" + triple + "'")
+		ret false
+	}
+	for program = image.programs
+	{
+		if program.type == 2 or program.type == 3
+		{
+			diagnosticMessage("error: freestanding ELF must not contain a dynamic loader or dynamic dependencies")
+			ret false
+		}
+	}
+	entryFound = false
+	for table = image.symbolTables
+	{
+		if table.dynamic { continue }
+		for symbol = table.symbols
+		{
+			if symbol.name == "" { continue }
+			if symbol.sectionIndex == 0
+			{
+				diagnosticMessage("error: freestanding ELF contains undefined symbol '" + symbol.name + "'")
+				ret false
+			}
+			if symbol.name == o.entry and symbol.value == image.entry { entryFound = true }
+		}
+	}
+	if !entryFound
+	{
+		diagnosticMessage("error: freestanding ELF does not define its entry symbol '" + o.entry + "'")
+		ret false
+	}
+	if isARM64ELFBackend(o) and arm64ELFMinimalProcess(o) and !arm64ELFMappedHeap(image)
+	{
+		diagnosticMessage("error: minimal ARM64 ELF heap must be nonempty, 16-byte aligned and mapped in zero-filled writable memory")
+		ret false
+	}
+	ret true
+}
+
+fn compileStaticELFAssembly(o:BuildOptions, triple:string, assembly:[]compiler.AssemblyDirective, tmp:string) []string, bool
+{
+	objects = new([]string)
+	jobs = new([]NativeCompileJob)
+	sources = new([]string)
+	if !isAMD64NativeBackend(o) and (o.runtimeMode == "minimal" or (o.freestanding and o.runtimeMode == "basic"))
+	{
+		runtime = findStdlib(o.stdlib) + "/runtime/asm/" + o.runtimeMode + "_arm64.S"
+		if !os.Exists(runtime)
+		{
+			diagnosticMessage("error: " + o.runtimeMode + " ARM64 runtime assembly is missing")
+			ret nil, false
+		}
+		append(sources, runtime)
+	}
+	for asset = assembly
+	{
+		if asset.kind != "asm"
+		{
+			if o.freestanding { diagnosticMessage("error: native C and C++ sources are not available in freestanding mode") }
+			else { diagnosticMessage("error: this static ELF build accepts assembly assets only: '" + asset.path + "'") }
+			ret nil, false
+		}
+		append(sources, asset.path)
+	}
+	if len(sources) == 0 { ret objects, true }
+	cc = findCTool()
+	for source = sources
+	{
+		job = new NativeCompileJob
+		job.index = len(jobs)
+		job.source = source
+		job.kind = "asm"
+		job.output = tmp + "/mehc-asm-" + job.index.str() + ".o"
+		job.args = [cc, "-c", "--target=" + triple, source, "-o", job.output]
+		append(jobs, job)
+		append(objects, job.output)
+	}
+	results = compileNativeJobs(jobs)
+	ret objects, !nativeCompileFailed(results, o)
+}
+
+// Share assembly admission, linking and publication across code generators.
+fn linkFreestandingObject(o:BuildOptions,triple:string,outStem:string,assembly:[]compiler.AssemblyDirective,tmp:string,objPath:string) int64
+{
+	objects, compiled = compileStaticELFAssembly(o, triple, assembly, tmp)
+	if !compiled { ret 1 }
+	elfTemp = tmp + "/kernel.elf"
+	linker = requiredLinker(triple, o.linker)
+	link = [linker, "-T", o.linkerScript, "-e", o.entry, "--no-undefined", "--gc-sections", "-o", elfTemp, objPath]
+	for object = objects { append(link, object) }
+	printVerbose(o, link)
+	so, se, code, runErr = runLinkCmd(link, "BUILD " + outStem + ": linking", o)
+	if len(runErr) > 0 or code != "0"
+	{
+		if o.runtimeMode == "minimal" and (strings.Contains(so, "__meh_heap_start") or strings.Contains(se, "__meh_heap_start") or strings.Contains(so, "__meh_heap_end") or strings.Contains(se, "__meh_heap_end"))
+		{
+			diagnosticMessage("error: minimal freestanding runtime requires linker symbols __meh_heap_start and __meh_heap_end")
+		}
+		diagnosticMessage("error: linking freestanding ELF failed")
+		showOut(so, se)
+		ret 1
+	}
+	if strings.Contains(se, "cannot find entry symbol")
+	{
+		diagnosticMessage("error: linker entry symbol '" + o.entry + "' was not found")
+		showOut(so, se)
+		ret 1
+	}
+	if !validateFreestandingElf(elfTemp, triple, o) { ret 1 }
+	elfPath = outStem + ".elf"
+	rawPath = outStem + ".img"
+	if freestandingFormatHas(o, "elf")
+	{
+		if !publishFreestandingFile(elfTemp, elfPath) { ret 1 }
+		if reproduceBinary(elfPath) != 0 { ret 1 }
+	}
+	sourceElf = elfTemp
+	if freestandingFormatHas(o, "elf") { sourceElf = elfPath }
+	if freestandingFormatHas(o, "raw") or freestandingFormatHas(o, "gzip")
+	{
+		rawTemp = tmp + "/kernel.img"
+		objcopy = requiredLlvmTool("llvm-objcopy", "", triple)
+		objcopyArgs = [objcopy, "-O", "binary", sourceElf, rawTemp]
+		printVerbose(o, objcopyArgs)
+		so, se, code, runErr = runCmd(objcopyArgs)
+		if len(runErr) > 0 or code != "0"
+		{
+			diagnosticMessage("error: generating the raw freestanding image failed")
+			showOut(so, se)
+			ret 1
+		}
+		if freestandingFormatHas(o, "gzip")
+		{
+			raw, readErr = readBuildCacheBytes(rawTemp, buildCacheRecordMaxLimit)
+			if readErr != nil
+			{
+				diagnosticMessage("error: reading the raw freestanding image failed")
+				ret 1
+			}
+			compressed = gzip.Gzip(raw)
+			if os.Writefile(rawPath, str(compressed, 0, len(compressed))) != nil
+			{
+				diagnosticMessage("error: generating the gzip freestanding image failed")
+				ret 1
+			}
+		}
+		else if !publishFreestandingFile(rawTemp, rawPath) { ret 1 }
+	}
+	if os.Exists(elfTemp) { os.Remove(elfTemp) }
+	if freestandingFormatHas(o, "elf") { reportBuildArtifact(elfPath, o) }
+	if freestandingFormatHas(o, "raw") { reportBuildArtifact(rawPath, o) }
+	if freestandingFormatHas(o, "gzip") { reportBuildArtifact(rawPath, o) }
+	ret 0
+}

@@ -7,7 +7,8 @@ if command -v shasum >/dev/null 2>&1; then
 else
 	sha256sum -c FROZEN.sha256 >/dev/null
 fi
-for generation in 1 2 3; do
+[ -f v4/.meh-frozen ]
+for generation in 1 2 3 4; do
 	[ -f "v$generation-stdlib/.meh-frozen" ]
 	for module in "v$generation-stdlib"/*; do
 		[ -f "$module/manifest.json" ] || { echo "missing frozen manifest: $module" >&2; exit 1; }

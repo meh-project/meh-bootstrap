@@ -1,0 +1,221 @@
+@mod mehc
+@inc compiler
+@inc amd64
+@inc syntax
+
+// Ordinary record homes are private scalar fields. Addressed flat locals use
+// separate assignment-site storage through a private pointer home.
+class AMD64RecordHome
+{
+	first:int64
+	pointer:int64
+	parameter:bool
+	parameterSlot:int64
+	conditional:bool
+	initialised:bool
+	tree:bool
+	planned:bool
+	name:string
+	info:compiler.StructInfo
+	layout:AMD64RecordLayout
+}
+
+class AMD64RecordHomes
+{
+	bindings:map[int64]AMD64RecordHome
+	layouts:map[string]AMD64RecordLayout
+	addressed:bool
+	storage:map[uint64]int64
+	callStorage:map[uint64][]int64
+	ownedFields:map[uint64]int64
+	aliases:[]AMD64RecordHome
+	hoisted:map[int64]bool
+	implicitOwned:map[int64]bool
+	directOwned:map[uint64]bool
+	nextVirtual:int64
+	treeBindings:map[int64]bool
+	treePlans:map[uint64]AMD64RecordTreePlan
+	treeStores:map[uint64]AMD64RecordTreeStore
+	treeTemps:map[uint64]AMD64RecordTreePlan
+	treeArgs:map[uint64][]AMD64RecordTreeStore
+
+	fn init()
+	{
+		self.bindings = new(map[int64]AMD64RecordHome); self.layouts = new(map[string]AMD64RecordLayout)
+		self.storage = new(map[uint64]int64); self.callStorage = new(map[uint64][]int64)
+		self.ownedFields = new(map[uint64]int64); self.aliases = new([]AMD64RecordHome); self.hoisted = new(map[int64]bool)
+		self.implicitOwned = new(map[int64]bool); self.directOwned = new(map[uint64]bool); self.nextVirtual = 1048576
+		self.treeBindings = new(map[int64]bool); self.treePlans = new(map[uint64]AMD64RecordTreePlan)
+		self.treeStores = new(map[uint64]AMD64RecordTreeStore); self.treeTemps = new(map[uint64]AMD64RecordTreePlan)
+		self.treeArgs = new(map[uint64][]AMD64RecordTreeStore)
+	}
+}
+
+fn amd64RecordFieldType(t:compiler.SType) bool
+{
+	ret amd64LeafType(t)
+}
+
+fn amd64RecordFieldIndex(info:compiler.StructInfo,name:string) int64
+{
+	for index, field = info.fields { if field.name == name { ret index } }; ret -1
+}
+
+extend class AMD64LeafCode
+{
+	fn recordInfo(n:syntax.Node,t:compiler.SType) compiler.StructInfo
+	{
+		layout = self.recordLayout(n,t); if layout == nil { ret nil }; ret layout.info
+	}
+
+	fn collectRecordHome(n:syntax.Node,binding:compiler.ScalarExpressionBinding,parameterSlot:int64)
+	{
+		if self.homes[binding.identity] != 0 { self.fail(n,"incompatible types for a record binding"); ret }
+		if self.recordHomes != nil and self.recordHomes.bindings[binding.identity] != nil
+		{
+			known = self.recordHomes.bindings[binding.identity]
+			if known.name != binding.typ.name or binding.typ.nullable or binding.typ.ownership != "" { self.fail(n,"incompatible types for a record binding") }
+			ret
+		}
+		t = binding.typ; layout = self.recordLayout(n,t); if layout == nil { ret }
+		if self.recordHomes == nil { self.recordHomes = new AMD64RecordHomes }
+		home = new AMD64RecordHome; home.first = self.homeCount + 1; home.name = t.name; home.info = layout.info; home.layout = layout
+		self.recordHomes.bindings[binding.identity] = home
+		home.tree = self.recordHomes.treeBindings[binding.identity]
+		if home.tree or (!layout.nested and (parameterSlot != 0 or self.recordHomes.implicitOwned[binding.identity]))
+		{
+			home.first = self.recordHomes.nextVirtual; self.recordHomes.nextVirtual += len(layout.types)
+			home.pointer = parameterSlot
+			if parameterSlot == 0
+			{
+				if self.homeCount >= 30 { self.fail(n,"addressable record storage exceeds the scalar frame bound"); ret }
+				self.homeCount += 1; home.pointer = self.homeCount
+				append(self.homeTypes,new compiler.SType(compiler.TK.UInt,64,"")); append(self.homeIdentities,0)
+			}
+			self.recordHomes.addressed = true; ret
+		}
+		if self.homeCount + len(layout.types) > 30 { self.fail(n,"record fields exceed the scalar frame bound"); ret }
+		for typ = layout.types
+		{
+			self.homeCount += 1; append(self.homeTypes,typ)
+			append(self.homeIdentities,self.module.analyser.nextManualBindingIdentity + self.homeCount)
+		}
+	}
+
+	fn recordHome(n:syntax.Node) AMD64RecordHome
+	{
+		for n.kind == syntax.N.Group and len(n.parts) == 1 { n = n.parts[0] }
+		if n.kind != syntax.N.Name or n.boundGlobal != "" or self.recordHomes == nil { ret nil }
+		binding = self.types.Binding(n); if binding == nil or binding.typ.kind != compiler.TK.Struct { ret nil }; ret self.recordHomes.bindings[binding.identity]
+	}
+
+	fn recordField(n:syntax.Node) int64, compiler.SType
+	{
+		if n.kind != syntax.N.Member or len(n.parts) != 1 or n.boundGlobal != "" { ret 0,nil }
+		home, first, layout = self.recordView(n.parts[0]); if home == nil { ret 0,nil }
+		index = amd64RecordFieldIndex(layout.info,n.text)
+		if index < 0 { self.fail(n,"missing analysed record field"); ret 0,nil }
+		if layout.children[index] != nil { ret 0,nil }
+		ret first + layout.offsets[index], layout.info.fields[index].typ
+	}
+
+	fn recordStore(slot:int64,t:compiler.SType)
+	{
+		self.narrow(t); self.recordCopyStore(slot,t)
+	}
+
+	// Transport widened field storage without introducing a typed assignment.
+	fn recordCopyStore(slot:int64,t:compiler.SType)
+	{
+		if t.kind == compiler.TK.Bool { self.normaliseBoolean(0) }
+		home = self.addressedRecordField(slot)
+		if home == nil { self.home(amd64.MOVStore,slot,0); ret }
+		self.frameMemory(amd64.MOVLoad,-8 * home.pointer,11)
+		if home.tree and home.layout.nested
+		{
+			offset = self.recordTreeLeafOffset(home.layout,slot - home.first)
+			self.recordArgumentMemory(amd64.MOVStore,11,offset,t); ret
+		}
+		fallback = ""; done = ""
+		if home.conditional
+		{
+			fallback = self.label(); done = self.label()
+			self.registers(amd64.TESTReg,11,11); self.branch(amd64.Jcc,4,fallback)
+		}
+		self.recordArgumentMemory(amd64.MOVStore,11,compiler.CRecordFieldOffset(home.info,slot - home.first),t)
+		if home.conditional
+		{
+			self.branch(amd64.JMP,0,done); self.mark(fallback)
+			self.home(amd64.MOVStore,slot,0); self.mark(done)
+		}
+	}
+
+	fn recordDeclaration(n:syntax.Node,binding:compiler.ScalarExpressionBinding)
+	{
+		home = self.recordHomes.bindings[binding.identity]
+		if home == nil { self.fail(n,"missing record binding homes"); ret }
+		if len(n.parts) != 1 { self.fail(n,"record local requires a constructor or local copy"); ret }
+		if home.tree { self.storeRecordTree(n,home,home.first,home.layout); ret }
+		if home.pointer != 0 { self.storeAddressedRecord(n,n.parts[0],home); ret }
+		value = n.parts[0]; for value.kind == syntax.N.Group and len(value.parts) == 1 { value = value.parts[0] }
+		if home.layout.nested
+		{
+			transfer = !home.initialised and !self.recordHomes.hoisted[binding.identity]; home.initialised = true
+			self.recordValueStoreOwned(value,home.first,home.layout,transfer); ret
+		}
+		if value.kind == syntax.N.New
+		{
+			t = self.types.Type(value)
+			if t == nil or t.name != home.name or value.text != "" or len(value.parts) != 0
+			{ self.fail(n,"record constructor requires its analysed plain type without allocator or arguments"); ret }
+			// Stage all fields in source order before changing the destination.
+			// Reconstructing a value from its old fields must be simultaneous.
+			for member = value.more
+			{
+				if len(member.parts) != 2 { self.fail(n,"unsupported record initializer"); ret }
+				index = amd64RecordFieldIndex(home.info,member.parts[0].text)
+				if index < 0 { self.fail(n,"missing analysed record initializer field"); ret }
+				self.expression(member.parts[1]); self.coerceDouble(self.types.Type(member.parts[1]),home.info.fields[index].typ)
+				if home.info.fields[index].typ.kind == compiler.TK.Bool { self.normaliseBoolean(0) }
+				if !self.rawStage(n) { ret }
+			}
+			self.immediate(0,0); for index, _ = home.info.fields { self.home(amd64.MOVStore,home.first + index,0) }
+			for index = len(value.more) - 1; index >= 0; index -= 1
+			{
+				field = amd64RecordFieldIndex(home.info,value.more[index].parts[0].text)
+				self.rawPop(0); self.recordStore(home.first + field,home.info.fields[field].typ)
+			}
+			ret
+		}
+		source = self.recordHome(value)
+		if source == nil { self.recordValueStore(value,home.first,home.layout); ret }
+		if source.name != home.name { self.fail(n,"record copy requires a local value of the same plain type"); ret }
+		for index, field = home.info.fields { self.recordLoad(source.first + index); self.recordCopyStore(home.first + index,field.typ) }
+	}
+
+	fn recordAssignment(n:syntax.Node) bool
+	{
+		home, first, layout = self.recordView(n.parts[0])
+		if home != nil
+		{
+			if home.tree { self.storeRecordTree(n,home,first,layout); ret true }
+			if home.pointer != 0 { self.storeAddressedRecord(n,n.parts[1],home) }
+			else
+			{
+				transfer = (first != home.first or layout.name != home.layout.name) and self.ownedRecordFieldCall(n.parts[1]) != nil
+				self.recordValueStoreOwned(n.parts[1],first,layout,transfer)
+			}
+			ret true
+		}
+		slot, t = self.recordField(n.parts[0]); if slot == 0 { ret false }
+		self.expression(n.parts[1]); self.coerceDouble(self.types.Type(n.parts[1]),t); self.recordStore(slot,t); ret true
+	}
+
+	fn recordCompound(n:syntax.Node) bool
+	{
+		slot, t = self.recordField(n.parts[0]); if slot == 0 { ret false }
+		self.recordLoad(slot); if !self.pushTemporary(n) { ret true }
+		self.expression(n.parts[1]); self.rawPop(10); self.binaryValues(n,n.text,t,self.types.Type(n.parts[1]))
+		self.recordStore(slot,t); ret true
+	}
+}

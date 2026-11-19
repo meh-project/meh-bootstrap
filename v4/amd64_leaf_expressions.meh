@@ -1,0 +1,133 @@
+@mod mehc
+@inc compiler
+@inc amd64
+@inc floatbits
+@inc syntax
+
+extend class AMD64LeafCode
+{
+	fn expression(n:syntax.Node)
+	{
+		if self.error != "" { ret }
+		if n.line > 0 { self.line = n.line }
+		if self.interfaceCall(n,false) { ret }
+		if self.types.Callable(n)!=nil { self.functionCall(n,false); ret }
+		if n.boundEnum!="" { self.scalarEnum(n); ret }
+		if self.startupArgvExpression(n) { ret }
+		if self.heapGlobalRead(n) { ret }
+		if self.heapExpression(n) { ret }
+		if self.scalarConstant(n) { ret }
+		if n.kind == syntax.N.Call
+		{
+			if self.types.Conversion(n) { self.conversion(n) } else { self.directCall(n, false) }; ret
+		}
+		if n.boundGlobal != "" { self.globalMemory(amd64.MOVLoad, n); ret }
+		if n.kind == syntax.N.Member and self.types.plainRecords and len(n.parts) == 1 and self.recordTemporary(n.parts[0],n.text) { ret }
+		if n.kind == syntax.N.Member and self.recordHomes != nil
+		{
+			slot, _ = self.recordField(n)
+			if slot > 0 { self.recordLoad(slot); ret }
+		}
+		t = self.types.Type(n)
+		if !amd64LeafType(t) { self.fail(n, "expression requires a supported analysed scalar type"); ret }
+		if n.kind == syntax.N.IntLit { self.immediate(0, n.value); ret }
+		if n.kind == syntax.N.RuneLit { self.immediate(0,compiler.DecodeRuneLiteral(n.text)); ret }
+		if n.kind == syntax.N.FloatLit
+		{
+			bits, err = floatbits.Decimal64(n.text)
+			if err != nil { self.fail(n, err.str()); ret }
+			self.operationLiteral = true; self.immediate(0, int64(bits)); self.operationLiteral = false; ret
+		}
+		if n.kind == syntax.N.BoolLit { value = int64(0); if n.value != 0 { value = 1 }; self.immediate(0, value); ret }
+		if n.kind == syntax.N.Group { self.expression(n.parts[0]); ret }
+		if n.kind == syntax.N.Name and n.boundConstant == "" and n.boundGlobal == ""
+		{
+			self.home(amd64.MOVLoad, self.bindingSlot(n), 0); ret
+		}
+		if n.kind == syntax.N.Unary and (n.text == "-" or n.text == "~" or n.text == "!")
+		{
+			self.expression(n.parts[0])
+			if n.text == "-" and t.kind == compiler.TK.Float { self.immediate(10, -9223372036854775807 - 1); self.registers(amd64.XORReg, 0, 10) }
+			else if n.text == "-" { self.immediate(10, 0); self.registers(amd64.SUBReg, 10, 0); self.registers(amd64.MOVReg, 0, 10) }
+			else if n.text == "!" { self.scalarTest(n.parts[0]); self.boolean(4) }
+			else
+			{
+				i = new amd64.Instruction; i.opcode = amd64.XORImm; i.destination = amd64.GPR(0, 64); i.immediate = -1; i.immediateWidth = 8
+				self.instruction(i)
+			}
+			ret
+		}
+		if n.kind == syntax.N.Binary
+		{
+			if self.functionComparison(n) { ret }
+			if self.classComparison(n) { ret }
+			if self.valueComparison(n) { ret }
+			if self.types.plainRecords and (n.text == "==" or n.text == "!=") and self.recordComparison(n) { ret }
+			if n.text == "and" or n.text == "or"
+			{
+				if n.parts[0].kind == syntax.N.BoolLit
+				{
+					self.expression(n.parts[0])
+					if (n.text == "and" and n.parts[0].value == 0) or (n.text == "or" and n.parts[0].value != 0) { ret }
+					self.expression(n.parts[1]); ret
+				}
+				self.expression(n.parts[0]); done = self.label(); self.registers(amd64.TESTReg, 0, 0)
+				condition = int64(4); if n.text == "or" { condition = 5 }
+				self.branch(amd64.Jcc, condition, done); self.expression(n.parts[1]); self.mark(done); ret
+			}
+			self.binary(n); ret
+		}
+		self.fail(n, "unsupported expression '" + n.text + "' in scalar object output")
+	}
+
+	fn binary(n:syntax.Node)
+	{
+		left = self.types.Type(n.parts[0]); right = self.types.Type(n.parts[1])
+		self.expression(n.parts[0]); if !self.pushRawExpressionTemporary(n,n.parts[0],left) { ret }
+		self.expression(n.parts[1]); self.stack(amd64.POP, 10); self.depth -= 1
+		self.binaryValues(n, n.text, left, right)
+	}
+
+	// Consumes the left value in R10 and right value in RAX.
+	fn binaryValues(n:syntax.Node, operator:string, left:compiler.SType, right:compiler.SType)
+	{
+		if self.pointerIdentityType(left) or self.pointerIdentityType(right)
+		{
+			if operator != "==" and operator != "!=" { self.fail(n,"class pointers support equality comparisons only"); ret }
+			self.registers(amd64.CMPReg,10,0); self.boolean(amd64LeafComparison(operator,true)); ret
+		}
+		op = int64(0)
+		if operator == "+" { op = amd64.ADDReg }; if operator == "-" { op = amd64.SUBReg }
+		if operator == "&" { op = amd64.ANDReg }; if operator == "|" { op = amd64.ORReg }; if operator == "^" { op = amd64.XORReg }
+		if !amd64LeafType(left) or !amd64LeafType(right) { self.fail(n, "unsupported binary operand type"); ret }
+		if left.kind == compiler.TK.Float or right.kind == compiler.TK.Float { self.floatBinary(n, operator, left, right); ret }
+		if operator == "*" or operator == "/" or operator == "%" { self.integerProductValues(n, operator, left, right); ret }
+		condition = amd64LeafComparison(operator, left.kind == compiler.TK.UInt or right.kind == compiler.TK.UInt)
+		shift = operator == "<<" or operator == ">>"
+		if op == 0 and condition < 0 and !shift { self.fail(n, "unsupported binary operator '" + operator + "'"); ret }
+		if condition >= 0 { self.registers(amd64.CMPReg, 10, 0); self.boolean(condition); ret }
+		if shift
+		{
+			self.registers(amd64.MOVReg, 1, 0); self.registers(amd64.MOVReg, 0, 10)
+			i = new amd64.Instruction; i.opcode = amd64.SHLCL
+			if operator == ">>" { i.opcode = amd64.SARCL; if left.kind == compiler.TK.UInt { i.opcode = amd64.SHRCL } }
+			i.destination = amd64.GPR(0, 64); i.source = amd64.GPR(1, 8); self.instruction(i)
+			count, known = amd64LiteralShiftCount(n.parts[1]); shiftOperation = self.operations[len(self.operations) - 1]; shiftOperation.shiftKnown = known; shiftOperation.shiftCount = count; ret
+		}
+		self.registers(op, 10, 0); self.registers(amd64.MOVReg, 0, 10)
+	}
+}
+
+// Retain signed literal provenance without changing legacy evaluation or flags.
+// Arithmetic in the original expression is still emitted and frame-validated.
+fn amd64LiteralShiftCount(n:syntax.Node) int64, bool
+{
+	if n.kind == syntax.N.IntLit { ret n.value, true }
+	if n.kind == syntax.N.Group and len(n.parts) == 1 { ret amd64LiteralShiftCount(n.parts[0]) }
+	if n.kind == syntax.N.Unary and len(n.parts) == 1 and (n.text == "-" or n.text == "~")
+	{
+		value, known = amd64LiteralShiftCount(n.parts[0]); if !known { ret 0, false }
+		if n.text == "-" { ret int64(uint64(0) - uint64(value)), true }; ret ~value, true
+	}
+	ret 0, false
+}

@@ -1,0 +1,37 @@
+@inc os
+@mod mehc
+@inc script
+@inc runtime
+
+// cmdScript executes a trusted Meh script through the stage-2 interpreter.
+// It is intentionally independent of the build driver's nested-project
+// callback: embedded callers must supply their own build integration rather
+// than unexpectedly starting a compiler process.
+fn cmdScript(path:string, stdlib:string, arguments:[]string) int64
+{
+	if len(stdlib) == 0
+	{
+		stdlib = stdlibOrDiePath(stdlib)
+	}
+	oldDir, hadDir = os.Getenv("MEHK_DIR")
+	setErr = os.Setenv("MEHK_DIR", os.Dir(path))
+	if setErr != nil
+	{
+		diagnosticMessage("error: " + setErr.str())
+		ret 1
+	}
+	out, err, status = script.RunExPolicy(path, stdlib, hostTriple(), fn (_:string, _:string, _:string) int64
+	{
+		ret -1
+	}, arguments, runtime.PrintDestinationAnsi(1))
+	if hadDir { os.Setenv("MEHK_DIR", oldDir) } else { os.Unsetenv("MEHK_DIR") }
+	if len(out) > 0 { runtime.PrintLiteral(1, out) }
+	if len(err) > 0
+	{
+		diagnosticMessage(err)
+		ret 1
+	}
+	status = status % 256
+	if status < 0 { status += 256 }
+	ret status
+}

@@ -1,0 +1,307 @@
+@mod mehc
+@inc compiler
+@inc strings
+@inc amd64obj
+@inc syntax
+
+class AMD64ScalarCallEdge
+{
+	target:string
+	targets:[]string
+	inlined:bool
+	stackBytes:int64
+	source:string
+	line:int64
+}
+
+class AMD64ScalarFunction
+{
+	key:string
+	symbol:string
+	directReference:amd64obj.Expression
+	provider:string
+	wrappedKey:string
+	runtimeFrameKey:string
+	rawOperandRoots:bool
+	rawPointerHomes:[]int64
+	borrowedClassHomes:[]int64
+	recordPointerHomes:[]int64
+	recordFrameValues:bool
+	rawPointerFlags:[]int64
+	rawExpressionFlags:[]int64
+	rawRoles:AMD64RawCallRoles
+	rawReturnRole:int64
+	rawRootBody:int64
+	rawRootHomes:int64
+	rawRootMaintenance:bool
+	runtimeContractLeaf:bool
+	heapType:compiler.SType
+	node:syntax.Node
+	sig:compiler.FnSig
+	exported:bool
+	callableEntry:bool
+	rawCallbackTarget:string
+	weak:bool
+	emitted:bool
+	registersOptimised:bool
+	operations:[]AMD64Operation
+	rawSymbols:[]string
+	constantData:[]amd64obj.Item
+	homeTypes:[]compiler.SType
+	homeIdentities:[]int64
+	prologueEnd:int64
+	prologueFrameEnd:int64
+	frameParameters:[]int64
+	extraParameterHomes:uint64
+	calls:[]AMD64ScalarCallEdge
+	stackBytes:int64
+	requiredStack:int64
+	status:int64
+	rootCallTemps:map[int64][]int64
+	rootCallTempFlags:map[int64][]int64
+	returnDepths:map[int64]int64
+	indirectTargetSlot:int64
+	indirectReceiverSlot:int64
+	indirectCallKey:string
+	checkedIndirect:bool
+
+	// Instructions referring to the same function share its immutable expression.
+	fn reference(symbol:string) amd64obj.Expression
+	{
+		e = self.directReference
+		if e == nil or e.symbol != symbol
+		{
+			e = new amd64obj.Expression(symbol, 0); self.directReference = e
+		}
+		ret e
+	}
+
+	fn init() { self.calls = new([]AMD64ScalarCallEdge); self.rootCallTemps=new(map[int64][]int64); self.rootCallTempFlags=new(map[int64][]int64); self.returnDepths=new(map[int64]int64) }
+}
+
+fn amd64ParameterHome(f:AMD64ScalarFunction,slot:int64) bool
+{
+	ret slot<=len(f.sig.params) or (slot<64 and (f.extraParameterHomes&(uint64(1)<<slot))!=0)
+}
+
+// AMD64ScalarModule retains only exports and bodies reached while lowering.
+// Call-edge costs include staged arguments, padding and the return address.
+class AMD64ScalarModule
+{
+	analyser:compiler.Analyzer
+	functions:map[string]AMD64ScalarFunction
+	methodSignatures:map[string]compiler.FnSig
+	order:[]AMD64ScalarFunction
+	globals:map[string]compiler.SType
+	globalConstantFolder:compiler.IrGen
+	globalInitialiser:AMD64ScalarFunction
+	entrySymbols:[]string
+	stringLiterals:map[string]string
+	stringObjects:[]amd64obj.Item
+	stringBytes:[]amd64obj.Item
+	functionTables:map[string]string
+	functionTargets:map[string][]string
+	functionCalls:[]AMD64FunctionCallSite
+	functionRoots:[]string
+	freestanding:bool
+	processFrames:bool
+	scalarImports:bool
+	minimalRuntime:bool
+	hostedRuntime:bool
+	runtimeProvider:bool
+	scalarStackChecks:bool
+	rootedStackChecks:bool
+	ownedStackChecks:bool
+	rawStackChecks:bool
+	rawOwnedCallbacks:bool
+	bootstrapCallbacks:bool
+	callableFrames:bool
+	checkedCallableABI:bool
+	contextSwitchCalls:bool
+	coroutineCalls:bool
+	cancellationFrames:bool
+	rawRecursiveModule:bool
+	ownedStackRejection:string
+	recursiveCalls:bool
+	basicRuntime:bool
+	apple:bool
+	error:string
+	parameterAddressCache:map[uint64][]bool
+	buildMetadataTarget:string
+	sourceVersion:string
+	interfaceTables:map[string]string
+	interfaceIdentity:compiler.AbiIdentity
+	conformanceIds:map[string]string
+	conformanceReady:bool
+	rawCallRoles:map[uint64]AMD64RawCallRoles
+	rawRoleOrder:[]AMD64RawCallRoles
+
+	fn managedRuntime() bool { ret self.minimalRuntime or self.hostedRuntime }
+
+	fn init(a:compiler.Analyzer, apple:bool)
+	{
+		self.analyser = a; self.apple = apple; self.globals = new(map[string]compiler.SType)
+		self.functions = new(map[string]AMD64ScalarFunction); self.order = new([]AMD64ScalarFunction)
+		self.methodSignatures=new(map[string]compiler.FnSig)
+		self.stringLiterals=new(map[string]string)
+		self.functionTables=new(map[string]string); self.functionTargets=new(map[string][]string)
+		self.interfaceTables=new(map[string]string); self.interfaceIdentity=new compiler.AbiIdentity
+		self.parameterAddressCache = new(map[uint64][]bool)
+		self.rawCallRoles=new(map[uint64]AMD64RawCallRoles); self.rawRoleOrder=new([]AMD64RawCallRoles)
+	}
+
+	// Keep the analyser's resolved identity and node address while presenting
+	// declared module calls to the existing private-call ownership lowering.
+	fn normaliseModuleCalls(n:syntax.Node)
+	{
+		if n.kind==syntax.N.Lambda
+		{
+			// The analysed invoke method owns the body. At the construction
+			// site only captured outer bindings belong to the enclosing frame.
+			n.parts=self.analyser.scalarExpressionTypes.closureCaptures[amd64RecordAddressKey(n)]
+			n.extra=nil; n.more=nil; n.tail=nil
+		}
+		for child=n.parts { self.normaliseModuleCalls(child) }
+		for child=n.extra { self.normaliseModuleCalls(child) }
+		for child=n.more { self.normaliseModuleCalls(child) }
+		for child=n.tail { self.normaliseModuleCalls(child) }
+		if n.kind!=syntax.N.MemberCall { ret }
+		target=self.analyser.scalarExpressionTypes.CallTarget(n); if target=="" { ret }
+		arguments=n.extra
+		if self.analyser.scalarExpressionTypes.MethodCall(n)
+		{ arguments=[n.parts[0]]; for argument=n.extra { append(arguments,argument) } }
+		n.kind=syntax.N.Call; n.text=target; n.parts=arguments; n.extra=new([]syntax.Node)
+	}
+
+	fn function(name:string) AMD64ScalarFunction
+	{
+		a = self.analyser; sig = a.functions[name]; node = a.functionNodes[name]
+		if sig == nil or node == nil or sig.isExtern or sig.rawMehABI or sig.abiSymbol != "" { ret nil }
+		owner = sig.module; primary = a.moduleName
+		if owner == "" { owner = "main" }; if primary == "" { primary = "main" }
+		if owner != primary and !self.processFrames and !self.scalarImports { ret nil }
+		base = name
+		if strings.HasPrefix(base, owner + ".") { base = strings.Substring(base, len(owner) + 1, len(base) - len(owner) - 1) }
+		key = owner + "." + base
+		known = self.functions[key]; if known != nil { ret known }
+		if self.processFrames or self.managedRuntime() or self.scalarImports { self.normaliseModuleCalls(node) }
+		f = new AMD64ScalarFunction; f.key = key; f.symbol = "meh.private." + key; f.node = node; f.sig = sig
+		self.functions[key] = f; append(self.order, f)
+		self.includeContextResumeProvider(f)
+		arity,_=compiler.RuntimeFrameEntrySignature(key)
+		if self.runtimeByteSliceEntry(f) { arity=3 }
+		if self.hostedRuntime and owner=="runtime" and arity!=0 and compiler.RuntimePolicySource(node.source,a.runtimeSourcePath)
+		{
+			body=new AMD64ScalarFunction; body.key=key+".$body"; body.symbol="meh.private."+body.key
+			body.node=node; body.sig=sig; body.runtimeFrameKey=key
+			f.provider="runtimeEntry"; f.wrappedKey=body.key
+			self.functions[body.key]=body; append(self.order,body)
+		}
+		self.prepareRawCallbackFunction(f)
+		ret f
+	}
+
+	// ABI names stay independent of object spelling until a label or
+	// relocation is emitted. Policy checks use the source ABI spelling.
+	fn linkSymbol(name:string) string
+	{
+		if self.apple { ret "_" + name }; ret name
+	}
+
+	fn abiSymbol(name:string) string
+	{
+		if self.apple and strings.HasPrefix(name,"_") { ret name[1:] }; ret name
+	}
+
+	fn symbol(f:AMD64ScalarFunction) string { ret self.linkSymbol(f.symbol) }
+
+	fn fail(edge:AMD64ScalarCallEdge, message:string)
+	{
+		if self.error == "" { self.error = edge.source + ":" + edge.line.str() + ":1: error: amd64-native: " + message }
+	}
+
+	fn stackEdgeCost(edge:AMD64ScalarCallEdge, target:AMD64ScalarFunction, depth:int64) int64
+	{
+		if target.status == 1
+		{
+			if !self.scalarStackChecks and !self.rootedStackChecks and !self.ownedStackChecks and !self.rawStackChecks
+			{
+				message="recursive calls require runtime stack growth"
+				if self.ownedStackRejection!="" { message+=" ("+self.ownedStackRejection+")" }
+				self.fail(edge,message); ret 0
+			}
+			self.recursiveCalls=true; ret 0
+		}
+		if !self.processFrames and depth >= 16 { self.fail(edge, "generated call chain exceeds the scalar stack bound"); ret 0 }
+		cost = edge.stackBytes + self.stackCost(target, depth + 1)
+		if self.error != "" { ret 0 }
+		if !self.processFrames and cost > 248 { self.fail(edge, "generated call chain exceeds the scalar stack bound"); ret 0 }
+		ret cost
+	}
+
+	fn stackCost(f:AMD64ScalarFunction, depth:int64) int64
+	{
+		if f.status == 2 { ret f.requiredStack }
+		f.status = 1; peak = f.stackBytes
+		for edge = f.calls
+		{
+			if edge.targets == nil
+			{
+				cost = self.stackEdgeCost(edge, self.functions[edge.target], depth)
+				if self.error != "" { ret 0 }
+				if cost > peak { peak = cost }
+			}
+			else
+			{
+				for target = edge.targets
+				{
+					cost = self.stackEdgeCost(edge, self.functions[target], depth)
+					if self.error != "" { ret 0 }
+					if cost > peak { peak = cost }
+				}
+			}
+		}
+		f.requiredStack = peak; f.status = 2; ret peak
+	}
+
+	fn markEmitted(f:AMD64ScalarFunction)
+	{
+		if f.emitted { ret }; f.emitted = true
+		for edge = f.calls
+		{
+			if edge.inlined { continue }
+			if edge.targets == nil { self.markEmitted(self.functions[edge.target]) }
+			else { for target = edge.targets { self.markEmitted(self.functions[target]) } }
+		}
+	}
+
+	fn validateStack() bool
+	{
+		if !self.validateCallableEntries() { ret false }
+		self.scalarStackChecks=self.hostedRuntime and self.scalarRecursiveFrames()
+		self.rootedStackChecks=self.hostedRuntime and !self.scalarStackChecks and self.borrowedRecursiveFrames()
+		self.ownedStackChecks=self.hostedRuntime and !self.scalarStackChecks and !self.rootedStackChecks and self.ownedRecursiveFrames()
+		self.rawStackChecks=self.hostedRuntime and !self.scalarStackChecks and !self.rootedStackChecks and !self.ownedStackChecks and self.rawRecursiveFrames()
+		self.rawOwnedCallbacks=self.hostedRuntime and !self.scalarStackChecks and !self.rootedStackChecks and !self.ownedStackChecks and !self.rawStackChecks and self.mixedRecursiveFrames()
+		if self.rawOwnedCallbacks { self.rawStackChecks=true }
+		if self.callableFrames and (self.scalarStackChecks or self.rootedStackChecks or self.ownedStackChecks or self.rawStackChecks) { self.recursiveCalls=true }
+		if self.contextSwitchCalls and !self.rawStackChecks
+		{
+			self.error="error: amd64-native: coroutine switching requires supported frame contracts"
+			if self.ownedStackRejection!="" { self.error+=" ("+self.ownedStackRejection+")" }; ret false
+		}
+		if self.bootstrapCallbacks and !self.scalarStackChecks and !self.rootedStackChecks and !self.ownedStackChecks and !self.rawStackChecks
+		{
+			self.error="error: amd64-native: stack preparation requires supported frame roots"
+			if self.ownedStackRejection!="" { self.error+=" ("+self.ownedStackRejection+")" }; ret false
+		}
+		if self.runtimeProvider and self.checkedCallableABI and self.callableFrames and
+			!self.scalarStackChecks and !self.rootedStackChecks and !self.ownedStackChecks and !self.rawStackChecks
+		{
+			self.error="error: amd64-native: checked runtime callbacks require supported frame contracts"
+			if self.ownedStackRejection!="" { self.error+=" ("+self.ownedStackRejection+")" }; ret false
+		}
+		for f = self.order { self.stackCost(f, 0); if self.error != "" { ret false } }
+		ret true
+	}
+}

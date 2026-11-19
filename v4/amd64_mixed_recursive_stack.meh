@@ -1,0 +1,67 @@
+@mod mehc
+@inc amd64
+
+extend class AMD64ScalarModule
+{
+	// Heap handles retain the established owned-frame contract. Movable raw
+	// addresses additionally require registration before the entry growth check.
+	// Large entries stage arguments before reserving their ordinary frame.
+	// Record addresses have precise homes; indirect calls and unbounded entry
+	// records still require their separate contracts.
+	fn mixedRecursiveFrames() bool
+	{
+		if !self.rawRecursiveModule { ret false }
+		for symbol=self.entrySymbols
+		{
+			if self.ownedCallbackProvider(symbol) { continue }
+			if self.generatedStackCallback(symbol) { continue }
+			if symbol!="mehfn.coroRootsPush" and symbol!="mehfn.coroRootsPop" and symbol!="mehfn.coroRootsResume"
+			{ ret self.rejectOwnedFrame("unsupported callback "+symbol) }
+		}
+		for name,t=self.globals { if !self.ownedRecursiveType(t) or self.recursiveCallableIngress(t,new(map[string]bool)) { ret self.rejectOwnedFrame("unsupported global "+name) } }
+		owned=self.hasRecordFrames(); rooted=false
+		margin=2*stackCheckMargin; if self.bootstrapCallbacks { margin+=stackCheckMargin }
+		for f=self.order
+		{
+			if !self.recursiveClosedBoundary(f) { ret self.rejectOwnedFrame(f.key+": open callable frame boundary") }
+			// These bounded wrappers already register incoming addresses and
+			// check their bodies. Ownership belongs to the checked body frame.
+			if f.provider=="runtimeEntry"
+			{
+				if f.stackBytes>stackCheckMargin-48 { ret self.rejectOwnedFrame(f.key+": mixed runtime entry exceeds bounded entry margin") }
+				continue
+			}
+			if f.stackBytes>2147483647-margin-16 { ret self.rejectOwnedFrame(f.key+": mixed frame exceeds stack-check encoding") }
+			if f.stackBytes>stackCheckMargin-48
+			{
+				if f.provider!="" or f.rawRootMaintenance { ret self.rejectOwnedFrame(f.key+": mixed provider exceeds bounded entry margin") }
+				if 8*self.rawEntryWords(f)>stackCheckMargin-48 { ret self.rejectOwnedFrame(f.key+": mixed entry roots exceed bounded entry margin") }
+			}
+			if f.provider!="" and f.provider!="heapFree" and f.provider!="listElementRelease" and f.provider!="anyPayloadRelease" and f.provider!="mapElementRelease" and f.provider!="coroutineEntry" and !self.recursiveValueExport(f)
+			{ ret self.rejectOwnedFrame(f.key+": unsupported mixed provider "+f.provider) }
+			if f.provider!="" { owned=true }
+			else
+			{
+				if !self.rawRecursiveNode(f.node,f) { ret self.rejectOwnedFrame(f.key+": unsupported mixed address/callback expression") }
+				for index,t=f.sig.params
+				{
+					if !self.recursiveParameterType(t) and !self.heapLifecycleReceiver(f,index) { ret self.rejectOwnedFrame(f.key+": unsupported mixed parameter "+index.str()+" ("+t.name+" "+t.ownership+" kind="+t.kind.str()+")") }
+					if !amd64LeafType(t) { owned=true }
+				}
+				for t=f.sig.results
+				{ if !self.recursiveValueType(t) { ret self.rejectOwnedFrame(f.key+": unsupported mixed result") }; if !amd64LeafType(t) { owned=true } }
+				for index,t=f.homeTypes
+				{
+					if index==0 { continue }
+					parameter=index<=len(f.sig.params) and self.recursiveParameterType(t)
+					if !self.ownedRecursiveType(t) and !parameter and !(index==1 and self.heapLifecycleReceiver(f,0)) { ret self.rejectOwnedFrame(f.key+": unsupported mixed local") }
+					if !amd64LeafType(t) { owned=true }
+				}
+			}
+			for op=f.operations
+			{ i=op.instruction; if i!=nil and i.opcode==amd64.CALLReg and !self.recursiveIndirectCall(op) { ret self.rejectOwnedFrame(f.key+": indirect mixed callback") } }
+			if f.rawRootBody!=0 { rooted=true }
+		}
+		ret owned and (rooted or self.callableFrames or self.collectionFrameCalls())
+	}
+}

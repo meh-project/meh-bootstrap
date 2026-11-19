@@ -1,0 +1,199 @@
+@mod macho
+@inc sort
+
+const RelocUnsigned:int64 = 0
+const RelocSubtractor:int64 = 1
+const RelocBranch26:int64 = 2
+const RelocPage21:int64 = 3
+const RelocPageOff12:int64 = 4
+const RelocGOTPage21:int64 = 5
+const RelocGOTPageOff12:int64 = 6
+const RelocPointerToGOT:int64 = 7
+const RelocTLVPPage21:int64 = 8
+const RelocTLVPPageOff12:int64 = 9
+const RelocAddend:int64 = 10
+
+// Relocation retains an architecture-specific relocation field; use Reloc
+// constants for ARM64 and AMD64Reloc constants for amd64. Offset is section-relative;
+// length is log2(bytes). External targets index Object.symbols from zero before
+// symbol-table grouping; local targets are one-based section ordinals (or zero
+// for absolute). ADDEND instead uses target as a signed 24-bit byte addend.
+// Section contents already contain any in-place data addends.
+class Relocation
+{
+	offset:int64
+	kind:int64
+	length:int64
+	pcRelative:bool
+	external:bool
+	target:int64
+}
+
+fn validateRelocation(o:Object, s:Section, r:Relocation) error
+{
+	if r == nil { ret machoError("nil relocation") }
+	if r.kind < RelocUnsigned or r.kind > RelocAddend or r.length < 2 or r.length > 3 { ret machoError("unsupported ARM64 relocation type or length") }
+	if zeroFill(s) or r.offset < 0 or r.offset > 0x7fffffff or r.offset > len(s.data) or (int64(1) << r.length) > len(s.data) - r.offset
+	{
+		ret machoError("relocation outside file-backed section")
+	}
+	if r.kind == RelocAddend
+	{
+		if r.external or r.pcRelative or r.length != 2 or r.target < -8388608 or r.target > 8388607 { ret machoError("invalid ADDEND relocation fields") }
+		ret nil
+	}
+	if r.external
+	{
+		if r.target < 0 or r.target >= len(o.symbols) or r.target > 0xffffff { ret machoError("relocation symbol index out of range") }
+	}
+	else if r.kind != RelocUnsigned or r.target < 0 or r.target > len(o.sections) { ret machoError("invalid local relocation target") }
+	if r.kind == RelocUnsigned or r.kind == RelocSubtractor
+	{
+		if r.pcRelative { ret machoError("pointer/subtractor relocation cannot be PC-relative") }
+		ret nil
+	}
+	if r.kind == RelocPointerToGOT
+	{
+		if r.pcRelative and r.length == 2 { ret nil }
+		ret machoError("invalid pointer-to-GOT relocation shape")
+	}
+	page = r.kind == RelocPage21 or r.kind == RelocGOTPage21 or r.kind == RelocTLVPPage21
+	if r.length != 2 or r.pcRelative != (page or r.kind == RelocBranch26) { ret machoError("invalid instruction relocation shape") }
+	if r.offset % 4 != 0 { ret machoError("unaligned instruction relocation") }
+	ret validateRelocationInstruction(s, r)
+}
+
+// The precheck has no diagnostic side effects. Non-descending groups still
+// take the original planner, including its duplicate-error precedence.
+fn descendingRelocationGroups(s:Section) bool
+{
+	previous = int64(0)
+	for index = 0; index < len(s.relocations); index += 1
+	{
+		r = s.relocations[index]
+		if r == nil or (index > 0 and r.offset >= previous) { ret false }
+		previous = r.offset
+		if r.kind == RelocSubtractor or r.kind == RelocAddend { index += 1 }
+	}
+	ret true
+}
+
+fn relocationGroupLast(o:Object, s:Section, index:int64) int64, error
+{
+	r = s.relocations[index]
+	err = validateRelocation(o, s, r); if err != nil { ret 0, err }
+	if r.kind != RelocSubtractor and r.kind != RelocAddend { ret index, nil }
+	if index + 1 >= len(s.relocations) { ret 0, machoError("unpaired relocation") }
+	next = s.relocations[index + 1]
+	err = validateRelocation(o, s, next); if err != nil { ret 0, err }
+	if next.offset != r.offset or next.length != r.length { ret 0, machoError("relocation pair fields disagree") }
+	if r.kind == RelocSubtractor and next.kind != RelocUnsigned { ret 0, machoError("SUBTRACTOR must precede UNSIGNED") }
+	if r.kind == RelocAddend and next.kind != RelocBranch26 and next.kind != RelocPage21 and next.kind != RelocPageOff12 { ret 0, machoError("ADDEND must precede branch/page relocation") }
+	ret index + 1, nil
+}
+
+fn validateDescendingRelocations(o:Object, s:Section) error
+{
+	previous = int64(-1); overlap = false
+	for index = 0; index < len(s.relocations); index += 1
+	{
+		last, err = relocationGroupLast(o, s, index); if err != nil { ret err }
+		r = s.relocations[index]
+		if previous >= 0 and r.offset + (int64(1) << r.length) > previous { overlap = true }
+		previous = r.offset; index = last
+	}
+	// The original planner validates all groups before checking partial overlaps.
+	if overlap { ret machoError("overlapping relocation fields") }
+	ret nil
+}
+
+fn validateRelocations(o:Object, s:Section) error
+{
+	if len(s.relocations) > MaxObjectBytes / 8 { ret machoError("relocation count exceeds limit") }
+	if descendingRelocationGroups(s) { ret validateDescendingRelocations(o, s) }
+	_, err = planUnorderedRelocations(o, s); ret err
+}
+
+fn planRelocations(o:Object, s:Section) []Relocation, error
+{
+	if len(s.relocations) > MaxObjectBytes / 8 { ret nil, machoError("relocation count exceeds limit") }
+	if descendingRelocationGroups(s)
+	{
+		err = validateDescendingRelocations(o, s); if err != nil { ret nil, err }
+		// Preserve independent slice ownership even when the order is unchanged.
+		ordered = new([]Relocation); for r = s.relocations { append(ordered, r) }
+		ret ordered, nil
+	}
+	ret planUnorderedRelocations(o, s)
+}
+
+fn planUnorderedRelocations(o:Object, s:Section) []Relocation, error
+{
+	addresses = new([]int64)
+	groups = new(map[int64]int64)
+	for index = 0; index < len(s.relocations); index += 1
+	{
+		r = s.relocations[index]
+		firstIndex = index
+		last, err = relocationGroupLast(o, s, index); if err != nil { ret nil, err }; index = last
+		_, duplicate = groups[r.offset]
+		if duplicate { ret nil, machoError("overlapping relocation fields") }
+		groups[r.offset] = firstIndex
+		append(addresses, r.offset)
+	}
+	// Sort numeric addresses and emit whole groups in descending order, so
+	// pairs stay adjacent. Inputs are never sorted in place.
+	sort.RadixSort(addresses)
+	ordered = new([]Relocation)
+	previous = int64(-1)
+	for index = len(addresses) - 1; index >= 0; index -= 1
+	{
+		firstIndex = groups[addresses[index]]
+		r = s.relocations[firstIndex]
+		if previous >= 0 and r.offset + (int64(1) << r.length) > previous { ret nil, machoError("overlapping relocation fields") }
+		previous = r.offset
+		append(ordered, r)
+		if r.kind == RelocSubtractor or r.kind == RelocAddend { append(ordered, s.relocations[firstIndex + 1]) }
+	}
+	ret ordered, nil
+}
+
+// Keep ARM64's validated descending fast path independent of AMD64 relocation
+// kind numbers: AMD64 SIGNED is 1, while its SUBTRACTOR is 5.
+fn validateRelocationsForArchitecture(o:Object, s:Section, amd64:bool) error
+{
+	if !amd64 { ret validateRelocations(o, s) }
+	_, err = planRelocationsForArchitecture(o, s, true); ret err
+}
+
+fn planRelocationsForArchitecture(o:Object, s:Section, amd64:bool) []Relocation, error
+{
+	if !amd64 { ret planRelocations(o, s) }
+	if len(s.relocations) > MaxObjectBytes / 8 { ret nil, machoError("relocation count exceeds limit") }
+	addresses = new([]int64); groups = new(map[int64]int64)
+	for index = 0; index < len(s.relocations); index += 1
+	{
+		r = s.relocations[index]; firstIndex = index
+		err = validateAMD64Relocation(o, s, r); if err != nil { ret nil, err }
+		if r.kind == AMD64RelocSubtractor
+		{
+			if index + 1 >= len(s.relocations) { ret nil, machoError("unpaired relocation") }
+			next = s.relocations[index + 1]
+			err = validateAMD64Relocation(o, s, next); if err != nil { ret nil, err }
+			if next.offset != r.offset or next.length != r.length { ret nil, machoError("relocation pair fields disagree") }
+			if next.kind != AMD64RelocUnsigned { ret nil, machoError("SUBTRACTOR must precede UNSIGNED") }
+			index += 1
+		}
+		_, duplicate = groups[r.offset]; if duplicate { ret nil, machoError("overlapping relocation fields") }
+		groups[r.offset] = firstIndex; append(addresses, r.offset)
+	}
+	sort.RadixSort(addresses); ordered = new([]Relocation); previous = int64(-1)
+	for index = len(addresses) - 1; index >= 0; index -= 1
+	{
+		firstIndex = groups[addresses[index]]; r = s.relocations[firstIndex]
+		if previous >= 0 and r.offset + (int64(1) << r.length) > previous { ret nil, machoError("overlapping relocation fields") }
+		previous = r.offset; append(ordered, r)
+		if r.kind == AMD64RelocSubtractor { append(ordered, s.relocations[firstIndex + 1]) }
+	}
+	ret ordered, nil
+}

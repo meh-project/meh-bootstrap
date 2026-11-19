@@ -32,7 +32,18 @@ Module manifests absent from the original v2/v3 trees are added as frozen
 byte-for-byte identical to the source commits. `FROZEN.sha256` records all
 snapshot files, including platform assets and rebased v0 build glue.
 
+## v4
+
+Source: compiler tag `v0.78.0`, commit `a18b8ff92da58999c655a4803437daf30d61d7b3`.
+
+v4 preserves the compiler and its 47 transitive standard-library modules,
+including native toolchain and platform assets. Added manifests identify the
+frozen stdlib release. V3 builds v4 on Darwin ARM64 using embedded runtime and
+stdlib, with the existing v3 sources and build flags. A standalone Darwin
+ARM64 rebuild through v4 passed all seven bootstrap checks.
+
 ## Extraction attempts
+
 
 - An explicit `MEH_BACKEND=native` was rejected by v1 before v2 compiled.
   Native selection uses an empty command-scoped value; only v3 receives `llvm`.
@@ -48,7 +59,8 @@ snapshot files, including platform assets and rebased v0 build glue.
 | v0/v1 | `c617e84fc29077fcefc49be342b75f7893eb1343` plus the recorded bootstrap fixes | C++/LLVM, then v0 |
 | v2 | compiler `v0.74.0`, `7b7922334460e0f4de9baa688cde4ff88944aff5` | v1, host default (native on Darwin/arm64) |
 | v3 | compiler `v0.74.2`, `9c5010c38c2cd437b7e56042f1c56b07ed134e75` | v2, LLVM |
-| Current compiler | compiler extraction commit `8d1a05f2` | v3, native on Darwin/arm64 |
+| v4 | compiler `v0.78.0` | v3, host default (native on Darwin/arm64) |
+| Current compiler | live compiler checkout | v4, host default |
 
 Every self-hosted generation after v1 uses `--static-runtime --static-stdlib`.
 v3 additionally requires command-scoped `MEH_BACKEND=llvm`, `--profile-symbols`,
