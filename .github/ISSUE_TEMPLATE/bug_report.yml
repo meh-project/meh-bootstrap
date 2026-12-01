@@ -1,0 +1,28 @@
+name: Bootstrap Issue
+description: Report a build or bootstrap failure with the frozen bootstrap compiler
+title: "[Bootstrap]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is frozen. Issues are welcome, though pull requests are handled directly by the maintainer rather than accepted externally.
+  - type: textarea
+    id: description
+    attributes:
+      label: What failed?
+      description: Describe the bootstrap step and what went wrong.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS, architecture, and host toolchain
+      placeholder: "macOS arm64 / Linux x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Build output
+      render: shell
