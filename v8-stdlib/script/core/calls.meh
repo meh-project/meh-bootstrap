@@ -1,0 +1,634 @@
+@mod scriptcore
+@inc syntax
+@inc check
+@inc strings
+@inc runtime
+
+extend class Engine
+{
+	fn call(n:syntax.Node) Value
+	{
+		local, localCall = self.frameValue(n.text)
+		if n.text == "append" and len(n.parts) == 2
+		{
+			if !(localCall and local.kind == "function")
+			{
+				ret self.appendExpression(n.parts[0], n.parts[1], n)
+			}
+		}
+		args = self.exprs(n.parts)
+		if localCall and local.kind == "function"
+		{
+			_, interpreted = self.analyser.functionNodes[local.functionName]
+			if local.functionName == "" or interpreted
+			{
+				ret self.invokeValue(local, args, n.parts, n)
+			}
+		}
+		if n.text == "len" and len(args) == 1
+		{
+			if args[0].kind == "nil"
+			{
+				ret self.intValue(0)
+			}
+			if args[0].kind == "string"
+			{
+				ret self.intValue(len(args[0].text))
+			}
+			if args[0].kind == "bytes"
+			{
+				ret self.intValue(len(args[0].text))
+			}
+			if args[0].kind == "list"
+			{
+				ret self.intValue(len(args[0].list))
+			}
+			if args[0].kind == "map" or args[0].kind == "set"
+			{
+				ret self.intValue(len(args[0].keys))
+			}
+		}
+		if n.text == "delete" and len(args) == 2
+		{
+			if args[0].kind == "map" or args[0].kind == "set"
+			{
+				self.mapDelete(args[0], args[1])
+				ret new Value
+			}
+			if args[0].kind == "nil" and n.text2 == "set-receiver"
+			{
+				ret new Value
+			}
+		}
+		if n.text == "bytes" and len(args) == 1 and args[0].kind == "int"
+		{
+			v = new Value
+			v.kind = "bytes"
+			v.text = str(bytes(args[0].integer))
+			ret v
+		}
+		if n.text == "strbytes" and len(args) == 1 and args[0].kind == "string"
+		{
+			v = new Value
+			v.kind = "bytes"
+			v.text = args[0].text
+			ret v
+		}
+		if n.text == "str" and len(args) >= 1 and args[0].kind == "bytes"
+		{
+			if len(args) == 3
+			{
+				ret self.stringValue(strings.Substring(args[0].text, args[1].integer, args[2].integer))
+			}
+			ret self.stringValue(args[0].text)
+		}
+		conversion = check.NumericConversionType(n.text)
+		if conversion.kind != check.TK.Invalid and len(args) == 1
+		{
+			ret self.numericConversion(conversion, args[0])
+		}
+		if n.text == "atoi" and len(args) == 1
+		{
+			ret self.intValue(atoi(args[0].text))
+		}
+		if n.text == "atof" and len(args) == 1
+		{
+			ret self.floatValue(atof(args[0].text))
+		}
+		if n.text == "parseInt" and len(args) == 1
+		{
+			value, valid = parseInt(args[0].text)
+			values = new([]Value)
+			append(values, self.intValue(value))
+			append(values, self.boolValue(valid))
+			ret self.tupleValue(values)
+		}
+		if n.text == "parseFloat" and len(args) == 1
+		{
+			value, valid = parseFloat(args[0].text)
+			values = new([]Value)
+			append(values, self.floatValue(value))
+			append(values, self.boolValue(valid))
+			ret self.tupleValue(values)
+		}
+		if n.text == "type" and len(args) == 1
+		{
+			ret self.stringValue(args[0].kind)
+		}
+		if n.text == "exit" and len(args) == 1 and args[0].kind == "int"
+		{
+			self.exitRequested = true
+			self.exitStatus = args[0].integer
+			ret new Value
+		}
+		if n.text == "now" and len(args) == 0
+		{
+			ret self.intValue(now())
+		}
+		if n.text == "FormatUTC" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "int"
+		{
+			ret self.stringValue(FormatUTC(args[0].text, args[1].integer))
+		}
+		if n.text == "Match" or n.text == "Find"
+		{
+			value, handled = self.stringsFast(n.text, args, n)
+			if handled
+			{
+				ret value
+			}
+		}
+		if n.text == "error" and len(args) == 1
+		{
+			ret self.errorValue(args[0].text)
+		}
+		if n.text == "println"
+		{
+			self.writeStdout(self.format(args, self.stdoutAnsi) + "\n")
+			ret new Value
+		}
+		if n.text == "print"
+		{
+			self.writeStdout(self.format(args, self.stdoutAnsi))
+			ret new Value
+		}
+		if n.text == "eprintln"
+		{
+			self.writeStderr(self.format(args, runtime.PrintDestinationAnsi(2)) + "\n")
+			ret new Value
+		}
+		if n.text == "eprint"
+		{
+			self.writeStderr(self.format(args, runtime.PrintDestinationAnsi(2)))
+			ret new Value
+		}
+		if n.text == "format"
+		{
+			ret self.stringValue(self.format(args, true))
+		}
+		if n.text == "sleep" and len(args) == 1
+		{
+			self.sleepMs(args[0].integer, n)
+			ret new Value
+		}
+		if n.text == "wait" and len(args) == 1
+		{
+			ret self.waitHandle(args[0], n)
+		}
+		if n.text == "cancel" and len(args) == 1
+		{
+			self.cancelHandle(args[0], n)
+			ret new Value
+		}
+		if n.text == "detach" and len(args) == 1
+		{
+			self.detachHandle(args[0], n)
+			ret new Value
+		}
+		if n.text == "close" and len(args) == 1
+		{
+			self.chanClose(args[0], n)
+			ret new Value
+		}
+		if n.text == "cancelled" and len(args) == 0
+		{
+			ret self.boolValue(self.taskCancelled())
+		}
+		if n.text == "nano" and len(args) == 0
+		{
+			ret self.intValue(nano())
+		}
+		if n.text == "clock" and len(args) == 0
+		{
+			ret self.intValue(clock())
+		}
+		key = self.canonicalFunction(n.text, self.currentModule())
+		ret self.invokeFunction(key, args, n.parts, n)
+	}
+
+	// canonicalFunction mirrors the analyser's resolved namespace: local
+	// functions win, then the analyser-selected unqualified declaration. The
+	// analyser rewrites generic calls to their mangled instance name before the
+	// interpreter sees them, so the same lookup covers instantiated generics.
+	fn canonicalFunction(name:string, preferred:string) string
+	{
+		if len(preferred) > 0 and preferred != "main"
+		{
+			local = preferred + "." + name
+			_, found = self.analyser.functionNodes[local]
+			if found
+			{
+				ret local
+			}
+		}
+		sig, found = self.analyser.functions[name]
+		if found and len(sig.module) > 0 and sig.module != "main"
+		{
+			qualified = sig.module + "." + name
+			_, known = self.analyser.functionNodes[qualified]
+			if known
+			{
+				ret qualified
+			}
+		}
+		ret name
+	}
+
+	fn moduleForFunction(key:string) string
+	{
+		sig, found = self.analyser.functions[key]
+		if found and len(sig.module) > 0
+		{
+			ret sig.module
+		}
+		for i = 0; i < len(key); i += 1
+		{
+			if key[i] == 46
+			{
+				ret strings.Substring(key, 0, i)
+			}
+		}
+		ret "main"
+	}
+
+	fn invokeFunction(key:string, args:[]Value, argNodes:[]syntax.Node, site:syntax.Node) Value
+	{
+		module = self.moduleForFunction(key)
+		member = key
+		prefix = module + "."
+		if strings.HasPrefix(member, prefix)
+		{
+			member = strings.Substring(member, len(prefix), len(member))
+		}
+		host = self.hostCall(module, member, args, site)
+		if host.handled
+		{
+			ret host.value
+		}
+		if module == "strings"
+		{
+			fast, handled = self.stringsFast(member, args, site)
+			if handled
+			{
+				ret fast
+			}
+		}
+		fnNode, found = self.analyser.functionNodes[key]
+		if !found
+		{
+			self.fail(site, "unregistered script function '" + key + "'")
+			ret new Value
+		}
+		args = self.packVariadicArgs(fnNode, args, argNodes, site)
+		if len(self.error) > 0
+		{
+			ret new Value
+		}
+		ret self.function(fnNode, args, module)
+	}
+
+	// packVariadicArgs gives an interpreted variadic function the same final
+	// list argument that native lowering supplies. A trailing `items...` is
+	// expanded, while ordinary tail values form a new list.
+	fn packVariadicArgs(fnNode:syntax.Node, args:[]Value, argNodes:[]syntax.Node, site:syntax.Node) []Value
+	{
+		paramCount = len(fnNode.extra)
+		if paramCount == 0
+		{
+			ret args
+		}
+		param = fnNode.extra[paramCount - 1]
+		if len(param.parts) == 0 or !strings.HasPrefix(param.parts[0].text, "...")
+		{
+			ret args
+		}
+		fixed = paramCount - 1
+		if len(args) < fixed
+		{
+			ret args
+		}
+		out = new([]Value)
+		for i = 0; i < fixed; i += 1
+		{
+			append(out, args[i])
+		}
+		packed = self.listValue()
+		if len(args) > fixed and len(argNodes) == fixed + 1 and argNodes[fixed].flag
+		{
+			if args[fixed].kind != "list"
+			{
+				self.fail(site, "variadic spread requires a list")
+				ret out
+			}
+			for i = 0; i < len(args[fixed].list); i += 1
+			{
+				append(packed.list, args[fixed].list[i])
+			}
+		}
+		else
+		{
+			for i = fixed; i < len(args); i += 1
+			{
+				append(packed.list, args[i])
+			}
+		}
+		append(out, packed)
+		ret out
+	}
+
+	fn renderValue(v:Value, spec:runtime.FmtSpec, quoted:bool) string
+	{
+		if v.kind == "list" or v.kind == "map"
+		{
+			entries = new([]string)
+			if v.kind == "list"
+			{
+				for item = v.list
+				{
+					append(entries, self.renderValue(item, spec, true))
+				}
+			}
+			else
+			{
+				for key = v.keyOrder
+				{
+					display = self.renderValue(v.mapKeys[key], spec, true)
+					append(entries, display + ": " + self.renderValue(v.values[key], spec, true))
+				}
+				for i = 1; i < len(entries); i += 1
+				{
+					entry = entries[i]
+					j = i - 1
+					for j >= 0 and entries[j] > entry
+					{
+						entries[j + 1] = entries[j]
+						j -= 1
+					}
+					entries[j + 1] = entry
+				}
+			}
+			left = "["
+			right = "]"
+			if v.kind == "map"
+			{
+				left = "{"
+				right = "}"
+			}
+			ret left + strings.Join(entries, ", ") + right
+		}
+		ret runtime.RenderScalar(v.kind, v.integer, v.floating, self.valueText(v), spec, quoted)
+	}
+
+	fn format(args:[]Value, ansi:bool) string
+	{
+		if len(args) == 0
+		{
+			ret ""
+		}
+		if args[0].kind != "string"
+		{
+			ret self.renderValue(args[0], runtime.DefaultFormatSpec(), false)
+		}
+		engine = self
+		ret runtime.RenderTemplate(args[0].text, len(args) - 1, !ansi, fn (index:int64, spec:runtime.FmtSpec) string
+		{
+			ret engine.renderValue(args[index + 1], spec, false)
+		})
+	}
+
+	fn function(fnNode:syntax.Node, args:[]Value, module:string) Value
+	{
+		if len(fnNode.extra) != len(args)
+		{
+			self.fail(fnNode, "wrong number of function arguments")
+			ret new Value
+		}
+		caller = self.enterFunction()
+		self.pushModule(module)
+		append(self.deferred, new([]Deferred))
+		for i = 0; i < len(args); i += 1
+		{
+			self.put(fnNode.extra[i].text, args[i])
+		}
+		flow = self.statements(fnNode.tail)
+		self.runDeferred()
+		self.popFrameChildren()
+		self.popModule()
+		self.frames = caller
+		if len(flow.values) == 1
+		{
+			ret flow.values[0]
+		}
+		if len(flow.values) > 1
+		{
+			ret self.tupleValue(flow.values)
+		}
+		ret new Value
+	}
+
+	fn memberCall(n:syntax.Node) Value
+	{
+		receiver = n.parts[0]
+		if n.text == "append" and n.text2 == "list-receiver" and len(n.extra) == 1
+		{
+			ret self.appendExpression(receiver, n.extra[0], n)
+		}
+		shadowed = false
+		if receiver.kind == syntax.N.Name
+		{
+			_, shadowed = self.lookup(receiver.text)
+		}
+		moduleCall = receiver.kind == syntax.N.Name and receiver.boundGlobal == "" and !shadowed
+		v:Value = nil
+		if !moduleCall
+		{
+			v = self.expr(receiver)
+		}
+		args = self.exprs(n.extra)
+		if moduleCall
+		{
+			variantInfo, isVariant = self.analyser.structs[receiver.text]
+			if isVariant and variantInfo.isVariant
+			{
+				v = new Value
+				v.kind = "variant"
+				v.text = receiver.text
+				v.variantCase = n.text
+				v.list = args
+				ret v
+			}
+			host = self.hostCall(receiver.text, n.text, args, n)
+			if host.handled
+			{
+				ret host.value
+			}
+		}
+		// The hot string primitives run natively; anything unrecognised stays on
+		// the interpreted path below.
+		if moduleCall and receiver.text == "strings"
+		{
+			fast, handled = self.stringsFast(n.text, args, n)
+			if handled
+			{
+				ret fast
+			}
+		}
+		// Calls to non-facade modules remain interpreted. The analyser's module
+		// key is used here rather than the unqualified member name, preventing
+		// same-named helpers from a different import being dispatched wrongly.
+		if moduleCall
+		{
+			key = receiver.text + "." + n.text
+			_, known = self.analyser.functionNodes[key]
+			if known
+			{
+				ret self.invokeFunction(key, args, n.extra, n)
+			}
+		}
+		if moduleCall
+		{
+			v = self.expr(receiver)
+		}
+		if n.text == "str" and len(args) == 0 and (v.kind == "string" or v.kind == "int" or v.kind == "float" or v.kind == "bool" or v.kind == "error")
+		{
+			ret self.stringValue(self.valueText(v))
+		}
+		kindEntry, hasKindHandler = self.hostKindMethods[v.kind]
+		if hasKindHandler and kindEntry != nil
+		{
+			ret kindEntry.handler(self, n, v, args)
+		}
+		if (v.kind == "list" or v.kind == "nil") and n.text == "len" and len(args) == 0
+		{
+			ret self.intValue(len(v.list))
+		}
+		if v.kind == "map" and n.text == "delete" and len(args) == 1
+		{
+			self.mapDelete(v, args[0])
+			ret new Value
+		}
+		if v.kind == "map" and n.text == "len" and len(args) == 0
+		{
+			ret self.intValue(len(v.keys))
+		}
+		if v.kind == "set" and n.text == "add" and len(args) == 1
+		{
+			self.setAdd(v, args[0])
+			ret new Value
+		}
+		if v.kind == "set" and n.text == "contains" and len(args) == 1
+		{
+			_, ok = v.values[self.mapKey(args[0])]
+			ret self.boolValue(ok)
+		}
+		if v.kind == "set" and n.text == "delete" and len(args) == 1
+		{
+			self.mapDelete(v, args[0])
+			ret new Value
+		}
+		if v.kind == "set" and n.text == "len" and len(args) == 0
+		{
+			ret self.intValue(len(v.keys))
+		}
+		if v.kind == "nil" and n.text2 == "set-receiver"
+		{
+			if n.text == "len"
+			{
+				ret self.intValue(0)
+			}
+			if n.text == "contains"
+			{
+				ret self.boolValue(false)
+			}
+			if n.text == "delete"
+			{
+				ret new Value
+			}
+			if n.text == "add"
+			{
+				self.fail(n, "cannot add to nil set")
+				ret new Value
+			}
+		}
+		if v.kind == "chan"
+		{
+			ret self.chanMethod(n, v, args)
+		}
+		if v.kind == "mutex"
+		{
+			ret self.mutexMethod(n, v, args)
+		}
+		if v.kind == "waitgroup"
+		{
+			ret self.waitGroupMethod(n, v, args)
+		}
+		if v.kind == "object"
+		{
+			ret self.callMethod(v, n.text, args, n)
+		}
+		self.fail(n, "unregistered script method '" + n.text + "'")
+		ret new Value
+	}
+
+	fn setAdd(v:Value, item:Value)
+	{
+		key = self.mapKey(item)
+		_, present = v.values[key]
+		if !present
+		{
+			append(v.keyOrder, key)
+			append(v.keys, self.valueText(item))
+			v.keyDisplays[key] = self.valueText(item)
+			v.values[key] = item
+		}
+	}
+
+	fn callMethod(receiver:Value, name:string, args:[]Value, site:syntax.Node) Value
+	{
+		methods, found = self.analyser.methodNodes[receiver.text]
+		if !found
+		{
+			self.fail(site, "type '" + receiver.text + "' has no method '" + name + "'")
+			ret new Value
+		}
+		for i = 0; i < len(methods); i += 1
+		{
+			if methods[i].text == name
+			{
+				ret self.method(methods[i], receiver, args, self.analyser.structModules[receiver.text])
+			}
+		}
+		self.fail(site, "type '" + receiver.text + "' has no method '" + name + "'")
+		ret new Value
+	}
+
+	fn method(fnNode:syntax.Node, receiver:Value, args:[]Value, module:string) Value
+	{
+		if len(fnNode.extra) != len(args)
+		{
+			self.fail(fnNode, "wrong number of method arguments")
+			ret new Value
+		}
+		caller = self.enterFunction()
+		self.pushModule(module)
+		append(self.deferred, new([]Deferred))
+		self.put("self", receiver)
+		for i = 0; i < len(args); i += 1
+		{
+			self.put(fnNode.extra[i].text, args[i])
+		}
+		flow = self.statements(fnNode.tail)
+		self.runDeferred()
+		self.popFrameChildren()
+		self.popModule()
+		self.frames = caller
+		if len(flow.values) == 1
+		{
+			ret flow.values[0]
+		}
+		if len(flow.values) > 1
+		{
+			ret self.tupleValue(flow.values)
+		}
+		ret new Value
+	}
+}

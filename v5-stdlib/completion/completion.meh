@@ -1,0 +1,145 @@
+@mod completion
+@inc args
+@inc strings
+
+// completion: shell completion for CLIs built on the args module. Install
+// adds a `completion` command that prints a Bash or Zsh completion script;
+// sourcing it from the shell makes option and command names complete on TAB.
+
+// Install adds a `completion` command to root. Running `<program> completion
+// bash` or `<program> completion zsh` prints the matching script for the
+// whole command tree.
+fn Install(program:string, root:args.Command)
+{
+	c = new args.Command("completion", "Generate shell completion scripts")
+	c.addPos("shell", "bash or zsh", true)
+	c.setHandler(fn (opt:args.ArgParser, args:[]string) error
+	{
+		if opt.root == nil
+		{
+			ret error("completion: no command tree root; run through the args runApp")
+		}
+		shell = opt.getPosStr("shell")
+		match shell
+		{
+			case "bash":
+			{
+				print(GenerateBash(program, opt.root))
+				ret nil
+			}
+			case "zsh":
+			{
+				print(GenerateZsh(program, opt.root))
+				ret nil
+			}
+			default: ret error("completion: unknown shell '" + shell + "' (use bash or zsh)")
+		}
+	})
+	root.addCommand(c)
+}
+
+// valueOptionArm emits the case arm that marks words following value-taking
+// options (so the value is not mistaken for a command word).
+fn valueOptionArm(cmd:args.Command) string
+{
+	patterns = valueOptionPatterns(cmd)
+	if len(patterns) == 0
+	{
+		ret "                *) ;;\n"
+	}
+	ret "                " + patterns + ") valprev=1 ;;\n                *) ;;\n"
+}
+
+fn valueOptionPatterns(cmd:args.Command) string
+{
+	out = ""
+	for i = 0; i < len(cmd.opt.shortNames); i += 1
+	{
+		kind = cmd.opt.kinds[i]
+		if kind == int(args.Kind.Str) or kind == int(args.Kind.Int) or kind == int(args.Kind.Float)
+		{
+			names = OptionNames(cmd.opt, i)
+			if len(names) > 0
+			{
+				out = out + names + "|"
+			}
+		}
+	}
+	for c = cmd.children
+	{
+		out = out + valueOptionPatterns(c)
+	}
+	ret stripPipe(out)
+}
+
+// optionNames returns the display names of option i, joined with |.
+fn OptionNames(opt:args.ArgParser, i:int64) string
+{
+	names = ""
+	if len(opt.longNames[i]) > 0
+	{
+		names = names + "--" + opt.longNames[i]
+	}
+	if len(opt.shortNames[i]) > 0
+	{
+		if len(names) > 0
+		{
+			names = names + "|"
+		}
+		names = names + "-" + opt.shortNames[i]
+	}
+	ret names
+}
+
+// optionWords returns the display names of every option of opt, space-separated.
+fn optionWords(opt:args.ArgParser) string
+{
+	out = ""
+	for i = 0; i < len(opt.shortNames); i += 1
+	{
+		if len(opt.longNames[i]) > 0
+		{
+			out = out + "--" + opt.longNames[i] + " "
+		}
+		if len(opt.shortNames[i]) > 0
+		{
+			out = out + "-" + opt.shortNames[i] + " "
+		}
+	}
+	ret strings.Trim(out)
+}
+
+// childWords returns the canonical names of cmd's children, space-separated.
+fn childWords(cmd:args.Command) string
+{
+	out = ""
+	for c = cmd.children
+	{
+		out = out + c.name + " "
+	}
+	ret strings.Trim(out)
+}
+
+// stripPipe removes a single trailing pipe from s.
+fn stripPipe(s:string) string
+{
+	if len(s) == 0
+	{
+		ret s
+	}
+	bs = strbytes(s)
+	if bs[len(bs) - 1] == 124
+	{
+		ret str(bs, 0, len(bs) - 1)
+	}
+	ret s
+}
+
+// sanitize turns program into a shell-safe identifier fragment.
+fn sanitize(program:string) string
+{
+	out = strings.Replace(program, "-", "_")
+	out = strings.Replace(out, ".", "_")
+	out = strings.Replace(out, " ", "_")
+	ret out
+}

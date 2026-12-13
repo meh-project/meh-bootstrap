@@ -1,0 +1,147 @@
+@mod deflate
+
+fn dfdeflateRawError(e:error) error
+{
+	if e == nil
+	{
+		ret nil
+	}
+	message = strbytes(e.str())
+	if len(message) >= 5 and str(message, 0, 5) == "gzip:"
+	{
+		ret error("deflate:" + str(message, 5, len(message) - 5))
+	}
+	ret error(e.str())
+}
+
+// Deflate encodes data as a raw RFC 1951 DEFLATE stream. It does not add a
+// zlib or gzip wrapper; those framing formats belong to their own modules.
+fn Deflate(data:[]byte) []byte
+{
+	w = new BitWriter(Capacity(data))
+	Blocks(data, w)
+	ret w.finish()
+}
+
+// Inflate decodes one complete raw RFC 1951 stream with the standard output
+// limit. Trailing bytes and malformed streams are reported as errors.
+fn Inflate(data:[]byte) []byte, error
+{
+	out, e = InflateLimit(data, io.DefaultReadAllLimit)
+	ret out, e
+}
+
+// InflateLimit decodes one complete raw stream and bounds output allocation.
+fn InflateLimit(data:[]byte, limit:int64) []byte, error
+{
+	ret InflateWindowLimit(data, limit, maximumDeflateWindow)
+}
+
+// InflateInto decodes one complete raw RFC 1951 stream, reusing dst's backing
+// buffer when non-nil and returning the resulting slice.
+fn InflateInto(data:[]byte, dst:[]byte) []byte, error
+{
+	ret InflateLimitInto(data, dst, io.DefaultReadAllLimit)
+}
+
+// InflateLimitInto decodes one complete raw stream into dst and bounds output.
+fn InflateLimitInto(data:[]byte, dst:[]byte, limit:int64) []byte, error
+{
+	ret InflateWindowLimitInto(data, dst, limit, maximumDeflateWindow)
+}
+
+// InflateWindowLimit also bounds how far a match can refer into prior output.
+fn InflateWindowLimit(data:[]byte, limit:int64, window:int64) []byte, error
+{
+	ret InflateWindowLimitInto(data, nil, limit, window)
+}
+
+// Inflater holds reusable Huffman lookup tables and scratch buffers so callers
+// can decompress repeated raw DEFLATE streams without per-call table allocations.
+class Inflater
+{
+	ws:InflateWorkspace
+
+	fn InflateInto(data:[]byte, dst:[]byte) []byte, error
+	{
+		ret self.InflateLimitInto(data, dst, io.DefaultReadAllLimit)
+	}
+
+	fn InflateLimitInto(data:[]byte, dst:[]byte, limit:int64) []byte, error
+	{
+		ret self.InflateWindowLimitInto(data, dst, limit, maximumDeflateWindow)
+	}
+
+	fn InflateWindowLimitInto(data:[]byte, dst:[]byte, limit:int64, window:int64) []byte, error
+	{
+		if self.ws == nil
+		{
+			self.ws = newInflateWorkspace()
+		}
+		ret dfdeflateInflateWindowLimitInto(data, dst, limit, window, self.ws)
+	}
+}
+
+// InflateWindowLimitInto decodes one complete raw stream into dst (reusing its
+// capacity when non-nil) while bounding both output length and match window.
+fn InflateWindowLimitInto(data:[]byte, dst:[]byte, limit:int64, window:int64) []byte, error
+{
+	ret dfdeflateInflateWindowLimitInto(data, dst, limit, window, newInflateWorkspace())
+}
+
+fn dfdeflateInflateWindowLimitInto(data:[]byte, dst:[]byte, limit:int64, window:int64, ws:InflateWorkspace) []byte, error
+{
+	if limit < 0
+	{
+		ret bytes(0), error("deflate: negative output limit")
+	}
+	if window < 1 or window > maximumDeflateWindow
+	{
+		ret bytes(0), error("deflate: invalid window limit")
+	}
+	if len(data) == 0
+	{
+		ret bytes(0), error("deflate: empty input")
+	}
+	est = limit
+	if len(data) <= (limit / 6)
+	{
+		est = len(data) * 6
+	}
+	if (est < 256) and (256 <= limit)
+	{
+		est = 256
+	}
+	out = dst
+	if out == nil
+	{
+		out = bytesReserve(est)
+	}
+	else
+	{
+		addr = rawAddr(out)
+		rawStore64(addr, 8, 0)
+		if (rawLoad64(addr, 16) == 0) and (est > 0)
+		{
+			bytesGrow(addr, est - 1)
+		}
+	}
+	endPos, e = dfdeflateInflateWithWorkspace(data, 0, out, limit, window, nil, nil, ws)
+	if e != nil
+	{
+		ret bytes(0), dfdeflateRawError(e)
+	}
+	if endPos != len(data)
+	{
+		ret bytes(0), error("deflate: trailing data")
+	}
+	ret out, nil
+}
+
+// InflateAt decodes one raw RFC 1951 stream starting at data[start:], appending
+// decoded bytes to out up to limit, and returns the byte offset immediately
+// following the stream.
+fn InflateAt(data:[]byte, start:int64, out:[]byte, limit:int64, fixedLit:Huffman, fixedDist:Huffman) int64, error
+{
+	ret dfdeflateInflate(data, start, out, limit, maximumDeflateWindow, fixedLit, fixedDist)
+}

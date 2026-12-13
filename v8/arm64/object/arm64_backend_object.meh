@@ -1,0 +1,1350 @@
+@inc os
+@mod mehc
+@inc check
+@inc strings
+@inc asm/arm64obj
+@inc object/macho
+@inc asm/arm64
+@inc syntax
+
+fn arm64CodeUsesSP(code:Arm64Code) bool
+{
+	if code == nil
+	{
+		ret false
+	}
+	for part = code.parts
+	{
+		if len(part.raw) > 0
+		{
+			ret true
+		}
+		if part.deferredFrame
+		{
+			continue
+		}
+		for item = part.items
+		{
+			if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil
+			{
+				continue
+			}
+			i = item.instruction
+			for r = [i.rd, i.rn, i.rm, i.ra, i.rt2, i.rs]
+			{
+				if r != nil and r.kind == arm64.RegisterSP
+				{
+					ret true
+				}
+			}
+			if i.memory != nil
+			{
+				if (i.memory.base != nil and i.memory.base.kind == arm64.RegisterSP) or (i.memory.index != nil and i.memory.index.kind == arm64.RegisterSP)
+				{
+					ret true
+				}
+			}
+		}
+	}
+	ret false
+}
+
+fn arm64PiecesUseSP(pieces:[]Arm64Code, start:int64, body:Arm64Code) bool
+{
+	for idx = start; idx < len(pieces); idx += 1
+	{
+		if arm64CodeUsesSP(pieces[idx])
+		{
+			ret true
+		}
+	}
+	ret arm64CodeUsesSP(body)
+}
+
+fn arm64Label(s:Arm64State) string
+{
+	// Mach-O assembler-local labels stay inside their enclosing function atom.
+	label = "Lmeh" + s.nextLabel.str()
+	s.nextLabel = s.nextLabel + 1
+	ret label
+}
+
+fn arm64StringData(value:string, s:Arm64State) string
+{
+	label, found = s.stringLabels[value]
+	if !found
+	{
+		label = arm64NewStringData(value, s)
+		s.stringLabels[value] = label
+	}
+	if s.fragmentEffects != nil
+	{
+		s.fragmentEffects.strings.remember(value, label, found)
+	}
+	ret label
+}
+
+fn arm64NewStringData(value:string, s:Arm64State) string
+{
+	label = ".Lmehstrval" + s.nextLabel.str()
+	data = ".Lmehstrbytes" + s.nextLabel.str()
+	s.nextLabel = s.nextLabel + 1
+	append(s.dataSections, arm64StringConstant(label, data, value))
+	ret label
+}
+
+fn arm64UnescapePercent(value:string) string
+{
+	bytes = strbytes(value)
+	output = new([]byte)
+	for i = 0; i < len(bytes); i += 1
+	{
+		append(output, bytes[i])
+		if bytes[i] == 37 and i + 1 < len(bytes) and bytes[i + 1] == 37
+		{
+			i += 1
+		}
+	}
+	ret str(output, 0, len(output))
+}
+
+fn arm64ReleaseAnalyzerASTs(a:check.Analyzer)
+{
+	a.moduleItems = nil
+	a.topLevelNodes = nil
+	a.topLevelDeferPrelude = nil
+	a.functionNodes = new(map[string]syntax.Node)
+	a.methodNodes = new(map[string][]syntax.Node)
+	a.manualDeferredPaths = nil
+	a.manualDeferredPathScopes = nil
+	a.manualDeferredPathConditions = nil
+	a.constNodes = new(map[string]syntax.Node)
+	a.moduleConsts = nil
+	a.globalNodes = new(map[string]syntax.Node)
+	a.moduleGlobals = nil
+	a.instances = nil
+	a.synthesized = nil
+	a.pendingExtensions = nil
+	a.importSites = new(map[string]syntax.Node)
+	a.capabilities = new(map[string]syntax.Node)
+	a.constraintUses = nil
+	a.deferCells = new(map[string]check.ScalarDeferBinding)
+	a.assignmentTypes = nil
+}
+
+fn arm64ReleaseLoweringState(s:Arm64State, a:check.Analyzer)
+{
+	s.primaryItems = nil
+	s.generatedSections = nil
+	s.dataSections = nil
+	s.coroutineSections = nil
+	s.primarySymbols = nil
+	s.generatedSymbols = nil
+	s.dataSymbols = nil
+	s.stringLabels = new(map[string]string)
+	s.trapFileLabels = new(map[string]string)
+	s.functions = new(map[string]syntax.Node)
+	s.globalNodes = new(map[string]syntax.Node)
+	s.constantNodes = new(map[string]syntax.Node)
+	s.globalDeclarations = nil
+	s.globalInitialiser = nil
+	s.matchExpressions = new(map[string]syntax.Node)
+	s.interfaceMatches = new(map[string]syntax.Node)
+	s.currentFunction = nil
+	s.currentSignature = nil
+	s.out = nil
+	s.locals = new(map[string]int64)
+	s.localTypes = new(map[string]check.SType)
+	s.referenceSlots = new(map[int64]check.SType)
+	s.borrowedReferenceSlots = new(map[int64]int64)
+	s.scopeCleanup = nil
+	s.functionFrame = nil
+	s.bufferCancellation = nil
+	s.blockScopes = new(map[string]Arm64LocalScope)
+	s.mapLoops = new(map[string]Arm64LocalScope)
+	s.iterationDeferScopes = new(map[string]Arm64LocalScope)
+	s.matchClasses = new(map[string]string)
+	s.variantMatchCases = new(map[string]int64)
+	s.rawLoadTypes = new(map[uint64]check.SType)
+	s.tupleCallFrames = new(map[uint64]Arm64TupleCallFrame)
+	s.preparedFunctions = new(map[uint64]Arm64PreparedFunctionSummary)
+	s.statementScopes = new(map[uint64]Arm64LocalScope)
+	s.localDeclarations = new(map[uint64]Arm64LocalDeclaration)
+	s.statementBindingFunctions = new(map[uint64]bool)
+	s.analysedScalarTypes = nil
+	a.scalarExpressionTypes = nil
+	arm64ReleaseAnalyzerASTs(a)
+}
+
+// buildArm64Native lowers the analysed program and writes a native object.
+fn buildArm64Native(plan:Arm64ModulePlan, scalar:Arm64ScalarModule, outPath:string, o:BuildOptions, assets:[]check.AssemblyDirective) int64
+{
+	if scalar != nil
+	{
+		ret arm64BuildScalarObject(plan, scalar, o, outPath, assets)
+	}
+	check.TraceMetric(plan.analyzer.primaryPath, "arm64-object-native", 1, "modules")
+	s = plan.state
+	a = plan.analyzer
+	libraryItems = plan.libraryItems
+	libraryMode = s.libraryMode
+	if !libraryMode
+	{
+		// Precompute link directives and user-asm presence, then drop parsed
+		// AST tables that are no longer needed during function lowering so
+		// unreachable AST memory can be reused before encoding.
+		plan.links = collectLinks(plan.items)
+		plan.hasUserAsm = runtimeItemsHaveUserAsm(plan.items, s.runtimeSourcePath, selectedTarget(o))
+		plan.items = nil
+		plan.libraryItems = nil
+		libraryItems = nil
+		arm64ReleaseAnalyzerASTs(a)
+	}
+	triple = plan.triple
+	elfOutput = isARM64ELFBackend(o)
+	embedded = plan.embedded
+	rawLibraryEntries = plan.rawLibraryEntries
+	classDeallocAliases = plan.classDeallocAliases
+	tmp = buildWorkspace()
+	if os.Mkdirall(tmp, 0o755) != nil
+	{
+		diagnosticMessage("error: could not create build directory")
+		ret 1
+	}
+	defer cleanupBuildWorkspace(tmp)
+	obj = tmp + "/main.o"
+	sourcePieces:[]string = [".subsections_via_symbols\n"]
+	emitStarted = check.TracePhaseBegin(outPath, "arm64-functions")
+	s.generatedSymbols = new([]macho.Symbol)
+	s.emitAssembly = o.emitAsm and !elfOutput
+	s.generatedSections = new([]arm64obj.OutputSection)
+	s.primaryItems = new([]arm64obj.Item)
+	s.primarySymbols = new([]macho.Symbol)
+	s.coroutineSections = new([]arm64obj.OutputSection)
+	s.dataSections = new([]arm64obj.OutputSection)
+	s.dataSymbols = new([]macho.Symbol)
+	s.stringLabels = new(map[string]string)
+	s.trapFileLabels = new(map[string]string)
+	inlinePlans = new(map[string]Arm64InlineLeafPlan)
+	functionStarts = new(map[string]bool)
+	ordinaryCalls = arm64OrdinaryCallSymbols(s, rawLibraryEntries)
+	expandableLeaves = new(map[string]bool)
+	if s.allocateLocals and s.usesCoroutines and !s.debugInfo and !s.profileSymbols and !s.tsan and !s.ubsan
+	{
+		for fnName, fnNode = s.functions
+		{
+			if fnNode.kind != syntax.N.Function
+			{
+				continue
+			}
+			fnSig = s.signatures[fnName]
+			if fnSig != nil and fnSig.module == "runtime" and !fnSig.unsafe and !fnSig.naked and !fnSig.noreturn and len(fnSig.params) <= 8 and len(fnSig.results) <= 1
+			{
+				expandableLeaves[arm64Symbol(fnName, fnSig, s.primaryModule)] = true
+			}
+		}
+	}
+	callKey = fn (call:syntax.Node) string
+	{
+		if call.kind == syntax.N.Name or call.kind == syntax.N.Member
+		{
+			ret arm64ScalarNameDependency(call, s)
+		}
+		if call.kind != syntax.N.Call
+		{
+			ret ""
+		}
+		callee = s.functions[call.text]
+		target = s.signatures[call.text]
+		if target == nil or target.module == "runtime" or target.module != s.primaryModule
+		{
+			ret ""
+		}
+		body = nativeScalarSignature(callee, target, nil)
+		if body == ""
+		{
+			ret ""
+		}
+		symbol = arm64Symbol(call.text, target, s.primaryModule)
+		ret cacheField(symbol) + body + cacheField(ordinaryCalls[symbol].str()) + cacheField(s.scalarHomeCalls[symbol].str())
+	}
+	objects = nativeCodeObjects(a, o, outPath)
+	if s.debugInfo
+	{
+		append(s.primaryItems, arm64obj.Label("Lmeh_debug_text_begin"))
+	}
+	functionNames = new([]string)
+	if o.freestanding
+	{
+		for name, _ = s.functions
+		{
+			append(functionNames, name)
+		}
+		functionNames = check.SortStrings(functionNames)
+	}
+	else
+	{
+		// Group functions by source file so each file's cached fragments can be
+		// flushed and released as soon as its functions finish lowering.
+		bySource = new(map[string][]string)
+		sourceOrder = new([]string)
+		for name, fnNode = s.functions
+		{
+			src = fnNode.source
+			group, exists = bySource[src]
+			if !exists
+			{
+				group = new([]string)
+				bySource[src] = group
+				append(sourceOrder, src)
+			}
+			append(group, name)
+		}
+		sourceOrder = check.SortStrings(sourceOrder)
+		for src = sourceOrder
+		{
+			bySource[src] = check.SortStrings(bySource[src])
+		}
+		parallelWorkers = int64(1)
+		if !s.basicRuntime and !s.debugInfo and !s.profileSymbols and !o.emitAsm and len(sourceOrder) > 1
+		{
+			parallelWorkers = compilerConcurrentJobBudget(64, len(sourceOrder))
+		}
+		if parallelWorkers > 1
+		{
+			parallelCode = arm64LowerFunctionsParallel(s, o, objects, sourceOrder, bySource, ordinaryCalls, expandableLeaves, inlinePlans, functionStarts, parallelWorkers, tmp)
+			if parallelCode != 0
+			{
+				ret parallelCode
+			}
+		}
+		else
+		{
+			for src = sourceOrder
+			{
+				for name = bySource[src]
+				{
+					append(functionNames, name)
+				}
+			}
+		}
+	}
+	currentSource = ""
+	for name = functionNames
+	{
+		function = s.functions[name]
+		if function.kind != syntax.N.Function
+		{
+			continue
+		}
+		if !o.freestanding and len(currentSource) > 0 and function.source != currentSource
+		{
+			objects.publishFile(currentSource)
+		}
+		currentSource = function.source
+		sig = s.signatures[name]
+		s.compareLoopSize = o.optimisation == "size" and s.optimiseMachine and !s.profileSymbols and !sig.unsafe and !sig.naked
+		s.sizeLoop = nil
+		prepareCode = arm64PrepareFunction(function, sig, s)
+		if prepareCode != 0
+		{
+			ret prepareCode
+		}
+		symbol = arm64Symbol(name, sig, s.primaryModule)
+		functionStarts[symbol] = true
+		runtimeArchive = arm64RuntimeArchive(o)
+		external = !sig.compilerPrivate and (!libraryMode or (o.libraryWholeObject and (!runtimeArchive or sig.module == "runtime")))
+		if external
+		{
+			binding = new macho.Symbol
+			binding.name = symbol
+			binding.kind = macho.SymbolSection
+			binding.external = true
+			append(s.primarySymbols, binding)
+		}
+		destination = s.primaryItems
+		alignment = int64(2)
+		section:arm64obj.OutputSection = nil
+		if o.freestanding and !s.pookaObject
+		{
+			if function.align > 0
+			{
+				for int64(1) << alignment < function.align
+				{
+					alignment += 1
+				}
+			}
+			sectionName = ".text." + arm64ELFName(symbol)
+			if function.section != ""
+			{
+				sectionName = syntax.DecodeString(function.section)
+			}
+			section = new arm64obj.OutputSection("__TEXT", sectionName)
+			section.flags = 0x80000400
+			section.alignment = alignment
+			append(s.generatedSections, section)
+			destination = section.items
+			if sig.naked
+			{
+				if len(function.tail) != 1 or function.tail[0].parts[0].text != "rawExceptionReturn"
+				{
+					diagnosticMessage("error: unsupported native naked function '" + name + "' at " + function.source + ":" + function.line.str())
+					ret 1
+				}
+				instruction = new arm64.Instruction
+				instruction.opcode = arm64.ERET
+				append(destination, arm64obj.Label(symbol))
+				append(destination, arm64obj.Instruction(instruction, nil))
+				section.items = destination
+				continue
+			}
+		}
+		append(destination, arm64obj.Align(alignment))
+		append(destination, arm64obj.Label(symbol))
+		file:NativeSourceObject = nil
+		fragmentKey = ""
+		firstLabel = s.nextLabel
+		outerGlobals = s.usedGlobals
+		effects:Arm64FragmentEffects = nil
+		if !s.debugInfo and !s.profileSymbols and !o.emitAsm and !s.asan and !s.ubsan and !s.tsan
+		{
+			signature = nativeScalarSignature(function, sig, callKey)
+			if signature == "" and !s.basicRuntime
+			{
+				signature = arm64ManagedFragmentKey(function, sig, s, ordinaryCalls)
+				if signature != ""
+				{
+					effects = new Arm64FragmentEffects
+				}
+			}
+			if signature != ""
+			{
+				file = objects.file(function.source)
+				fragmentKey = "body-v5/" + cacheField(symbol) + signature + arm64ScalarFrameKey(s)
+			}
+		}
+		if file != nil
+		{
+			cached = arm64ReadNativeFragment(file.read(fragmentKey), firstLabel, s)
+			if cached != nil
+			{
+				for item = cached.items
+				{
+					append(destination, item)
+				}
+				if section != nil
+				{
+					section.items = destination
+				}
+				else
+				{
+					s.primaryItems = destination
+				}
+				if cached.inlinePlan != nil
+				{
+					inlinePlans[symbol] = cached.inlinePlan
+				}
+				s.nextLabel = cached.nextLabel
+				for key = cached.globals
+				{
+					s.usedGlobals[key] = true
+				}
+				s.scalarRegisters = new(map[string]string)
+				s.out = nil
+				s.locals = new(map[string]int64)
+				s.localTypes = new(map[string]check.SType)
+				s.referenceSlots = new(map[int64]check.SType)
+				s.borrowedReferenceSlots = new(map[int64]int64)
+				s.scopeCleanup = nil
+				s.functionFrame = nil
+				s.currentFunction = nil
+				s.currentSignature = nil
+				s.bufferCancellation = nil
+				s.statementScopes = new(map[uint64]Arm64LocalScope)
+				s.localDeclarations = new(map[uint64]Arm64LocalDeclaration)
+				check.RecordDecision("reuse-native-function", function.source, symbol, "arm64")
+				continue
+			}
+			s.usedGlobals = new(map[string]bool)
+			if effects != nil
+			{
+				effects.begin(s)
+			}
+		}
+		functionPieces = new([]Arm64Code)
+		entryGuards, skippedGuards = arm64FunctionEntryGuards(function, sig, s)
+		append(functionPieces, entryGuards)
+		// Synchronisation lowering can enable coroutine support during the body.
+		// Only replace a check that was actually emitted before this prologue.
+		stackCheckPiece = int64(-1)
+		if arm64CoroutineChecksEnabled(function.text, sig.module, sig.naked, s.usesCoroutines)
+		{
+			stackCheckPiece = len(functionPieces)
+			append(functionPieces, arm64CoroutineStackCheckCode(s.frameSize, s))
+		}
+		unwind:Arm64UnwindEntry = nil
+		if s.debugInfo
+		{
+			s.debugFile = 0
+			s.debugLine = 0
+			line = function.line
+			if line <= 0
+			{
+				line = 1
+			}
+			unwind = new Arm64UnwindEntry
+			unwind.start = arm64Label(s)
+			unwind.allocated = arm64Label(s)
+			unwind.framed = arm64Label(s)
+			unwind.size = s.frameSize
+			append(functionPieces, arm64CodeItems([arm64obj.Label(unwind.start)]))
+			append(functionPieces, arm64DebugLocationCode(function.source, line, s))
+		}
+		lrOffset = s.frameSize - 8
+		frame = arm64MachineFrame(s.frameSize)
+		if s.debugInfo
+		{
+			preparedFrame, frameError = arm64FunctionFrame(s.frameSize, unwind.start, unwind.allocated, unwind.framed, "Lmeh_frame_end")
+			if frameError != nil
+			{
+				diagnosticMessage("error: " + frameError.str())
+				ret 1
+			}
+			frame = preparedFrame
+		}
+		framePrologue = arm64FrameEntryCode(frame, s.debugInfo)
+		s.functionFrame = frame
+		prologuePiece = len(functionPieces)
+		append(functionPieces, framePrologue)
+		if s.debugInfo
+		{
+			append(functionPieces, arm64CodeItems([arm64obj.Label(unwind.framed)]))
+		}
+		initial = arm64FunctionInitialCode(function, sig, s)
+		parameters, stackWord = arm64FunctionParametersCode(function, sig, s)
+		postParameters = new Arm64Code
+		if len(s.error) > 0
+		{
+			diagnosticMessage("error: " + s.error + " at " + function.source + ":" + function.line.str())
+			ret 1
+		}
+		exitCode = arm64FunctionEpilogueCode(frame)
+		epilogue = arm64FrameExitMarker
+		if !s.optimiseMachine and !s.basicRuntime
+		{
+			epilogue = arm64FrameExitText(frame)
+		}
+		arm64CodeAppend(postParameters, arm64RegisterCancellationFrameCode(s))
+		if s.coroutineScopeSlot >= 0
+		{
+			arm64CodeAppend(postParameters, arm64CodeJoin([arm64CallCode("_mehfn.coroScopeFrame"), arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), s.coroutineScopeSlot * 8, s), arm64CallCode("_mehfn.coroScopePush")]))
+		}
+		prefixCalls = s.tsanUserFunction or stackCheckPiece >= 0
+		arm64CodeAppend(postParameters, arm64TsanFunctionEntryCode(lrOffset, s))
+		parameterOwners = arm64OwnReassignedStructParametersCode(function, sig, s)
+		if arm64CodeHasCall(parameterOwners)
+		{
+			prefixCalls = true
+		}
+		arm64CodeAppend(postParameters, parameterOwners)
+		if len(s.error) > 0
+		{
+			diagnosticMessage("error: " + s.error)
+			ret 1
+		}
+		setup = arm64CodeJoin([initial, parameters, postParameters])
+		setupPiece = len(functionPieces)
+		append(functionPieces, setup)
+		allocationScope:Arm64LocalScope = nil
+		if s.allocateLocals
+		{
+			allocationScope = arm64CopyLocalScope(s)
+		}
+		arm64EmitStatements(function.tail[skippedGuards:nil], s, epilogue, "", "")
+		if len(sig.results) == 0
+		{
+			arm64EmitDeferredReturn(s, epilogue)
+		}
+		if s.asan and sig.module != "runtime"
+		{
+			s.out = arm64AsanCode(s.out)
+		}
+		if len(s.error) > 0
+		{
+			diagnosticMessage("error: " + s.error)
+			ret 1
+		}
+		if s.basicRuntime and s.basicFrameEnd > s.frameSize
+		{
+			// Body lowering has now assigned all aggregate homes. Incoming
+			// stack arguments are relative to the final frame, unlike locals.
+			s.frameSize = (s.basicFrameEnd + 31) & ~int64(15)
+			frame = arm64MachineFrame(s.frameSize)
+			functionPieces[prologuePiece] = arm64FrameEntryCode(frame, false)
+			parameters, stackWord = arm64FunctionParametersCode(function, sig, s)
+			if len(s.error) > 0
+			{
+				diagnosticMessage("error: " + s.error)
+				ret 1
+			}
+			setup = arm64CodeJoin([initial, parameters, postParameters])
+			functionPieces[setupPiece] = setup
+			exitCode = arm64FunctionEpilogueCode(frame)
+		}
+		s.localCallsBeforeOptimisation = arm64CodeHasCall(s.out)
+		s.out = arm64RemoveNoopCalls(s.out, s)
+		if len(s.scalarRegisters) > 0 and (arm64CodeHasCall(s.out) or arm64CodeHasCall(parameterOwners))
+		{
+			diagnosticMessage("error: internal error: scalar register cache emitted a call in '" + name + "'")
+			ret 1
+		}
+		allocatedLocals = false
+		joined:Arm64Code = nil
+		if s.allocateLocals
+		{
+			joined = arm64FunctionCodeView([setup, s.out])
+			allocation, allocationError = arm64AllocateFunctionLocals(joined, allocationScope, s)
+			if allocationError != nil
+			{
+				diagnosticMessage("error: " + allocationError.str())
+				ret 1
+			}
+			if allocation.inlinePlan != nil
+			{
+				allocation.inlinePlan.code = arm64CodeJoin([entryGuards, allocation.inlinePlan.code])
+				inlinePlans[symbol] = allocation.inlinePlan
+			}
+			if allocation.applied and allocation.frameSize <= 32760
+			{
+				allocatedLocals = true
+				s.frameSize = allocation.frameSize
+				leafAllocated = stackWord == 0 and !s.debugInfo and !prefixCalls and !arm64CodeHasCall(allocation.code)
+				saves, saveError = arm64PreservedFrameCodePaired(allocation.saved, allocation.saveOffset, s.frameSize, !leafAllocated, true)
+				restores, restoreError = arm64PreservedFrameCodePaired(allocation.saved, allocation.saveOffset, s.frameSize, !leafAllocated, false)
+				if saveError != nil or restoreError != nil
+				{
+					err = saveError
+					if err == nil
+					{
+						err = restoreError
+					}
+					diagnosticMessage("error: " + err.str())
+					ret 1
+				}
+				if leafAllocated
+				{
+					if s.frameSize == 16 and len(allocation.saved) == 0 and !arm64CodeUsesSP(allocation.code)
+					{
+						functionPieces[prologuePiece] = new Arm64Code
+						exitCode = new Arm64Code
+					}
+					else
+					{
+						allocate, allocateError = arm64StackAdjustInstructions(s.frameSize, true)
+						if allocateError != nil
+						{
+							diagnosticMessage("error: " + allocateError.str())
+							ret 1
+						}
+						deallocate, deallocateError = arm64StackAdjustInstructions(s.frameSize, false)
+						if deallocateError != nil
+						{
+							diagnosticMessage("error: " + deallocateError.str())
+							ret 1
+						}
+						functionPieces[prologuePiece] = arm64CodeJoin([arm64CodeInstructions(allocate), saves])
+						exitCode = arm64CodeJoin([restores, arm64CodeInstructions(deallocate)])
+					}
+				}
+				else
+				{
+					functionPieces[prologuePiece] = arm64CodeJoin([arm64FrameEntryCode(arm64MachineFrame(s.frameSize), false), saves])
+					exitCode = arm64CodeJoin([restores, arm64FunctionEpilogueCode(arm64MachineFrame(s.frameSize))])
+				}
+				if stackCheckPiece >= 0
+				{
+					functionPieces[stackCheckPiece] = arm64CoroutineStackCheckCode(s.frameSize, s)
+				}
+				for piece = prologuePiece + 1; piece < len(functionPieces); piece += 1
+				{
+					functionPieces[piece] = new Arm64Code
+				}
+				s.out = allocation.code
+			}
+		}
+		if s.optimiseMachine and !allocatedLocals and stackWord == 0 and s.cancellationFrameSlot < 0 and !arm64CodeReferencesCancellationFrame(s.out)
+		{
+			if joined == nil
+			{
+				joined = arm64FunctionCodeView([setup, s.out])
+			}
+			compactSize, compactError = arm64StackFrameSizeCode(joined, s.localCount * 8, s.frameSize)
+			if compactError != nil
+			{
+				diagnosticMessage("error: " + compactError.str())
+				ret 1
+			}
+			if compactSize < s.frameSize
+			{
+				s.frameSize = compactSize
+				exitCode = arm64FunctionEpilogueCode(arm64MachineFrame(compactSize))
+				functionPieces[prologuePiece] = arm64FrameEntryCode(arm64MachineFrame(compactSize), false)
+				if stackCheckPiece >= 0
+				{
+					functionPieces[stackCheckPiece] = arm64CoroutineStackCheckCode(compactSize, s)
+				}
+			}
+		}
+		// Keep the caller's frame/link registers untouched when no call can overwrite them.
+		if !allocatedLocals and !s.debugInfo and !prefixCalls and !arm64CodeHasCall(s.out)
+		{
+			if s.frameSize == 16 and stackWord == 0 and s.cancellationFrameSlot < 0 and !arm64PiecesUseSP(functionPieces, prologuePiece + 1, s.out)
+			{
+				functionPieces[prologuePiece] = new Arm64Code
+				exitCode = new Arm64Code
+			}
+			else
+			{
+				allocate, allocateError = arm64StackAdjustInstructions(s.frameSize, true)
+				if allocateError != nil
+				{
+					diagnosticMessage("error: " + allocateError.str())
+					ret 1
+				}
+				functionPieces[prologuePiece] = arm64CodeInstructions(allocate)
+				deallocate, deallocateError = arm64StackAdjustInstructions(s.frameSize, false)
+				if deallocateError != nil
+				{
+					diagnosticMessage("error: " + deallocateError.str())
+					ret 1
+				}
+				exitCode = arm64CodeInstructions(deallocate)
+			}
+		}
+		resolved, resolveError = arm64ResolveFunctionExitParts(s.out, exitCode, false)
+		if resolveError != nil
+		{
+			diagnosticMessage("error: " + resolveError.str())
+			ret 1
+		}
+		s.out = resolved
+		expanded:[]arm64obj.Item = nil
+		if s.sizeLoop != nil
+		{
+			expanded = arm64SizeLoopItems(functionPieces, s.out, s.sizeLoop, s.frameSize)
+		}
+		if s.optimiseMachine
+		{
+			forwarded, forwardError = arm64ForwardStackCode(s.out, s.frameSize)
+			if forwardError != nil
+			{
+				diagnosticMessage("error: " + forwardError.str())
+				ret 1
+			}
+			s.out = forwarded
+		}
+		append(functionPieces, s.out)
+		s.returnCleanupLabels = new(map[string]string)
+		if s.debugInfo
+		{
+			unwind.end = arm64Label(s)
+			append(s.unwindEntries, unwind)
+			debugStart = symbol
+			if s.elfOutput
+			{
+				debugStart = unwind.start
+			}
+			arm64RegisterDebugFunction(function, debugStart, unwind.end, s)
+			append(functionPieces, arm64CodeItems([arm64obj.Label(unwind.end)]))
+		}
+		if len(s.error) > 0
+		{
+			diagnosticMessage("error: " + s.error)
+			ret 1
+		}
+		functionCode = arm64FunctionCodeView(functionPieces)
+		machineFile:NativeSourceObject = nil
+		if file == nil and !s.debugInfo and !s.profileSymbols and !o.emitAsm
+		{
+			machineFile = objects.file(function.source)
+		}
+		items, itemError = arm64CachedMachineItems(functionCode, expanded, function, sig, s, o, ordinaryCalls, expandableLeaves, machineFile)
+		if itemError != nil
+		{
+			diagnosticMessage("error: " + itemError.str())
+			ret 1
+		}
+		for item = items
+		{
+			append(destination, item)
+		}
+		if file != nil
+		{
+			fragment = new Arm64NativeFragment
+			if effects != nil
+			{
+				effects.finish(s)
+				fragment.effects = effects
+			}
+			fragment.items = items
+			fragment.inlinePlan = inlinePlans[symbol]
+			fragment.firstLabel = firstLabel
+			fragment.nextLabel = s.nextLabel
+			for key, used = s.usedGlobals
+			{
+				if used
+				{
+					append(fragment.globals, key)
+					outerGlobals[key] = true
+				}
+			}
+			s.usedGlobals = outerGlobals
+			file.store(fragmentKey, fragment.encode())
+		}
+		if section != nil
+		{
+			section.items = destination
+		}
+		else
+		{
+			s.primaryItems = destination
+		}
+		s.scalarRegisters = new(map[string]string)
+		s.out = nil
+		s.locals = new(map[string]int64)
+		s.localTypes = new(map[string]check.SType)
+		s.referenceSlots = new(map[int64]check.SType)
+		s.borrowedReferenceSlots = new(map[int64]int64)
+		s.scopeCleanup = nil
+		s.functionFrame = nil
+		s.currentFunction = nil
+		s.currentSignature = nil
+		s.bufferCancellation = nil
+		s.statementScopes = new(map[uint64]Arm64LocalScope)
+		s.localDeclarations = new(map[uint64]Arm64LocalDeclaration)
+	}
+	s.compareLoopSize = false
+	s.sizeLoop = nil
+	if !o.freestanding and len(currentSource) > 0
+	{
+		objects.publishFile(currentSource)
+	}
+	objects.publish()
+	objects = nil
+	s.out = nil
+	s.scalarRegisters = new(map[string]string)
+	s.tsanUserFunction = false
+	if len(inlinePlans) > 0
+	{
+		leaves, sequence, leafError = arm64BuildInlineLeaves(inlinePlans, s.nextLabel)
+		inlinePlans = new(map[string]Arm64InlineLeafPlan)
+		if leafError != nil
+		{
+			diagnosticMessage("error: " + leafError.str())
+			ret 1
+		}
+		s.nextLabel = sequence
+		primary = s.primaryItems
+		s.primaryItems = nil
+		expanded, next, expansionError = arm64ExpandCallableLeaves(arm64CodeItems(primary), leaves, functionStarts, s.nextLabel)
+		primary = nil
+		leaves = new(map[string]Arm64Code)
+		functionStarts = new(map[string]bool)
+		if expansionError != nil
+		{
+			diagnosticMessage("error: " + expansionError.str())
+			ret 1
+		}
+		s.nextLabel = next
+		items, itemError = arm64CodeItemsResult(expanded)
+		expanded = nil
+		if itemError != nil
+		{
+			diagnosticMessage("error: " + itemError.str())
+			ret 1
+		}
+		s.primaryItems = items
+	}
+	else
+	{
+		inlinePlans = new(map[string]Arm64InlineLeafPlan)
+		functionStarts = new(map[string]bool)
+	}
+	if s.debugInfo
+	{
+		append(s.primaryItems, arm64obj.Label("Lmeh_debug_text_end"))
+	}
+	if s.emitAssembly
+	{
+		primarySection = arm64GeneratedTextSection()
+		primarySection.items = s.primaryItems
+		primaryText, primaryTextError = arm64GeneratedSectionsTextWithSymbols([primarySection], s.primarySymbols)
+		if primaryTextError != nil
+		{
+			diagnosticMessage("error: " + primaryTextError.str())
+			ret 1
+		}
+		append(sourcePieces, primaryText)
+	}
+	check.TraceMetric(outPath, "arm64-primary-items", len(s.primaryItems), "items")
+	check.TracePhaseEnd(outPath, "arm64-functions", emitStarted, true)
+	joinStarted = check.TracePhaseBegin(outPath, "arm64-join")
+	append(sourcePieces, arm64WholeLibraryEntries(a, s, o, rawLibraryEntries))
+	if libraryMode and o.sharedLibrary
+	{
+		append(sourcePieces, arm64SharedABI(a, libraryItems, s, o, triple))
+	}
+	if len(s.error) > 0
+	{
+		diagnosticMessage("error: " + s.error)
+		ret 1
+	}
+	for interfaceName, _ = s.interfaces
+	{
+		if s.interfaceMatches[interfaceName] == nil and !arm64InterfaceCollectionUsed(interfaceName, s) and !s.ownedInterfaceTypes[interfaceName]
+		{
+			continue
+		}
+		for className, info = s.structInfos
+		{
+			if !info.isClass or !s.usedItabs[interfaceName + "/" + className]
+			{
+				continue
+			}
+			t = new check.SType(check.TK.Struct, 0, className)
+			if arm64ClassReleasable(t, s)
+			{
+				arm64UseClassDealloc(t, s)
+			}
+			else
+			{
+				n = s.interfaceMatches[interfaceName]
+				location = s.sourcePath + ":" + s.sourceLine.str()
+				if n != nil
+				{
+					location = n.source + ":" + n.line.str()
+				}
+				diagnosticMessage("error: Darwin/arm64 direct backend cannot release interface class '" + className + "' at " + location)
+				ret 1
+			}
+		}
+	}
+	interfaceSections, interfaceError = arm64InterfaceTables(a, s)
+	if interfaceError != nil
+	{
+		diagnosticMessage("error: " + interfaceError.str())
+		check.TracePhaseEnd(outPath, "arm64-join", joinStarted, false)
+		ret 1
+	}
+	if s.emitAssembly
+	{
+		interfaceAssembly, interfaceTextError = arm64GeneratedSectionsText(interfaceSections)
+		if interfaceTextError != nil
+		{
+			diagnosticMessage("error: " + interfaceTextError.str())
+			ret 1
+		}
+		append(sourcePieces, interfaceAssembly)
+	}
+	for section = interfaceSections
+	{
+		append(s.generatedSections, section)
+	}
+	globalDefaults, globalDefaultsError = arm64StructGlobalDefaults(s)
+	if globalDefaultsError != nil
+	{
+		diagnosticMessage("error: " + globalDefaultsError.str())
+		ret 1
+	}
+	if s.emitAssembly
+	{
+		globalDefaultsText, globalDefaultsTextError = arm64GeneratedSectionsText(globalDefaults)
+		if globalDefaultsTextError != nil
+		{
+			diagnosticMessage("error: " + globalDefaultsTextError.str())
+			ret 1
+		}
+		append(sourcePieces, globalDefaultsText)
+	}
+	for section = globalDefaults
+	{
+		append(s.generatedSections, section)
+	}
+	deallocations, deallocSymbols, deallocError = arm64ClassDeallocs(s, classDeallocAliases)
+	if deallocError != nil
+	{
+		diagnosticMessage("error: " + deallocError.str())
+		ret 1
+	}
+	if s.emitAssembly
+	{
+		deallocText, deallocTextError = arm64GeneratedSectionsTextWithSymbols(deallocations, deallocSymbols)
+		if deallocTextError != nil
+		{
+			diagnosticMessage("error: " + deallocTextError.str())
+			ret 1
+		}
+		append(sourcePieces, deallocText)
+	}
+	for section = deallocations
+	{
+		append(s.generatedSections, section)
+	}
+	for symbol = deallocSymbols
+	{
+		append(s.generatedSymbols, symbol)
+	}
+	recordHelpers, recordCopyError = arm64StructCopies(s)
+	if recordCopyError != nil
+	{
+		diagnosticMessage("error: " + recordCopyError.str())
+		ret 1
+	}
+	zeroHelpers, recordZeroError = arm64StructZeros(s)
+	if recordZeroError != nil
+	{
+		diagnosticMessage("error: " + recordZeroError.str())
+		ret 1
+	}
+	for section = zeroHelpers
+	{
+		append(recordHelpers, section)
+	}
+	if s.emitAssembly
+	{
+		recordText, recordTextError = arm64GeneratedSectionsText(recordHelpers)
+		if recordTextError != nil
+		{
+			diagnosticMessage("error: " + recordTextError.str())
+			ret 1
+		}
+		append(sourcePieces, recordText)
+	}
+	for section = recordHelpers
+	{
+		append(s.generatedSections, section)
+	}
+	equalities, equalityError = arm64StructEquals(s)
+	if equalityError != nil
+	{
+		diagnosticMessage("error: " + equalityError.str())
+		ret 1
+	}
+	if s.emitAssembly
+	{
+		equalityText, equalityTextError = arm64GeneratedSectionsText(equalities)
+		if equalityTextError != nil
+		{
+			diagnosticMessage("error: " + equalityTextError.str())
+			ret 1
+		}
+		append(sourcePieces, equalityText)
+	}
+	for section = equalities
+	{
+		append(s.generatedSections, section)
+	}
+	if s.emitAssembly
+	{
+		coroutineText, coroutineTextError = arm64GeneratedSectionsText(s.coroutineSections)
+		if coroutineTextError != nil
+		{
+			diagnosticMessage("error: " + coroutineTextError.str())
+			ret 1
+		}
+		append(sourcePieces, coroutineText)
+	}
+	for section = s.coroutineSections
+	{
+		append(s.generatedSections, section)
+	}
+	callbacks, callbackError = arm64CollectionCallbacks(s)
+	if callbackError != nil
+	{
+		diagnosticMessage("error: " + callbackError.str())
+		ret 1
+	}
+	channels, channelError = arm64ChannelCallbacks(s)
+	if channelError != nil
+	{
+		diagnosticMessage("error: " + channelError.str())
+		ret 1
+	}
+	for section = channels
+	{
+		append(callbacks, section)
+	}
+	if s.emitAssembly
+	{
+		callbackText, callbackTextError = arm64GeneratedSectionsText(callbacks)
+		if callbackTextError != nil
+		{
+			diagnosticMessage("error: " + callbackTextError.str())
+			ret 1
+		}
+		append(sourcePieces, callbackText)
+	}
+	for section = callbacks
+	{
+		append(s.generatedSections, section)
+	}
+	source = strings.Join(sourcePieces, "")
+	check.TracePhaseEnd(outPath, "arm64-join", joinStarted, true)
+	finaliseStarted = check.TracePhaseBegin(outPath, "arm64-finalise")
+	if libraryMode
+	{
+		source += arm64LibraryWrappers(s, embedded)
+		converters, converterError = arm64LibraryRecordConverterSections(s)
+		if converterError != nil
+		{
+			diagnosticMessage("error: " + converterError.str())
+			ret 1
+		}
+		if len(s.error) > 0
+		{
+			diagnosticMessage("error: " + s.error)
+			ret 1
+		}
+		if s.emitAssembly
+		{
+			converterText, converterTextError = arm64GeneratedSectionsText(converters)
+			if converterTextError != nil
+			{
+				diagnosticMessage("error: " + converterTextError.str())
+				ret 1
+			}
+			source += converterText
+		}
+		for section = converters
+		{
+			append(s.generatedSections, section)
+		}
+	}
+	else if !s.elfKernelEntry and !s.pookaObject
+	{
+		entry, entryError = arm64EntryPoint(arm64ReferenceIndex(s, false), s, o, embedded)
+		if entryError != nil
+		{
+			diagnosticMessage("error: " + entryError.str())
+			ret 1
+		}
+		source += entry
+	}
+	globalError = arm64GlobalOutput(s, o)
+	if globalError != nil
+	{
+		diagnosticMessage("error: " + globalError.str())
+		check.TracePhaseEnd(outPath, "arm64-finalise", finaliseStarted, false)
+		ret 1
+	}
+	anySections = arm64AnySupportSections(s)
+	if len(anySections) > 0
+	{
+		if s.emitAssembly
+		{
+			anyText, anyTextError = arm64GeneratedSectionsText(anySections)
+			if anyTextError != nil
+			{
+				diagnosticMessage("error: " + anyTextError.str())
+				ret 1
+			}
+			source += anyText
+		}
+		for section = anySections
+		{
+			append(s.generatedSections, section)
+		}
+	}
+	debugError = arm64DebugInfo(s)
+	if debugError != nil
+	{
+		diagnosticMessage("error: " + debugError.str())
+		check.TracePhaseEnd(outPath, "arm64-finalise", finaliseStarted, false)
+		ret 1
+	}
+	for section = embedded.sections
+	{
+		append(s.dataSections, section)
+	}
+	if s.emitAssembly
+	{
+		dataPieces:[]string = [source]
+		for symbol = s.dataSymbols
+		{
+			binding, bindingError = arm64obj.FormatSectionDeclaration(symbol)
+			if bindingError != nil
+			{
+				diagnosticMessage("error: " + bindingError.str())
+				ret 1
+			}
+			append(dataPieces, binding)
+		}
+		for section = s.dataSections
+		{
+			dataText, dataError = arm64obj.FormatDataSection(section)
+			if dataError != nil
+			{
+				diagnosticMessage("error: " + dataError.str())
+				ret 1
+			}
+			append(dataPieces, dataText)
+		}
+		source = strings.Join(dataPieces, "")
+	}
+	if s.tsan or s.asan
+	{
+		bridges = new Arm64Code
+		if s.tsan
+		{
+			bridges = arm64TsanBridgesCode()
+		}
+		if s.asan
+		{
+			arm64CodeAppend(bridges, arm64TsanBridgeCode("asan.load", "___asan_loadN"))
+			arm64CodeAppend(bridges, arm64TsanBridgeCode("asan.store", "___asan_storeN"))
+		}
+		bridgeItems, bridgeError = arm64CodeItemsResult(bridges)
+		if bridgeError != nil
+		{
+			diagnosticMessage("error: " + bridgeError.str())
+			check.TracePhaseEnd(outPath, "arm64-finalise", finaliseStarted, false)
+			ret 1
+		}
+		bridgeSection = arm64GeneratedTextSection()
+		bridgeSection.items = bridgeItems
+		if s.emitAssembly
+		{
+			bridgeText, bridgeTextError = arm64GeneratedSectionsText([bridgeSection])
+			if bridgeTextError != nil
+			{
+				diagnosticMessage("error: " + bridgeTextError.str())
+				ret 1
+			}
+			source += bridgeText
+		}
+		append(s.generatedSections, bridgeSection)
+	}
+	check.TracePhaseEnd(outPath, "arm64-finalise", finaliseStarted, true)
+	objectStarted = check.TracePhaseBegin(outPath, "arm64-object")
+	programStarted = check.TracePhaseBegin(outPath, "arm64-object-program")
+	program, programError = arm64BuildNativeProgram(s, s.primaryItems, targetimage.MacosVersionEncoding(targetimage.MacosTargetVersion(selectedTarget(o))))
+	check.TracePhaseEnd(outPath, "arm64-object-program", programStarted, programError == nil)
+	if programError != nil
+	{
+		diagnosticMessage("error: " + programError.str())
+		check.TracePhaseEnd(outPath, "arm64-object", objectStarted, false)
+		ret 1
+	}
+	objectData:[]byte
+	objectError:error
+	ownership = ""
+	assemblyNeedsRuntime = false
+	if !elfOutput and !isDarwinArm64ObjectOnly(o)
+	{
+		assemblyNeedsRuntime = arm64ReferencesNeedRuntime(arm64ReferenceIndex(s, true))
+	}
+	encodeStarted = check.TracePhaseBegin(outPath, "arm64-object-encode")
+	if elfOutput
+	{
+		if !libraryMode
+		{
+			// Inspect hosted references before dropping them. Library metadata
+			// still needs the original items after the object is written.
+			if !o.freestanding and !s.elfKernelEntry and !s.pookaObject
+			{
+				ownership = runtimeNativeOwnership(plan.items, s, o)
+				if ownership == "none" and plan.hasUserAsm
+				{
+					ownership = "unknown"
+				}
+			}
+			arm64ReleaseLoweringState(s, a)
+		}
+		elf, elfError = arm64NativeELFProgram(program, s.signatures["main"], triple, s.elfKernelEntry)
+		program = nil
+		objectError = elfError
+		if elfError == nil and !libraryMode and s.elfKernelEntry and arm64InProcessELF(o, triple, assets)
+		{
+			ret arm64PublishInProcessELF(elf, outPath, o)
+		}
+		if objectError == nil and o.emitAsm
+		{
+			source, objectError = arm64obj.FormatELFAssembly(elf)
+		}
+		if objectError == nil
+		{
+			objectData, objectError = arm64obj.EncodeELF(elf)
+		}
+		elf = nil
+	}
+	else
+	{
+		if !libraryMode
+		{
+			plan.ownership = runtimeNativeOwnership(plan.items, s, o)
+			if plan.ownership == "none" and plan.hasUserAsm
+			{
+				plan.ownership = "unknown"
+			}
+			arm64ReleaseLoweringState(s, a)
+		}
+		objectData, objectError = arm64obj.Encode(program)
+		program = nil
+	}
+	check.TracePhaseEnd(outPath, "arm64-object-encode", encodeStarted, objectError == nil)
+	if objectError != nil
+	{
+		diagnosticMessage("error: " + objectError.str())
+		check.TracePhaseEnd(outPath, "arm64-object", objectStarted, false)
+		ret 1
+	}
+	if o.emitAsm and o.cacheOutput != nil
+	{
+		o.cacheOutput.assembly = strbytes(source)
+	}
+	if o.emitAsm
+	{
+		o.outputAssembly = strbytes(source)
+	}
+	if isDarwinArm64ObjectOnly(o)
+	{
+		if publishBuildOutput(outPath, objectData, 0o644, "", "", o)
+		{
+			ret 0
+		}
+		ret 1
+	}
+	if s.pookaObject
+	{
+		ret publishPookaObject(o, objectData, plan.pookaAssets, outPath)
+	}
+	writeError = writeArtifactBytes(obj, objectData, 0o644)
+	if writeError != nil
+	{
+		diagnosticMessage("error: could not write native ARM64 object")
+		check.TracePhaseEnd(outPath, "arm64-object", objectStarted, false)
+		ret 1
+	}
+	objectData = nil
+	check.TracePhaseEnd(outPath, "arm64-object", objectStarted, true)
+	if elfOutput
+	{
+		if libraryMode
+		{
+			linkStarted = check.TracePhaseBegin(outPath, "arm64-library-link")
+			rc = buildArm64Library(a, libraryItems, s, o, triple, tmp, obj, outPath, assets, false, collectLinks(plan.items))
+			check.TracePhaseEnd(outPath, "arm64-library-link", linkStarted, rc == 0)
+			ret rc
+		}
+		if o.freestanding
+		{
+			ret linkFreestandingObject(o, triple, outPath, assets, tmp, obj)
+		}
+		if s.elfKernelEntry
+		{
+			ret arm64LinkELFProcess(o, triple, outPath, assets, tmp, obj)
+		}
+		ret arm64LinkELFHosted(plan, o, outPath, assets, tmp, obj, ownership)
+	}
+	ret arm64FinishObject(plan, o, tmp, obj, outPath, assets, assemblyNeedsRuntime)
+}

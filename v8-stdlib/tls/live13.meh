@@ -1,0 +1,140 @@
+@mod tls
+@inc crypto
+@inc net
+
+// Live TLS 1.3 handshake state and record I/O.
+const tls13EncryptedExtensions:int64 = 8
+const tls13CertificateVerify:int64 = 15
+
+// Tls13LiveState describes a standard-library data type.
+class Tls13LiveState
+{
+	conn:net.Conn
+	buffer:SocketBuffer
+	cipher:RecordCipher
+	host:string
+	protocols:[]string
+	selected:string
+	messages:[]byte
+	leftover:[]byte
+	clientShare:Tls13KeyShare
+	serverShare:Tls13KeyShare
+	pqClientShare:Tls13PQKeyShare
+	pqServerShare:[]byte
+	keyGroup:int64
+	sharedSecret:[]byte
+	peerKey:[]byte
+	sessionID:[]byte
+	leaf:crypto.X509Certificate
+	intermediates:[]crypto.X509Certificate
+	ticketStore:TlsSessionTicketBackend
+	replayPolicy:TlsReplayPolicy
+	resumption:TlsSessionTicket
+	resumed:bool
+	psk:[]byte
+	selectedPSK:int64
+	resumptionSecret:[]byte
+	resumptionAge:int64
+	earlyDataOffered:bool
+	earlyDataAccepted:bool
+	earlyData:[]byte
+	clientAuth:int64
+	clientTrust:crypto.TrustStore
+	clientAuthRequested:bool
+	clientRequestContext:[]byte
+	clientLeaf:crypto.X509Certificate
+	clientIntermediates:[]crypto.X509Certificate
+
+	fn init(conn:net.Conn, host:string, protocols:[]string)
+	{
+		self.conn = conn
+		self.buffer = new SocketBuffer(conn)
+		self.cipher = new RecordCipher
+		self.host = host
+		self.protocols = protocols
+		self.selected = ""
+		self.messages = bytes(0)
+		self.leftover = bytes(0)
+		self.intermediates = new([]crypto.X509Certificate)
+		self.peerKey = bytes(0)
+		self.pqClientShare = nil
+		self.pqServerShare = bytes(0)
+		self.keyGroup = 29
+		self.sharedSecret = bytes(0)
+		self.sessionID = bytes(0)
+		self.ticketStore = nil
+		self.replayPolicy = nil
+		self.resumption = nil
+		self.resumed = false
+		self.psk = bytes(0)
+		self.selectedPSK = -1
+		self.resumptionSecret = bytes(0)
+		self.resumptionAge = 0
+		self.earlyDataOffered = false
+		self.earlyDataAccepted = false
+		self.earlyData = bytes(0)
+		self.clientAuth = TlsClientAuthNone
+		self.clientTrust = nil
+		self.clientAuthRequested = false
+		self.clientRequestContext = bytes(0)
+		self.clientLeaf = nil
+		self.clientIntermediates = new([]crypto.X509Certificate)
+	}
+}
+
+fn tls13Append(state:Tls13LiveState, typ:int64, body:[]byte)
+{
+	frame = handshakeFrame(typ, body)
+	state.messages = tlsJoin(state.messages, frame)
+	tlsDebug("TLS 1.3 transcript add type=" + typ.str() + " len=" + len(body).str())
+	tlsDebugValue("TLS 1.3 transcript frame", frame)
+	tlsDebugValue("TLS 1.3 transcript state", state.messages)
+}
+
+fn tls13Send(state:Tls13LiveState, typ:int64, body:[]byte) error
+{
+	frame = handshakeFrame(typ, body)
+	tls13Append(state, typ, body)
+	ret writeRecord(state.conn, state.cipher, TLSRecordHandshake, frame)
+}
+
+fn tls13Read(state:Tls13LiveState) int64, []byte, error
+{
+	for
+	{
+		if len(state.leftover) >= 4
+		{
+			length = be24(state.leftover, 1)
+			if length > tlsMaxPlaintext
+			{
+				ret 0, bytes(0), error("tls: TLS 1.3 handshake is too large")
+			}
+			if len(state.leftover) >= 4 + length
+			{
+				typ = int(state.leftover[0])
+				body = state.leftover[4:4 + length]
+				state.leftover = state.leftover[4 + length:len(state.leftover)]
+				tls13Append(state, typ, body)
+				ret typ, body, nil
+			}
+		}
+		ctype, payload, e = readRecord(state.buffer, state.cipher)
+		if e != nil
+		{
+			ret 0, bytes(0), e
+		}
+		if state.cipher.tls13 and ctype == TLSRecordChangeCipherSpec
+		{
+			if len(payload) != 1 or payload[0] != 1
+			{
+				ret 0, bytes(0), error("tls: invalid TLS 1.3 compatibility ChangeCipherSpec")
+			}
+			continue
+		}
+		if ctype != TLSRecordHandshake
+		{
+			ret 0, bytes(0), error("tls: expected TLS 1.3 handshake record, got " + ctype.str())
+		}
+		state.leftover = tlsJoin(state.leftover, payload)
+	}
+}

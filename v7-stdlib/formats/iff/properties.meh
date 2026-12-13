@@ -1,0 +1,276 @@
+@mod iff
+@inc binary
+
+// Assignment associates a property key with its value's source range.
+class Assignment
+{
+	ID:[]byte
+	Offset:int64
+	Size:int64
+}
+
+fn newAssignment(id:[]byte, offset:int64, size:int64) Assignment
+{
+	value = new Assignment
+	value.ID = binary.Clone(id)
+	value.Offset = offset
+	value.Size = size
+	ret value
+}
+
+fn classicPropertyKey(id:[]byte) int64
+{
+	if len(id) != 4 or classicFiller(id)
+	{
+		ret -1
+	}
+	ret (int64(id[0]) << 24) | (int64(id[1]) << 16) | (int64(id[2]) << 8) | int64(id[3])
+}
+
+// A scope scan reads only immediate children and keeps each replay frame
+// separate from the cursor's navigation frames.
+class scopeScan
+{
+	owner:Chunk
+	stream:StreamCursor
+	frame:readFrame
+	depth:int64
+	index:int64
+
+	fn init(owner:Chunk, stream:StreamCursor, depth:int64)
+	{
+		self.owner = owner
+		self.stream = stream
+		self.depth = depth
+		if stream != nil
+		{
+			self.frame = newReadFrame(owner)
+		}
+	}
+
+	fn next(before:int64) Chunk, error
+	{
+		if self.stream != nil
+		{
+			if self.frame.next >= before
+			{
+				ret nil, nil
+			}
+			ret self.stream.advance(self.frame, self.depth)
+		}
+		if self.index >= len(self.owner.Children)
+		{
+			ret nil, nil
+		}
+		child = self.owner.Children[self.index]
+		if child.Offset >= before
+		{
+			ret nil, nil
+		}
+		self.index += 1
+		ret child, nil
+	}
+}
+
+class classicAssignments
+{
+	values:[]Assignment
+	positions:map[int64]int64
+	localKeys:map[int64]bool
+
+	fn init(localIDs:[][]byte)
+	{
+		self.values = new([]Assignment)
+		self.positions = new(map[int64]int64)
+		if len(localIDs) == 0
+		{
+			ret
+		}
+		self.localKeys = new(map[int64]bool)
+		for id = localIDs
+		{
+			key = classicPropertyKey(id)
+			if key >= 0
+			{
+				self.localKeys[key] = true
+			}
+		}
+	}
+
+	fn set(entry:Chunk, key:int64)
+	{
+		if key < 0
+		{
+			ret
+		}
+		value = newAssignment(entry.ID, entry.Payload, entry.Size)
+		// Store a one-based position to distinguish the first slot from absence.
+		slot = self.positions[key]
+		if slot != 0
+		{
+			self.values[slot - 1] = value
+			ret
+		}
+		append(self.values, value)
+		self.positions[key] = len(self.values)
+	}
+
+	fn assignLocal(scan:scopeScan, before:int64) error
+	{
+		for
+		{
+			entry, e = scan.next(before)
+			if e != nil or entry == nil
+			{
+				ret e
+			}
+			if entry.Kind != Kind.Data
+			{
+				continue
+			}
+			key = classicPropertyKey(entry.ID)
+			if self.localKeys[key]
+			{
+				self.set(entry, key)
+			}
+		}
+	}
+
+	fn assignShared(scan:scopeScan, typeID:[]byte, before:int64) error
+	{
+		for
+		{
+			entry, e = scan.next(before)
+			if e != nil or entry == nil or entry.Kind != Kind.Property
+			{
+				ret e
+			}
+			if !binary.Equal(entry.Type, typeID)
+			{
+				continue
+			}
+			property = new scopeScan(entry, scan.stream, scan.depth + 1)
+			for
+			{
+				value, e = property.next(maximumOffset)
+				if e != nil
+				{
+					ret e
+				}
+				if value == nil
+				{
+					break
+				}
+				self.set(value, classicPropertyKey(value.ID))
+			}
+		}
+	}
+}
+
+fn scopedProperties(format:Format, chunk:Chunk, parents:[]Chunk, depth:int64, stream:StreamCursor, localIDs:[][]byte, before:int64) []Assignment, error
+{
+	if chunk == nil
+	{
+		ret new([]Assignment), nil
+	}
+	if format != Format.IFF85
+	{
+		out = new([]Assignment)
+		if chunk.Kind != Kind.Form
+		{
+			ret out, nil
+		}
+		scan = new scopeScan(chunk, stream, depth)
+		for
+		{
+			entry, e = scan.next(maximumOffset)
+			if e != nil
+			{
+				ret nil, e
+			}
+			if entry == nil
+			{
+				ret out, nil
+			}
+			if entry.Kind == Kind.Property
+			{
+				append(out, newAssignment(entry.Type, entry.ValueOffset, entry.ValueSize))
+			}
+		}
+	}
+	if chunk.Kind != Kind.Form and chunk.Kind != Kind.List
+	{
+		ret new([]Assignment), nil
+	}
+	classic = new classicAssignments(localIDs)
+	for i = 0; i <= depth; i += 1
+	{
+		owner = chunk
+		cutoff = before
+		if i != depth
+		{
+			if stream == nil
+			{
+				owner = parents[i]
+			}
+			else
+			{
+				owner = stream.frames[i].chunk
+			}
+			// Later siblings of every enclosing group follow this object.
+			cutoff = chunk.Offset
+		}
+		if len(localIDs) != 0 and owner.Kind == Kind.Form and chunk.Kind == Kind.Form and binary.Equal(owner.Type, chunk.Type)
+		{
+			e = classic.assignLocal(new scopeScan(owner, stream, i), cutoff)
+			if e != nil
+			{
+				ret nil, e
+			}
+		}
+		else if owner.Kind == Kind.List
+		{
+			typeID = chunk.Type
+			if chunk.Kind == Kind.List
+			{
+				if i != depth
+				{
+					continue
+				}
+				typeID = strbytes("LIST")
+				cutoff = maximumOffset
+			}
+			e = classic.assignShared(new scopeScan(owner, stream, i), typeID, cutoff)
+			if e != nil
+			{
+				ret nil, e
+			}
+		}
+	}
+	ret classic.values, nil
+}
+
+extend class Traversal
+{
+	// Properties returns the assignments visible in the current object.
+	// In classic IFF, localIDs are the application's known local property
+	// IDs, and before is the affected child's offset or the end of the form.
+	// A nested FORM inherits same-type local properties at its point of entry.
+	// Modern properties apply throughout their immediate enclosing form.
+	fn Properties(localIDs:[][]byte, before:int64) []Assignment
+	{
+		out, _ = scopedProperties(self.format, self.current, self.parents, self.depth, nil, localIDs, before)
+		ret out
+	}
+}
+
+extend class StreamCursor
+{
+	// Properties uses the same scope rules as Traversal.Properties and leaves
+	// the cursor position intact. Replayed headers count towards MaxChunks.
+	// Property values remain in the source and can be read via ReadAt.
+	fn Properties(localIDs:[][]byte, before:int64) []Assignment, error
+	{
+		ret scopedProperties(self.document.Format, self.current, nil, self.depth, self, localIDs, before)
+	}
+}

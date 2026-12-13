@@ -1,0 +1,1367 @@
+@inc os
+@mod mehc
+@inc compiler
+@inc strings
+@inc json
+@inc script
+@inc object
+@inc fs
+
+// build_mehk executes the immutable declarative plan returned by a root
+// mehkfile.
+
+// TargetSpec is one binary or library from the mehkfile graph, with the
+// directory (relative to the project root) holding its sources.
+class TargetSpec
+{
+	path:string
+	name:string
+	kind:string
+	sources:[]string
+	policy:json.JsonValue
+
+	fn init()
+	{
+		self.kind = "binary"
+		self.sources = new([]string)
+		self.policy = json.NewNull()
+	}
+}
+
+// checkoutBuildOptions selects repository sources before build-file evaluation.
+// Linker selection follows the same defaults as ordinary projects.
+fn checkoutBuildOptions(dir:string, o:BuildOptions) BuildOptions
+{
+	if !isCompilerProject(dir)
+	{
+		ret o
+	}
+	needStdlib = len(o.stdlib) == 0
+	if !needStdlib
+	{
+		ret o
+	}
+	o = cloneBuildOptions(o)
+	if needStdlib
+	{
+		stdlib = dir + "/stdlib"
+		if !os.Isdir(stdlib)
+		{
+			stdlib = dir + "/../stdlib"
+		}
+		o.stdlib = canonicalPath(stdlib)
+	}
+	ret o
+}
+
+// buildProjectDirMehk builds a project directory that uses a mehkfile rather
+// than a separate source manifest.
+fn buildProjectDirMehk(dir:string, o:BuildOptions) int64
+{
+	node, ok = loadMehkHierarchy(dir, o)
+	if !ok
+	{
+		ret 1
+	}
+	if len(node.children) > 0 and len(o.output) > 0
+	{
+		diagnosticMessage("error: --output is unavailable for hierarchical builds")
+		ret 1
+	}
+	ret buildMehkHierarchy(node)
+}
+
+// Installation and packaging build the graph they already evaluated.
+fn buildLoadedMehkGraph(dir:string, graph:json.JsonValue, o:BuildOptions) int64
+{
+	prepareSourceVersions(dir, o)
+	o = checkoutBuildOptions(dir, o)
+	if !validateMehkModule(dir, graph)
+	{
+		ret 1
+	}
+	if mehkTestGraphOnly()
+	{
+		ret 0
+	}
+	if !graph.Get("projects").IsArray()
+	{
+		diagnosticMessage("error: mehkfile did not declare a build plan")
+		ret 1
+	}
+	ret buildDeclarativeProjects(dir, graph, o)
+}
+
+// validateMehkModule checks local module identity before hierarchy execution.
+fn validateMehkModule(dir:string, graph:json.JsonValue) bool
+{
+	if os.Exists(dir + "/meh.mod")
+	{
+		manifest, err = readModuleManifest(dir, true)
+		if len(err) > 0
+		{
+			diagnosticMessage("error: " + err)
+			ret false
+		}
+		projects = graph.Get("projects")
+		if projects.IsArray() and projects.Len() > 0
+		{
+			declared = projects.At(0).Get("module").Str()
+			if len(declared) > 0 and declared != manifest.name
+			{
+				diagnosticMessage("error: mehkfile module '" + declared + "' disagrees with meh.mod '" + manifest.name + "'")
+				ret false
+			}
+		}
+	}
+	ret true
+}
+
+// graphTargets normalises legacy and declarative target records.
+fn graphTargets(arr:json.JsonValue) []TargetSpec
+{
+	out = new([]TargetSpec)
+	if !arr.IsArray()
+	{
+		ret out
+	}
+	for i = 0; i < arr.Len(); i += 1
+	{
+		v = arr.At(i)
+		t = new TargetSpec
+		if v.IsString()
+		{
+			t.name = v.Str()
+			t.path = ""
+		}
+		else
+		{
+			t.name = v.Get("name").Str()
+			t.path = v.Get("path").Str()
+			if v.Get("kind").IsString()
+			{
+				t.kind = v.Get("kind").Str()
+			}
+			sources = v.Get("sources")
+			if sources.IsArray()
+			{
+				for j = 0; j < sources.Len(); j += 1
+				{
+					if sources.At(j).IsString()
+					{
+						append(t.sources, sources.At(j).Str())
+					}
+				}
+			}
+			t.policy = v
+		}
+		append(out, t)
+	}
+	ret out
+}
+
+// buildDeclarativeProjects executes the already-frozen project list. Source
+// ownership belongs to targets; hierarchy traversal is handled separately.
+fn buildDeclarativeProjects(dir:string, graph:json.JsonValue, o:BuildOptions) int64
+{
+	// The plan owns the location of the images it generates, so resolve its
+	// declared build directory before any of them are built or published.
+	o = cloneBuildOptions(checkoutBuildOptions(dir, o))
+	o.outputDir = planBuildDir(graph)
+	// A newly built mehc must package libraries for its own reported source
+	// version, even when the compiler doing this build has an older version.
+	if isCompilerProject(dir)
+	{
+		o.sharedCompilerVersion = compiler.SourceVersion(dir)
+	}
+	projects = graph.Get("projects")
+	if projects.Len() == 0
+	{
+		if graph.Get("children").Len() == 0
+		{
+			diagnosticMessage("warning: empty mehkfile; no build run")
+		}
+		if graph.Get("children").Len() > 0 and mehkDeclaresHook(graph, "after")
+		{
+			ret runMehkAfter(dir, o)
+		}
+		ret 0
+	}
+	if len(o.output) > 0
+	{
+		targetCount:int64 = 0
+		for i = 0; i < projects.Len(); i += 1
+		{
+			targetCount += len(graphTargets(projects.At(i).Get("targets")))
+		}
+		if targetCount != 1
+		{
+			diagnosticMessage("error: --output requires exactly one build target; omit --output to build the complete plan")
+			ret 1
+		}
+	}
+	// Discover every declared source worktree before compiling the plan's
+	// libraries or targets, including nested repositories and stdlib overrides.
+	for i = 0; i < projects.Len(); i += 1
+	{
+		for target = graphTargets(projects.At(i).Get("targets"))
+		{
+			no = applyDeclarativeTargetPolicy(dir, target, o)
+			no = promptInstallMissingToolchain(no)
+			if len(no.toolchainError) > 0
+			{
+				diagnosticMessage(no.toolchainError)
+				ret 1
+			}
+			for source = target.sources
+			{
+				prepareSourceVersions(resolveDeclarativePath(dir, source), no)
+			}
+		}
+	}
+	buildPlanLibraries = isCompilerProject(dir) or !nativeMehTarget(selectedTarget(o))
+	pairs = new(map[string]RuntimeProviderPair)
+	if o.installProviderPairs != nil
+	{
+		pairs = o.installProviderPairs.pairs
+	}
+	for i = 0; i < projects.Len(); i += 1
+	{
+		for target = graphTargets(projects.At(i).Get("targets"))
+		{
+			if target.kind == "static"
+			{
+				continue
+			}
+			no = applyDeclarativeTargetPolicy(dir, target, o)
+			if !planRequestsExternalRuntime(no)
+			{
+				continue
+			}
+			key = runtimeProviderCohortKey(no)
+			pair = pairs[key]
+			if pair == nil
+			{
+				pair = new RuntimeProviderPair
+			}
+			if buildPlanLibraries
+			{
+				if len(pair.runtime) == 0
+				{
+					path, status = buildExternalSharedRuntime(dir, no)
+					if status != 0
+					{
+						ret status
+					}
+					pair.runtime = path
+				}
+				if !no.staticStdlib and len(pair.stdlib) == 0
+				{
+					path, status = buildExternalSharedStdlib(dir, no, pair.runtime)
+					if status != 0
+					{
+						ret status
+					}
+					pair.stdlib = path
+				}
+				if o.installProviderPairs != nil and ensuredInstallProviderPair(pair, no) != 0
+				{
+					ret 1
+				}
+			}
+			else if len(pair.runtime) == 0 or (!no.staticStdlib and len(pair.stdlib) == 0)
+			{
+				runtime, stdlib = findInstalledMehLibraries(dir, no, !no.staticStdlib)
+				if len(runtime) == 0
+				{
+					ret 1
+				}
+				pair.runtime = runtime
+				pair.stdlib = stdlib
+				pair.inputs = no.linkInputs
+			}
+			pairs[key] = pair
+		}
+	}
+	for i = 0; i < projects.Len(); i += 1
+	{
+		project = projects.At(i)
+		targets = graphTargets(project.Get("targets"))
+		for target = targets
+		{
+			if len(target.sources) == 0
+			{
+				diagnosticMessage("error: target '" + target.name + "' has no sources")
+				ret 1
+			}
+			no = applyDeclarativeTargetPolicy(dir, target, o)
+			// The project's module path is the stable identity for exported
+			// shared-library types; --override permits an explicit --module-path.
+			if declarativeSettingWins(no, no.modulePathExplicit)
+			{
+				module = project.Get("module").Str()
+				if len(module) > 0
+				{
+					no.modulePath = module
+				}
+			}
+			if len(o.output) > 0
+			{
+				no.output = o.output
+			}
+			else
+			{
+				no.output = declarativeTargetOutput(dir, target, no)
+				if os.Mkdirall(os.Dir(no.output), 0o755) != nil
+				{
+					diagnosticMessage("error: could not create target output directory '" + os.Dir(no.output) + "'")
+					ret 1
+				}
+			}
+			no.sharedLibrary = target.kind == "shared"
+			// Each target and diagnostic cohort owns one runtime across its
+			// executable, shared images and static archive members.
+			pair = pairs[runtimeProviderCohortKey(no)]
+			if pair != nil and planRequestsExternalRuntime(no)
+			{
+				no.externalRuntimePath = pair.runtime
+				if !no.staticStdlib
+				{
+					no.externalStdlibPath = pair.stdlib
+				}
+				no.providerCompanions = buildPlanLibraries and o.output != ""
+			}
+			if isCompilerProject(dir) and target.kind == "binary" and planRequestsExternalRuntime(no) and !amd64WindowsTarget(selectedTarget(no))
+			{
+				loader = "$ORIGIN"
+				if isAppleTarget(selectedTarget(no))
+				{
+					loader = "@loader_path"
+				}
+				install = project.Get("install")
+				rel, e = os.Rel(os.PathJoin("/", planInstallRoot(install.Get("bin"), "bin")), os.PathJoin("/", planInstallRoot(install.Get("lib"), "lib")))
+				if e != nil
+				{
+					diagnosticMessage("error: could not resolve compiler installation layout: " + e.str())
+					ret 1
+				}
+				installPath = loader + "/" + os.ToSlash(rel)
+				// Installed release tools must prefer the providers shipped alongside them
+				// over build-directory libraries left behind in a shared build workspace.
+				append(no.compilerLibraryPaths, installPath)
+				// Resolve from the published executable, never its private link image.
+				for provider = [no.externalStdlibPath, no.externalRuntimePath]
+				{
+					if len(provider) == 0 or (provider == no.externalRuntimePath and no.staticRuntime) or (provider == no.externalStdlibPath and no.staticStdlib)
+					{
+						continue
+					}
+					directory = os.Dir(provider)
+					// Explicit outputs receive freshly copied sidecars after linking.
+					if len(o.output) > 0
+					{
+						directory = os.Dir(no.output)
+					}
+					rel, e = os.Rel(canonicalPath(os.Dir(no.output)), canonicalPath(directory))
+					if e != nil
+					{
+						diagnosticMessage("error: could not resolve compiler provider layout: " + e.str())
+						ret 1
+					}
+					providerPath = loader + "/" + os.ToSlash(rel)
+					if !listContains(no.compilerLibraryPaths, providerPath)
+					{
+						append(no.compilerLibraryPaths, providerPath)
+					}
+				}
+			}
+			if target.kind == "binary" and planRequestsExternalRuntime(no) and !amd64WindowsTarget(selectedTarget(no))
+			{
+				install = project.Get("install")
+				binRoot = planInstallRoot(install.Get("bin"), "bin")
+				libRoot = planInstallRoot(install.Get("lib"), "lib")
+				rel, relError = os.Rel(os.PathJoin("/", binRoot), os.PathJoin("/", libRoot))
+				if relError == nil
+				{
+					loader = "$ORIGIN"
+					if isAppleTarget(selectedTarget(no))
+					{
+						loader = "@loader_path"
+					}
+					path = loader + "/" + os.ToSlash(rel)
+					// Provider paths already include the normal installation layout.
+					// Keep custom layouts last without repeating an earlier search path.
+					if !listContains(executableLibraryPaths(no, selectedTarget(no), true), path)
+					{
+						append(no.linkArgs, "-Wl,-rpath," + path)
+					}
+				}
+			}
+			rc = buildDeclaredTarget(dir, target, no)
+			if rc != 0
+			{
+				ret rc
+			}
+		}
+	}
+	if mehkDeclaresHook(graph, "after")
+	{
+		ret runMehkAfter(dir, o)
+	}
+	ret 0
+}
+
+// mehkDeclaresHook reports whether the frozen plan declares a lifecycle hook
+// that the driver must run as a separate pass.
+fn mehkDeclaresHook(graph:json.JsonValue, name:string) bool
+{
+	hooks = graph.Get("hooks")
+	if !hooks.IsArray()
+	{
+		ret false
+	}
+	for i = 0; i < hooks.Len(); i += 1
+	{
+		if hooks.At(i).Str() == name
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// runMehkAfter re-evaluates the plan in the frozen after() pass. It has no
+// build side effects; the hook only performs declared filesystem operations.
+fn runMehkAfter(dir:string, o:BuildOptions) int64
+{
+	prepared = o.planContext
+	if prepared == nil
+	{
+		diagnosticMessage("error: missing context for post-build hook")
+		ret 1
+	}
+	oldAfter, hadAfter = os.Getenv("MEHK_AFTER")
+	setError = os.Setenv("MEHK_AFTER", "1")
+	if setError != nil
+	{
+		diagnosticMessage("error: " + setError.str())
+		ret 1
+	}
+	_, ok = runCapturedMehkfile(dir + "/mehkfile", o, prepared)
+	if hadAfter
+	{
+		os.Setenv("MEHK_AFTER", oldAfter)
+	}
+	else
+	{
+		os.Unsetenv("MEHK_AFTER")
+	}
+	if !ok
+	{
+		ret 1
+	}
+	ret 0
+}
+
+fn buildDeclaredTarget(dir:string, target:TargetSpec, o:BuildOptions) int64
+{
+	if len(target.sources) == 1
+	{
+		source = target.sources[0]
+		path = resolveDeclarativePath(dir, source)
+		if os.Isdir(path)
+		{
+			ret buildSourceDirectory(path, o)
+		}
+		o.sourceDirectory = strings.ContainsAny(os.Base(source), "*?[") and !strings.ContainsAny(os.Dir(source), "*?[")
+	}
+	files, native, ok = declaredTargetFiles(dir, target.sources, o)
+	if !ok
+	{
+		ret 1
+	}
+	o.declaredNativeSources = native
+	ret cmdBuildFiles(files, o)
+}
+
+// planRequestsExternalRuntime reports whether the plan links every image
+// against one external shared runtime instead of embedding it. A binary-only
+// plan, such as the compiler itself, may opt in as well as a plan that
+// declares shared libraries.
+fn planRequestsExternalRuntime(o:BuildOptions) bool
+{
+	resolved = prepareBuildTarget(o)
+	ret !resolved.freestanding and (resolved.runtimeMode == "auto" or resolved.runtimeMode == "full") and resolved.sharedRuntime == "external"
+}
+
+fn nativeMehTarget(triple:string) bool
+{
+	host = hostTriple()
+	hostArch = strings.Split(host, "-")[0]
+	targetArch = strings.Split(triple, "-")[0]
+	if hostArch == "arm64"
+	{
+		hostArch = "aarch64"
+	}
+	if targetArch == "arm64"
+	{
+		targetArch = "aarch64"
+	}
+	ret hostArch == targetArch and targetOsName(host) == targetOsName(triple) and strings.Contains(host, "-musl") == strings.Contains(triple, "-musl")
+}
+
+fn ownedMehLibraryMatchesTarget(path:string, o:BuildOptions) bool
+{
+	data, e = readProviderImage(o, path)
+	if e != nil
+	{
+		ret false
+	}
+	ret installedMehLibraryDataMatchesTarget(data, selectedTarget(o))
+}
+
+fn installedMehLibraryDataMatchesTarget(data:[]byte, triple:string) bool
+{
+	parsed, parseError = object.Parse(data)
+	if parseError != nil or len(parsed.slices) != 0
+	{
+		ret false
+	}
+	if isAppleTarget(triple)
+	{
+		if parsed.format != object.FormatMachO or parsed.platform != 1 or parsed.minOS > targetimage.MacosVersionEncoding(targetimage.MacosTargetVersion(triple))
+		{
+			ret false
+		}
+		if strings.HasPrefix(triple, "aarch64-")
+		{
+			ret parsed.machine == 16777228
+		}
+		if strings.HasPrefix(triple, "x86_64-")
+		{
+			ret parsed.machine == 16777223
+		}
+		ret false
+	}
+	ret targetimage.ObjectMatchesTarget(parsed, triple)
+}
+
+// findInstalledMehLibraries uses the same search locations as a hosted
+// program, plus the compiler's own installation. A pair must come from one
+// directory so a runtime and standard library cannot be mixed accidentally.
+fn findInstalledMehLibraries(dir:string, o:BuildOptions, needStdlib:bool) string, string
+{
+	triple = selectedTarget(o)
+	dirs = new([]string)
+	if isAppleTarget(triple)
+	{
+		for variable = ["DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LIBRARY_PATH"]
+		{
+			value, present = os.Getenv(variable)
+			if present
+			{
+				for path = splitColon(value)
+				{
+					if len(path) > 0
+					{
+						append(dirs, path)
+					}
+				}
+			}
+		}
+	}
+	else
+	{
+		for variable = ["LD_LIBRARY_PATH", "LIBRARY_PATH"]
+		{
+			value, present = os.Getenv(variable)
+			if present
+			{
+				for path = splitColon(value)
+				{
+					if len(path) > 0
+					{
+						append(dirs, path)
+					}
+				}
+			}
+		}
+	}
+	append(dirs, dir)
+	append(dirs, os.PathJoin(dir, "../lib"))
+	if len(o.sysroot) > 0
+	{
+		append(dirs, os.PathJoin(o.sysroot, "lib"))
+		append(dirs, os.PathJoin(o.sysroot, "usr/lib"))
+	}
+	if nativeMehTarget(triple)
+	{
+		append(dirs, exeDir())
+		append(dirs, os.PathJoin(exeDir(), "../lib"))
+		for path = ["/usr/local/meh/lib", "/usr/local/lib", "/opt/homebrew/lib", "/usr/lib", "/lib", "/usr/lib64", "/lib64"]
+		{
+			append(dirs, path)
+		}
+		if targetOsName(triple) == "linux"
+		{
+			arch = strings.Split(triple, "-")[0]
+			append(dirs, "/usr/lib/" + arch + "-linux-gnu")
+			append(dirs, "/lib/" + arch + "-linux-gnu")
+		}
+	}
+	for directory = dirs
+	{
+		runtime = os.PathJoin(directory, runtimeProviderFilename("runtime", o))
+		stdlib = os.PathJoin(directory, runtimeProviderFilename("std", o))
+		if !os.Isreg(runtime) or (needStdlib and !os.Isreg(stdlib))
+		{
+			continue
+		}
+		if amd64WindowsTarget(triple) and (!os.Isreg(windowsImportLibraryPath(runtime)) or (needStdlib and !os.Isreg(windowsImportLibraryPath(stdlib))))
+		{
+			continue
+		}
+		if !ownedMehLibraryMatchesTarget(runtime, o) or (needStdlib and !ownedMehLibraryMatchesTarget(stdlib, o))
+		{
+			continue
+		}
+		detail = runtimeProviderMatches(runtime, "runtime", o)
+		if len(detail) > 0
+		{
+			runtimeProviderFailure(runtime, detail, o)
+			ret "", ""
+		}
+		if needStdlib
+		{
+			detail = runtimeProviderMatches(stdlib, "std", o)
+			if len(detail) > 0
+			{
+				runtimeProviderFailure(stdlib, detail, o)
+				ret "", ""
+			}
+		}
+		if !installedProviderMetadataValid(runtime, o) or (needStdlib and !installedProviderMetadataValid(stdlib, o))
+		{
+			ret "", ""
+		}
+		runtime, runtimePathError = providerInputPath(o, runtime)
+		if runtimePathError != nil
+		{
+			diagnosticMessage("error: " + runtimePathError.str())
+			ret "", ""
+		}
+		if needStdlib
+		{
+			stdlib, stdlibPathError = providerInputPath(o, stdlib)
+			if stdlibPathError != nil
+			{
+				diagnosticMessage("error: " + stdlibPathError.str())
+				ret "", ""
+			}
+		}
+		else
+		{
+			stdlib = ""
+		}
+		ret runtime, stdlib
+	}
+	if runtimeDiagnosticsPolicy(o) != 0
+	{
+		ret buildCachedDiagnosticProviders(o, needStdlib)
+	}
+	diagnosticMessage("error: could not find compatible shared Meh libraries for target '" + triple + "'")
+	libraries = runtimeProviderFilename("runtime", o)
+	if needStdlib
+	{
+		libraries = libraries + " and " + runtimeProviderFilename("std", o)
+	}
+	diagnosticMessage("error: install " + libraries + " in the compiler's lib directory or a system library directory, or set the loader library path")
+	diagnosticMessage("error: use --static-runtime --static-stdlib to embed both libraries")
+	ret "", ""
+}
+
+fn declarativeMehLibraryPaths(dir:string, o:BuildOptions) string, string
+{
+	if isCompilerProject(dir) or !nativeMehTarget(selectedTarget(o))
+	{
+		runtime = declarativeRuntimeOutput(dir, o)
+		stdlibLibrary = ""
+		if !o.staticStdlib
+		{
+			stdlibLibrary = declarativeStdlibOutput(dir, o)
+		}
+		probe = cloneBuildOptions(o)
+		probe.externalRuntimePath = runtime
+		probe.externalStdlibPath = stdlibLibrary
+		if os.Exists(runtime) and (len(stdlibLibrary) == 0 or os.Exists(stdlibLibrary)) and !runtimeProviderPathsValid(probe)
+		{
+			ret "", ""
+		}
+		ret runtime, stdlibLibrary
+	}
+	runtime, stdlibLibrary = findInstalledMehLibraries(dir, prepareBuildTarget(o), !o.staticStdlib)
+	ret runtime, stdlibLibrary
+}
+
+// buildExternalSharedRuntime builds the Meh runtime itself as one shared image
+// for the plan. Declared libraries link to its install-name-relative path and
+// packages stage it beside them.
+fn buildExternalSharedRuntime(dir:string, o:BuildOptions) string, int64
+{
+	no = cloneBuildOptions(o)
+	no.replaceProviderCompanions = o.force
+	no.force = false
+	ret buildSharedRuntimeOutput(dir, no, false)
+}
+
+// cacheOwned is operation state granted only by a locked cache producer.
+fn buildSharedRuntimeOutput(dir:string, o:BuildOptions, cacheOwned:bool) string, int64
+{
+	stdlib = stdlibOrDiePath(o.stdlib)
+	runtimeDir = findRuntimeSourceDir(o.runtimeDir, stdlib)
+	if len(runtimeDir) == 0
+	{
+		diagnosticMessage("error: could not find Meh runtime source; pass --runtime-dir <path> or set MEH_RUNTIME")
+		ret "", 1
+	}
+	cache = os.PathJoin(os.PathJoin(os.PathJoin(os.PathJoin(artifactCacheRoot(), "runtime"), targetCacheLeaf(selectedTarget(o))), runtimeDiagnosticsFlavour(o)), hashStr(dir))
+	if os.Mkdirall(cache, 0o755) != nil
+	{
+		diagnosticMessage("error: could not create shared runtime directory")
+		ret "", 1
+	}
+	// The wrapper imports the real runtime once through the ordinary module
+	// loader. Building runtime.meh directly would make the prelude merge its
+	// sibling sources a second time.
+	source = os.PathJoin(cache, "meh_runtime_external.meh")
+	text = "@inc runtime\n@mod runtime\nfn MehCompilerABI() int64 { ret " + compilerAbiValue().str() + " }\n" + runtimeDiagnosticsWrapper("runtime", o)
+	if os.Writefile(source, text) != nil
+	{
+		diagnosticMessage("error: could not write shared runtime wrapper")
+		ret "", 1
+	}
+	no = cloneBuildOptions(o)
+	clearMehkPlan(no)
+	if usesInternalDarwinLink(o)
+	{
+		no.debugInfo = false
+	}
+	no.sharedLibrary = true
+	no.emitAsm = false
+	no.staticLink = false
+	no.stripMode = "auto"
+	no.frameworks = new([]string)
+	no.linkArgs = new([]string)
+	no.extraArgs = new([]string)
+	no.libraryWholeObject = true
+	no.libraryNativeSources = new([]string)
+	no.externalRuntimePath = ""
+	no.externalStdlibPath = ""
+	no.sharedRuntime = "embedded"
+	no.sharedRuntimeExplicit = false
+	no.staticRuntime = false
+	no.staticStdlib = true
+	no.libraryNameOverride = "meh_runtime"
+	if !ensureDeclarativeMehLibraryDir(dir, no)
+	{
+		ret "", 1
+	}
+	no.output = declarativeRuntimeOutput(dir, no)
+	no.cacheOutputOwned = cacheOwned
+	rc = cmdBuildSharedMehLibrary([source], no)
+	if rc != 0
+	{
+		ret "", rc
+	}
+	ret no.output, 0
+}
+
+// Build with the target's shared provider support.
+fn cmdBuildSharedMehLibrary(files:[]string, o:BuildOptions) int64
+{
+	// Generated providers already have target-specific directories. Their
+	// callers consume the explicit path, without the final output's suffix.
+	o.outputSuffix = ""
+	profileStart = compiler.TracePhaseBegin(o.output, "meh-library")
+	if !supportsSharedMehBackend(o)
+	{
+		compiler.TracePhaseEnd(o.output, "meh-library", profileStart, false)
+		ret 1
+	}
+	ranSubprocess, subRC = runProviderBuildSubprocess(files, o)
+	if ranSubprocess
+	{
+		compiler.TracePhaseEnd(o.output, "meh-library", profileStart, subRC == 0)
+		ret subRC
+	}
+	rc = cmdBuildFiles(files, o)
+	compiler.TracePhaseEnd(o.output, "meh-library", profileStart, rc == 0)
+	ret rc
+}
+
+// planBuildDir returns the directory a plan declared through mehk.OutputDir
+// for the Meh libraries it generates, or "" when it declared none.
+fn planBuildDir(graph:json.JsonValue) string
+{
+	projects = graph.Get("projects")
+	if !projects.IsArray()
+	{
+		ret ""
+	}
+	for i = 0; i < projects.Len(); i += 1
+	{
+		declared = projects.At(i).Get("outputDir")
+		if declared.IsString() and len(declared.Str()) > 0
+		{
+			ret declared.Str()
+		}
+	}
+	ret ""
+}
+
+// declarativeMehLibraryDir returns the directory holding the plan's generated
+// runtime and standard-library images. A declared output directory gives each
+// target its own platform and architecture subdirectory, so cross builds for
+// several targets can share one checkout; without one the images stay beside
+// the project's declared outputs.
+fn declarativeMehLibraryDir(dir:string, o:BuildOptions) string
+{
+	base = dir
+	if len(o.outputDir) > 0
+	{
+		base = os.PathJoin(dir, o.outputDir)
+	}
+	flavour = runtimeDiagnosticsFlavour(o)
+	if o.packRelativeRelocs
+	{
+		flavour += "-relr"
+	}
+	ret os.PathJoin(os.PathJoin(base, targetCacheLeaf(selectedTarget(o))), flavour)
+}
+
+// ensureDeclarativeMehLibraryDir creates the directory that will hold the
+// generated images, including the headers published beside them.
+fn ensureDeclarativeMehLibraryDir(dir:string, o:BuildOptions) bool
+{
+	target = declarativeMehLibraryDir(dir, o)
+	if os.Mkdirall(target, 0o755) != nil
+	{
+		diagnosticMessage("error: could not create build directory '" + target + "'")
+		ret false
+	}
+	ret true
+}
+
+// Auto keeps the distribution's ordinary names. Diagnostic names and matching
+// install names keep an optional provider separate from the release runtime.
+fn declarativeRuntimeOutput(dir:string, o:BuildOptions) string
+{
+	target = new TargetSpec
+	target.kind = "shared"
+	target.name = runtimeProviderStem("runtime", o)
+	no = cloneBuildOptions(o)
+	no.outputSuffix = ""
+	ret declarativeTargetOutputIn(declarativeMehLibraryDir(dir, no), target, no)
+}
+
+// buildExternalSharedStdlib compiles the installed hosted modules from the
+// same standard-library tree as the requesting build. Runtime imports remain
+// in libmeh_runtime; this image owns the remaining standard modules.
+fn buildExternalSharedStdlib(dir:string, o:BuildOptions, runtime:string) string, int64
+{
+	no = cloneBuildOptions(o)
+	no.replaceProviderCompanions = o.force
+	no.force = false
+	ret buildSharedStdlibOutput(dir, no, runtime, false)
+}
+
+fn directoryHasMehSources(dir:string) bool
+{
+	entries, e = os.Readdir(dir)
+	if e != nil
+	{
+		ret false
+	}
+	for entry = entries
+	{
+		if strings.HasSuffix(entry, ".meh") and os.Isreg(os.PathJoin(dir, entry))
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn buildSharedStdlibOutput(dir:string, o:BuildOptions, runtime:string, cacheOwned:bool) string, int64
+{
+	stdlib = stdlibOrDiePath(o.stdlib)
+	entries, readError = os.Readdir(stdlib)
+	if readError != nil
+	{
+		diagnosticMessage("error: could not list standard library: " + readError.str())
+		ret "", 1
+	}
+	modules = new([]string)
+	for name = entries
+	{
+		if name == "runtime" or name == "kernel"
+		{
+			continue
+		}
+		full = os.PathJoin(stdlib, name)
+		if os.Isdir(full) and directoryHasMehSources(full) and len(StdlibModulePath(name, stdlib)) > 0
+		{
+			append(modules, name)
+		}
+	}
+	modules = compiler.SortStrings(modules)
+	text = "@mod meh_std\n"
+	for name = modules
+	{
+		text = text + "@inc " + name + "\n"
+	}
+	text = text + "fn MehStdABI() int64 { ret " + stdlibAbiValue().str() + " }\n" + runtimeDiagnosticsWrapper("std", o)
+	if isAMD64NativeBackend(o) and amd64SharedStdlibTarget(selectedTarget(o))
+	{
+		text += "fn " + amd64StdlibIdentity + "() int64 { ret " + stdlibAbiValue().str() + " }\n"
+	}
+	cache = os.PathJoin(os.PathJoin(os.PathJoin(os.PathJoin(artifactCacheRoot(), "stdlib"), targetCacheLeaf(selectedTarget(o))), runtimeDiagnosticsFlavour(o)), hashStr(stdlib))
+	if os.Mkdirall(cache, 0o755) != nil
+	{
+		diagnosticMessage("error: could not create shared standard-library directory")
+		ret "", 1
+	}
+	source = os.PathJoin(cache, "meh_std_external.meh")
+	if os.Writefile(source, text) != nil
+	{
+		diagnosticMessage("error: could not write shared standard-library wrapper")
+		ret "", 1
+	}
+	no = cloneBuildOptions(o)
+	clearMehkPlan(no)
+	if usesInternalDarwinLink(o)
+	{
+		no.debugInfo = false
+	}
+	no.sharedLibrary = true
+	no.emitAsm = false
+	no.staticLink = false
+	no.stripMode = "auto"
+	no.frameworks = new([]string)
+	no.linkArgs = new([]string)
+	no.extraArgs = new([]string)
+	no.libraryWholeObject = true
+	no.libraryNativeSources = new([]string)
+	no.externalRuntimePath = runtime
+	no.externalStdlibPath = ""
+	no.libraryNameOverride = "meh_std"
+	no.sharedRuntime = "external"
+	no.sharedRuntimeExplicit = false
+	no.staticRuntime = false
+	no.staticStdlib = true
+	if !ensureDeclarativeMehLibraryDir(dir, no)
+	{
+		ret "", 1
+	}
+	no.output = declarativeStdlibOutput(dir, no)
+	no.cacheOutputOwned = cacheOwned
+	rc = cmdBuildSharedMehLibrary([source], no)
+	if rc != 0
+	{
+		ret "", rc
+	}
+	ret no.output, 0
+}
+
+fn declarativeStdlibOutput(dir:string, o:BuildOptions) string
+{
+	target = new TargetSpec
+	target.kind = "shared"
+	target.name = runtimeProviderStem("std", o)
+	no = cloneBuildOptions(o)
+	no.outputSuffix = ""
+	ret declarativeTargetOutputIn(declarativeMehLibraryDir(dir, no), target, no)
+}
+
+fn declaredTargetFiles(dir:string, sources:[]string, o:BuildOptions) []string, []string, bool
+{
+	files = new([]string)
+	native = new([]string)
+	seen = new(map[string]bool)
+	for source = sources
+	{
+		path = resolveDeclarativePath(dir, source)
+		selected, sidecars, e = declaredSourceFiles(path, selectedTarget(o))
+		if e != ""
+		{
+			diagnosticMessage("error: " + e)
+			ret files, native, false
+		}
+		for file = selected
+		{
+			if seen[file]
+			{
+				continue
+			}
+			seen[file] = true
+			append(files, file)
+		}
+		for file = sidecars
+		{
+			if seen[file]
+			{
+				continue
+			}
+			seen[file] = true
+			append(native, file)
+		}
+	}
+	if len(files) == 0
+	{
+		diagnosticMessage("error: target has no Meh sources")
+		ret files, native, false
+	}
+	ret files, native, true
+}
+
+fn declaredSourceFiles(path:string, target:string) []string, []string, string
+{
+	files = new([]string)
+	native = new([]string)
+	if os.Isdir(path)
+	{
+		files, e = projectFiles(path, target)
+		if e != ""
+		{
+			ret files, native, e
+		}
+		entries, readError = os.Readdir(path)
+		if readError != nil
+		{
+			ret files, native, readError.str()
+		}
+		for name = compiler.SortStrings(entries)
+		{
+			file = os.PathJoin(path, name)
+			if len(nativeSourceKind(name)) > 0 and os.Isreg(file)
+			{
+				append(native, file)
+			}
+		}
+	}
+	else if os.Isreg(path)
+	{
+		if len(declaredNativeSourceKind(path)) > 0
+		{
+			append(native, path)
+		}
+		else
+		{
+			append(files, path)
+		}
+	}
+	else if strings.ContainsAny(path, "*?[")
+	{
+		matches, e = fs.Glob(path)
+		if e != nil
+		{
+			ret files, native, "invalid source pattern " + path + ": " + e.str()
+		}
+		for file = matches
+		{
+			if !os.Isreg(file)
+			{
+				continue
+			}
+			if strings.HasSuffix(file, ".meh")
+			{
+				append(files, file)
+			}
+			else if len(declaredNativeSourceKind(file)) > 0
+			{
+				append(native, file)
+			}
+		}
+		files = compiler.SelectSourceVariants(files, target)
+		if len(files) == 0 and len(native) == 0
+		{
+			ret files, native, "source pattern matched no sources: " + path
+		}
+	}
+	else
+	{
+		ret files, native, "source path does not exist: " + path
+	}
+	ret files, native, ""
+}
+
+fn declarativeTargetOutput(dir:string, target:TargetSpec, o:BuildOptions) string
+{
+	if o.command == "package" and len(o.outputDir) > 0
+	{
+		ret declarativeTargetOutputIn(declarativeMehLibraryDir(dir, o), target, o)
+	}
+	ret declarativeTargetOutputIn(dir, target, o)
+}
+
+// declarativeTargetOutputIn places a target's image in rootDir rather than the
+// project root, so a plan can keep its generated Meh libraries in a directory
+// of their own.
+fn declarativeTargetOutputIn(rootDir:string, target:TargetSpec, o:BuildOptions) string
+{
+	triple = selectedTarget(o)
+	path = ""
+	if target.kind == "static"
+	{
+		if strings.IndexOf(triple, "windows") >= 0
+		{
+			path = os.PathJoin(rootDir, target.name + ".lib")
+		}
+		else
+		{
+			path = os.PathJoin(rootDir, "lib" + target.name + ".a")
+		}
+	}
+	else if target.kind == "shared"
+	{
+		if strings.IndexOf(triple, "windows") >= 0
+		{
+			path = os.PathJoin(rootDir, target.name + ".dll")
+		}
+		else if strings.IndexOf(triple, "darwin") >= 0 or strings.IndexOf(triple, "apple") >= 0
+		{
+			path = os.PathJoin(rootDir, "lib" + target.name + ".dylib")
+		}
+		else
+		{
+			path = os.PathJoin(rootDir, "lib" + target.name + ".so")
+		}
+	}
+	else
+	{
+		path = os.PathJoin(rootDir, target.name)
+	}
+	if target.kind == "binary" and amd64WindowsTarget(triple) and !strings.HasSuffix(strings.ToLower(path), ".exe")
+	{
+		path += ".exe"
+	}
+	ret suffixedBuildOutput(path, o.outputSuffix)
+}
+
+// firstRootName returns the name of the first path-empty target of the given
+// kind (binary, or library when libKind), reporting whether one exists.
+fn firstRootName(graph:json.JsonValue, libKind:bool) string, bool
+{
+	key = "binaries"
+	if libKind
+	{
+		key = "libraries"
+	}
+	ts = graphTargets(graph.Get(key))
+	for i = 0; i < len(ts); i += 1
+	{
+		if len(ts[i].path) == 0
+		{
+			ret ts[i].name, true
+		}
+	}
+	ret "", false
+}
+
+// mehkGraph evaluates a mehkfile and parses its declarative graph.
+fn mehkGraph(path:string, o:BuildOptions) json.JsonValue, bool
+{
+	oldAction, hadAction = os.Getenv("MEHK_ACTION")
+	setError = os.Setenv("MEHK_ACTION", "graph")
+	if setError != nil
+	{
+		diagnosticMessage("error: " + setError.str())
+		ret json.NewNull(), false
+	}
+	prepared = new script.MehkPlan
+	inputs = prepared.inputs
+	so, ok = runCapturedMehkfile(path, o, prepared)
+	if hadAction
+	{
+		os.Setenv("MEHK_ACTION", oldAction)
+	}
+	else
+	{
+		os.Unsetenv("MEHK_ACTION")
+	}
+	if !ok
+	{
+		ret json.NewNull(), false
+	}
+	o.planContext = prepared
+	if len(strings.Trim(so)) == 0
+	{
+		// A declaration-only lifecycle is optional. An empty root mehkfile is a
+		// valid frozen plan with no projects rather than malformed controller
+		// output.
+		v = json.NewObject()
+		v.Set("projects", json.NewArray())
+		if !bindMehkPlan(v, inputs, o)
+		{
+			ret json.NewNull(), false
+		}
+		captureMehkGraph(v)
+		ret v, true
+	}
+	v, err = json.Parse(so)
+	if err != nil
+	{
+		diagnosticMessage("error: the mehkfile did not emit a valid build graph: " + err.str())
+		ret json.NewNull(), false
+	}
+	if !bindMehkPlan(v, inputs, o)
+	{
+		ret json.NewNull(), false
+	}
+	captureMehkGraph(v)
+	ret v, true
+}
+
+// captureMehkGraph is an internal regression hook. It deliberately has no
+// command-line surface: tests opt in through a private environment variable
+// and receive the parsed graph's canonical JSON, not controller stdout.
+fn captureMehkGraph(graph:json.JsonValue)
+{
+	path, enabled = os.Getenv("MEHK_TEST_CAPTURE_GRAPH")
+	if !enabled or len(path) == 0
+	{
+		ret
+	}
+	err = os.Writefile(path, canonicalMehkGraph(graph) + "\n")
+	if err != nil
+	{
+		diagnosticMessage("warning: could not capture mehk graph: " + err.str())
+	}
+}
+
+fn mehkTestGraphOnly() bool
+{
+	value, enabled = os.Getenv("MEHK_TEST_GRAPH_ONLY")
+	ret enabled and value == "1"
+}
+
+// canonicalMehkGraph normalises the stable Project graph schema for the
+// script-only regression capture hook.
+fn canonicalMehkGraph(graph:json.JsonValue) string
+{
+	copy = json.NewObject()
+	canonicalMehkField(copy, graph, "assets")
+	canonicalMehkField(copy, graph, "binaries")
+	canonicalMehkField(copy, graph, "children")
+	canonicalMehkField(copy, graph, "parentFirst")
+	canonicalMehkField(copy, graph, "deps")
+	canonicalMehkField(copy, graph, "directories")
+	canonicalMehkField(copy, graph, "downloads")
+	canonicalMehkField(copy, graph, "flags")
+	canonicalMehkField(copy, graph, "hooks")
+	canonicalMehkField(copy, graph, "install")
+	canonicalMehkField(copy, graph, "libraries")
+	canonicalMehkField(copy, graph, "module")
+	canonicalMehkField(copy, graph, "projects")
+	canonicalMehkField(copy, graph, "root")
+	canonicalMehkField(copy, graph, "script")
+	canonicalMehkField(copy, graph, "version")
+	ret json.Marshal(copy)
+}
+
+fn canonicalMehkField(out:json.JsonValue, graph:json.JsonValue, key:string)
+{
+	value = graph.Get(key)
+	if !value.IsNull()
+	{
+		out.Set(key, value)
+	}
+}
+
+// Interpret the held analysed mehkfile and return its JSON graph.
+fn runCapturedMehkfile(path:string, o:BuildOptions, prepared:script.MehkPlan) string, bool
+{
+	o = checkoutBuildOptions(dirOf(path), o)
+	stdlib = prepared.stdlib
+	if prepared.analyzer == nil
+	{
+		stdlib = stdlibOrDiePath(o.stdlib)
+	}
+	oldDir, hadDir = os.Getenv("MEHK_DIR")
+	setErr = os.Setenv("MEHK_DIR", dirOf(path))
+	if setErr != nil
+	{
+		diagnosticMessage("error: " + setErr.str())
+		ret "", false
+	}
+	runner = fn (_:string, _:string, _:string) int64
+	{
+		ret -1
+	}
+	out, err = "", ""
+	out, err = script.RunPreparedMehkPlan(path, stdlib, hostTriple(), runner, mehkPlatform(selectedTarget(o)), prepared)
+	if hadDir
+	{
+		os.Setenv("MEHK_DIR", oldDir)
+	}
+	else
+	{
+		os.Unsetenv("MEHK_DIR")
+	}
+	if len(err) > 0
+	{
+		diagnosticMessage(err)
+		ret "", false
+	}
+	ret out, true
+}
+
+fn mehkPlatform(triple:string) string
+{
+	if strings.IndexOf(triple, "darwin") >= 0 or strings.IndexOf(triple, "apple") >= 0
+	{
+		ret "Darwin"
+	}
+	if strings.IndexOf(triple, "freebsd") >= 0
+	{
+		ret "FreeBSD"
+	}
+	if strings.IndexOf(triple, "openbsd") >= 0
+	{
+		ret "OpenBSD"
+	}
+	if strings.IndexOf(triple, "netbsd") >= 0
+	{
+		ret "NetBSD"
+	}
+	if strings.IndexOf(triple, "windows") >= 0
+	{
+		ret "Windows"
+	}
+	ret "Linux"
+}
+
+fn bindMehkPlan(graph:json.JsonValue, inputs:compiler.SourceInputs, o:BuildOptions) bool
+{
+	if inputs == nil or !inputs.freeze()
+	{
+		diagnosticMessage("error: could not freeze mehk source context")
+		ret false
+	}
+	identity = cacheMehkPlanIdentity(inputs, canonicalMehkGraph(graph))
+	if len(identity) == 0
+	{
+		diagnosticMessage("error: could not identify captured mehk plan")
+		ret false
+	}
+	o.planInputs = inputs
+	o.planIdentity = identity
+	ret true
+}
+
+fn clearMehkPlan(o:BuildOptions)
+{
+	o.planInputs = nil
+	o.planContext = nil
+	o.planIdentity = ""
+}

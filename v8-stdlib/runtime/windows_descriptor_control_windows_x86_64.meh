@@ -1,0 +1,209 @@
+@mod runtime
+
+extern fn CreatePipe(readHandle:uint64, writeHandle:uint64, security:uint64, bufferSize:uint32) int32
+extern fn GetFileType(handle:uint64) uint32
+extern fn meh_windows_pipe_mode(handle:uint64) int64
+extern fn meh_windows_set_pipe_mode(handle:uint64, mode:uint32) int32
+
+fn windowsDescriptorDuplicate(fd:int64, minFd:int64) int64
+{
+	if minFd < 0 or minFd > 2147483647
+	{
+		ret -22
+	}
+	entry = windowsDescriptorAcquire(fd)
+	if entry == uint64(0)
+	{
+		ret -9
+	}
+	if windowsDescriptorIsSocket(entry)
+	{
+		result = windowsDescriptorInstallKind(windowsDescriptorHandle(entry), minFd, true, windowsDescriptorSocketKind, windowsDescriptorContext(entry), 0)
+		_ = windowsDescriptorRelease(entry)
+		ret result
+	}
+	clone = meh_windows_duplicate_handle(windowsDescriptorHandle(entry), 0)
+	result:int64
+	if clone == uint64(0)
+	{
+		result = -windowsFileErrno(GetLastError())
+	}
+	else
+	{
+		result = windowsDescriptorInstallKind(clone, minFd, true, windowsDescriptorFileKind, windowsDescriptorConsole(entry), windowsDescriptorFileType(entry))
+	}
+	_ = windowsDescriptorRelease(entry)
+	if result < 0 and clone != uint64(0)
+	{
+		_ = CloseHandle(clone)
+	}
+	ret result
+}
+
+fn windowsDescriptorDuplicateTo(fd:int64, target:int64) int64
+{
+	if fd < 0 or fd > 2147483647 or target < 0 or target > 2147483647
+	{
+		ret -9
+	}
+	table = meh_windows_descriptor_table()
+	meh_sched_queue_lock(table)
+	windowsDescriptorPrepare(table)
+	entry = windowsDescriptorAt(windowsDescriptorLink(table, fd), fd)
+	if entry == uint64(0)
+	{
+		meh_sched_queue_unlock(table)
+		ret -9
+	}
+	if fd == target
+	{
+		rawStore64(entry, windowsDescriptorCloseExecOffset, 0)
+		meh_sched_queue_unlock(table)
+		ret 0
+	}
+	kind = rawLoad64(entry, windowsDescriptorKindOffset)
+	clone = windowsDescriptorHandle(entry)
+	if kind == windowsDescriptorFileKind
+	{
+		clone = meh_windows_duplicate_handle(clone, 0)
+	}
+	if clone == uint64(0)
+	{
+		code = GetLastError()
+		meh_sched_queue_unlock(table)
+		ret -windowsFileErrno(code)
+	}
+	if target <= 2 and !windowsDescriptorSetStandard(target, clone, kind)
+	{
+		code = GetLastError()
+		meh_sched_queue_unlock(table)
+		if kind == windowsDescriptorFileKind
+		{
+			_ = CloseHandle(clone)
+		}
+		ret -windowsFileErrno(code)
+	}
+	link = windowsDescriptorLink(table, target)
+	displaced = windowsDescriptorAt(link, target)
+	if displaced != uint64(0)
+	{
+		rawStorePtr(link, 0, rawLoadPtr(displaced, 0))
+	}
+	windowsDescriptorInsert(link, target, clone, false, kind, windowsDescriptorContext(entry), windowsDescriptorFileType(entry))
+	meh_sched_queue_unlock(table)
+	if displaced != uint64(0)
+	{
+		_ = windowsDescriptorRelease(displaced)
+	}
+	ret 0
+}
+
+// This flag governs the explicit child handle list. Handles held
+// by the descriptor table itself are not made inheritable by this operation.
+fn windowsDescriptorCloseExec(fd:int64, update:bool, enabled:bool) int64
+{
+	if fd < 0 or fd > 2147483647
+	{
+		ret -9
+	}
+	table = meh_windows_descriptor_table()
+	meh_sched_queue_lock(table)
+	windowsDescriptorPrepare(table)
+	entry = windowsDescriptorAt(windowsDescriptorLink(table, fd), fd)
+	result:int64 = -9
+	if entry != uint64(0)
+	{
+		result = rawLoad64(entry, windowsDescriptorCloseExecOffset)
+		if update
+		{
+			flag:int64 = 0
+			if enabled
+			{
+				flag = 1
+			}
+			rawStore64(entry, windowsDescriptorCloseExecOffset, flag)
+		}
+	}
+	meh_sched_queue_unlock(table)
+	ret result
+}
+
+// On success the first two words of output contain the read and write
+// descriptors. Failure releases both native ends.
+fn windowsDescriptorCreatePipe(output:uint64) int64
+{
+	if CreatePipe(output, output + 8, 0, 0) == 0
+	{
+		ret -windowsFileErrno(GetLastError())
+	}
+	readHandle = rawLoadPtr(output, 0)
+	writeHandle = rawLoadPtr(output, 8)
+	readFd = windowsDescriptorInstallKind(readHandle, 3, true, windowsDescriptorFileKind, 0, windowsDescriptorPipeType)
+	if readFd < 0
+	{
+		_ = CloseHandle(readHandle)
+		_ = CloseHandle(writeHandle)
+		ret readFd
+	}
+	writeFd = windowsDescriptorInstallKind(writeHandle, 3, true, windowsDescriptorFileKind, 0, windowsDescriptorPipeType)
+	if writeFd < 0
+	{
+		_ = windowsDescriptorClose(readFd)
+		_ = CloseHandle(writeHandle)
+		ret writeFd
+	}
+	rawStore64(output, 0, readFd)
+	rawStore64(output, 8, writeFd)
+	ret 0
+}
+
+fn windowsDescriptorNonBlockingMode(fd:int64, update:bool, enabled:bool) int64
+{
+	entry = windowsDescriptorAcquire(fd)
+	if entry == uint64(0)
+	{
+		ret -9
+	}
+	handle = windowsDescriptorHandle(entry)
+	result:int64 = -95
+	// FILE_TYPE_PIPE also identifies the endpoints returned by CreatePipe.
+	if windowsDescriptorIsSocket(entry)
+	{
+		table = meh_windows_descriptor_table()
+		meh_sched_queue_lock(table)
+		state = windowsDescriptorContext(entry)
+		result = rawLoad32(state, windowsSocketStateMode)
+		if update
+		{
+			result = windowsSocketSetMode(handle, state + windowsSocketStateScratch, enabled)
+			if result == 0
+			{
+				mode:int64 = 0
+				if enabled
+				{
+					mode = 1
+				}
+				rawStore32(state, windowsSocketStateMode, mode)
+			}
+		}
+		meh_sched_queue_unlock(table)
+	}
+	else if windowsDescriptorFileType(entry) == windowsDescriptorPipeType
+	{
+		result = windowsFileIOResult(meh_windows_pipe_mode(handle))
+		if result >= 0 and update
+		{
+			mode = uint32(result) & 2 // Preserve byte versus message read mode.
+			if enabled
+			{
+				mode |= 1
+			}
+			if meh_windows_set_pipe_mode(handle, mode) == 0
+			{
+				result = -windowsFileErrno(GetLastError())
+			}
+		}
+	}
+	_ = windowsDescriptorRelease(entry)
+	ret result
+}

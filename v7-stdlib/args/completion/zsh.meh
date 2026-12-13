@@ -1,0 +1,23 @@
+@mod completion
+@inc args
+
+// GenerateZsh returns a Zsh completion script to source after compinit.
+fn GenerateZsh(program:string, root:args.Command) string
+{
+	fnName = "_" + sanitize(program)
+	out = shellWalker(fnName, root)
+	out = out + fnName + "() {
+    local -a candidates
+    local cur=$PREFIX lead= files=
+    " + fnName + "_scan \"${(@)words[2,CURRENT-1]}\"
+    if [[ -n $lead ]]; then
+        IPREFIX+=$lead
+        PREFIX=$cur
+    fi
+    (( ${#candidates} )) && compadd -a candidates
+    if [[ -n $files ]]; then _files; fi
+}
+"
+
+	ret out + "compdef " + fnName + " " + shellQuote(program) + "\n"
+}

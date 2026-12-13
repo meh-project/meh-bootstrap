@@ -1,0 +1,101 @@
+@mod runtime
+
+// List runtime functions, ported from meh_runtime.cpp. Lists use the meh.list
+// layout: refcount@0, length@8, capacity@16, items@24. Elements occupy 8-byte
+// slots (pointers for refcounted types), so the list address and the element
+// addresses pass as uint64 exactly like the string functions.
+
+// listNew builds a list of count slots holding the item array at items
+// (borrowed, adopted by the list). The caller owns the fresh list.
+fn listNew(count:int64, items:uint64) []int
+{
+	list = rawAlloc(32)
+	rawStore32(list, 0, 1)
+	rawStore64(list, 8, count)
+	rawStore64(list, 16, count)
+	rawStorePtr(list, 24, items)
+	if runtimeLeakTrackingEnabled { leakRegister(list, 1, 32 + count * 8) }
+	ret rawWrap(list)
+}
+
+// listRetain increments a list's reference count, mirroring meh_list_retain.
+fn listRetain(addr:uint64)
+{
+	if addr == 0
+	{
+		ret
+	}
+	if rawLoad32(addr, 0) == 2147483647 { ret }
+	if runtimeDiagnosticsEnabled { _ = memoryTraceRef(addr, 1) }
+	else { _ = rawAtomicAdd32(addr, 1) }
+}
+
+// listGrow grows the item buffer so it holds at least length+1 slots, copying
+// the existing slots across, mirroring meh_list_grow.
+fn listGrow(addr:uint64, length:int64)
+{
+	capacity = rawLoad64(addr, 16)
+	newCap = capacity
+	if newCap == 0
+	{
+		newCap = 4
+	}
+	else
+	{
+		newCap = newCap * 2
+	}
+	for newCap <= length
+	{
+		newCap = newCap * 2
+	}
+	olditems = rawLoadPtr(addr, 24)
+	newitems = rawAlloc(uint(newCap) * 8)
+	for i = 0; i < capacity; i += 1
+	{
+		rawStore64(newitems, i * 8, rawLoad64(olditems, i * 8))
+	}
+	// Module-level list initialisers use an immortal static header and backing
+	// array. They are writable globals, but their backing storage is not owned
+	// by the allocator and must not be freed when the list first grows.
+	if rawLoad32(addr, 0) != 2147483647 { rawFree(olditems) }
+	rawStorePtr(addr, 24, newitems)
+	rawStore64(addr, 16, newCap)
+}
+
+fn listLastReference(addr:uint64) bool
+{
+	if addr == 0 or rawLoad32(addr, 0) == 2147483647 { ret false }
+	n:int64
+	if runtimeDiagnosticsEnabled { n = memoryTraceRef(addr, -1) }
+	else { n = rawAtomicAdd32(addr, -1) }
+	ret n == 0
+}
+
+// listReleaseWords releases a list whose slots need no element destructor.
+fn listReleaseWords(addr:uint64)
+{
+	if listLastReference(addr) { listTeardownFree(addr) }
+}
+
+// listReleaseStrings drops the string reference in each slot before freeing
+// the backing storage. Errors use the same reference-counted representation.
+fn listReleaseStrings(addr:uint64)
+{
+	if !listLastReference(addr) { ret }
+	length = rawLoad64(addr, 8)
+	items = rawLoadPtr(addr, 24)
+	for index = 0; index < length; index += 1
+	{
+		value = rawLoadPtr(items, index * 8)
+		rawStorePtr(items, index * 8, 0)
+		strRelease(value)
+	}
+	listTeardownFree(addr)
+}
+
+// listRelease decrements a list's reference count and releases each element
+// through the compiler's stub at releaseFn when the last reference is dropped.
+fn listRelease(addr:uint64, releaseFn:uint64)
+{
+	if listLastReference(addr) { listTeardown(addr, releaseFn) }
+}

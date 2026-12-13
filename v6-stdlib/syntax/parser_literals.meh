@@ -1,0 +1,118 @@
+@mod syntax
+@inc utf8
+
+fn literalError(token:text.Token) string
+{
+	if token.kind == -1
+	{
+		ret "unterminated block comment"
+	}
+	quote:byte = 34
+	kind = "string literal"
+	if token.kind == Tok.Rune
+	{
+		quote = 39
+		kind = "rune literal"
+	}
+	else if token.kind != Tok.String
+	{
+		ret ""
+	}
+	bytes = strbytes(token.text)
+	if len(bytes) < 2 or bytes[len(bytes) - 1] != quote
+	{
+		ret "unterminated " + kind
+	}
+	backslashes:int64 = 0
+	for at = len(bytes) - 2; at > 0 and bytes[at] == 92; at -= 1
+	{
+		backslashes += 1
+	}
+	if backslashes % 2 != 0
+	{
+		ret "unterminated " + kind
+	}
+	decoded = strbytes(DecodeString(token.text))
+	if !utf8.Valid(decoded)
+	{
+		ret "invalid UTF-8 in " + kind
+	}
+	if token.kind == Tok.Rune
+	{
+		_, width, err = utf8.DecodeRune(decoded, 0)
+		if err != nil or width != len(decoded)
+		{
+			ret "rune literal must contain exactly one Unicode code point"
+		}
+	}
+	ret ""
+}
+
+extend class SyntaxParser
+{
+	fn validateLiterals() bool
+	{
+		for token = self.tokens
+		{
+			message = literalError(token)
+			if len(message) > 0
+			{
+				self.reportToken(token, message)
+				ret false
+			}
+		}
+		ret true
+	}
+}
+
+// DecodeString unescapes the \e, \n, \r, \t, \\ and \" escape sequences in the
+// quoted string literal text, returning the raw contents.
+fn DecodeString(text:string) string
+{
+	bs = strbytes(text)
+	out = new([]byte)
+	i = 1
+	for i < len(bs) - 1
+	{
+		c = bs[i]
+		if c == 92
+		{
+			i = i + 1
+			if i >= len(bs) - 1
+			{
+				break
+			}
+			e = int(bs[i])
+			if e == 101
+			{
+				append(out, 27)
+			}
+			else if e == 110
+			{
+				append(out, 10)
+			}
+			else if e == 114
+			{
+				append(out, 13)
+			}
+			else if e == 116
+			{
+				append(out, 9)
+			}
+			else if e == 92 or e == 34
+			{
+				append(out, bs[i])
+			}
+			else
+			{
+				append(out, bs[i])
+			}
+		}
+		else
+		{
+			append(out, c)
+		}
+		i = i + 1
+	}
+	ret str(out, 0, len(out))
+}

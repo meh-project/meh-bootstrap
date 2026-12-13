@@ -1,0 +1,440 @@
+@mod mehc
+@inc check
+@inc strings
+@inc syntax
+
+// Lookups performed by a cached body still participate in module emission.
+// Repeating them in order preserves first-use symbol and data layout.
+class AMD64SourceLookup
+{
+	kind:int64
+	name:string
+	symbol:string
+	literal:bool
+	diagnostic:bool
+	flag:bool
+	value:string
+	sig:check.FnSig
+	sourceType:check.SType
+	targetType:check.SType
+	node:syntax.Node
+
+	fn init(name:string)
+	{
+		self.name = name
+	}
+
+	fn nodeId(deps:AMD64SourceDependencies) int64
+	{
+		id = int64(0)
+		if self.node != nil
+		{
+			id = deps.nodeIds[amd64RecordAddressKey(self.node)]
+		}
+		if id == 0 and len(deps.nodes) > 0
+		{
+			id = 1
+		}
+		ret id
+	}
+
+	fn write(w:NativeFragmentWriter, deps:AMD64SourceDependencies, targets:map[string]bool) bool
+	{
+		w.text(self.name)
+		if self.kind == 4
+		{
+			if self.sig == nil
+			{
+				ret false
+			}
+			id = self.nodeId(deps)
+			if id == 0
+			{
+				ret false
+			}
+			w.number(4)
+			w.number(id)
+			w.text(self.symbol)
+			for group = [self.sig.params, self.sig.results]
+			{
+				w.number(len(group))
+				for t = group
+				{
+					if t == nil
+					{
+						ret false
+					}
+					amd64WriteSourceType(w, t)
+				}
+			}
+			ret true
+		}
+		if self.kind == 5
+		{
+			if self.sourceType == nil or self.targetType == nil
+			{
+				ret false
+			}
+			id = self.nodeId(deps)
+			if id == 0
+			{
+				ret false
+			}
+			w.number(5)
+			w.number(id)
+			w.text(self.symbol)
+			amd64WriteSourceType(w, self.sourceType)
+			amd64WriteSourceType(w, self.targetType)
+			ret true
+		}
+		if self.kind == 6
+		{
+			if self.sourceType == nil
+			{
+				ret false
+			}
+			id = self.nodeId(deps)
+			if id == 0
+			{
+				ret false
+			}
+			w.number(6)
+			w.number(id)
+			amd64WriteSourceType(w, self.sourceType)
+			targets[self.name] = true
+			ret true
+		}
+		if self.kind == 7 or self.kind == 8
+		{
+			id = self.nodeId(deps)
+			if id == 0
+			{
+				ret false
+			}
+			w.number(self.kind)
+			w.number(id)
+			w.text(self.symbol)
+			w.text(self.value)
+			w.flag(self.flag)
+			if self.value != ""
+			{
+				targets[self.value] = true
+			}
+			ret true
+		}
+		if self.kind == 9
+		{
+			if self.sourceType == nil
+			{
+				ret false
+			}
+			id = self.nodeId(deps)
+			if id == 0
+			{
+				ret false
+			}
+			w.number(9)
+			w.number(id)
+			w.text(self.symbol)
+			w.flag(self.flag)
+			amd64WriteSourceType(w, self.sourceType)
+			targets[self.name] = true
+			ret true
+		}
+		if self.diagnostic
+		{
+			w.number(3)
+			w.text(self.symbol)
+			ret true
+		}
+		if self.literal
+		{
+			w.number(2)
+			w.text(self.value)
+			w.text(self.symbol)
+			ret true
+		}
+		if self.sig == nil
+		{
+			key = deps.targets[self.name]
+			if key == ""
+			{
+				ret false
+			}
+			w.number(0)
+			targets[key] = true
+			ret true
+		}
+		// Runtime definitions can alias a real local function when producing
+		// the runtime itself. That path also validates the local ABI.
+		m = deps.code.module
+		f = m.functions[self.name]
+		if m.runtimeProvider or f == nil or f.provider != "externalRuntime" or f.key != self.name
+		{
+			ret false
+		}
+		id = self.nodeId(deps)
+		if id == 0
+		{
+			ret false
+		}
+		w.number(1)
+		w.number(id)
+		w.text(self.symbol)
+		targets[self.name] = true
+		for group = [self.sig.params, self.sig.results]
+		{
+			w.number(len(group))
+			for t = group
+			{
+				if !amd64LeafType(t) or amd64RuntimeHandleType(t)
+				{
+					ret false
+				}
+				amd64WriteSourceType(w, t)
+			}
+		}
+		ret true
+	}
+
+	fn replay(c:AMD64LeafCode, symbols:AMD64FragmentLabels)
+	{
+		if self.kind == 4
+		{
+			current = c.functionAdapterTable(self.node, self.name, self.sig)
+			if current != ""
+			{
+				symbols.names[self.symbol] = current
+				symbols.names[self.symbol + ".methods"] = current + ".methods"
+			}
+		}
+		else if self.kind == 5
+		{
+			current = c.interfaceTable(self.node, self.sourceType, self.targetType)
+			if current != ""
+			{
+				symbols.names[self.symbol] = current
+				symbols.names[self.symbol + ".methods"] = current + ".methods"
+			}
+		}
+		else if self.kind == 6
+		{
+			_ = c.heapDeallocator(self.node, self.sourceType)
+		}
+		else if self.kind == 7
+		{
+			c.module.coroutineCalls = true
+			target = c.module.functions[self.name]
+			if target != nil
+			{
+				current = c.coroutineWrapper(self.node, target, self.flag)
+				if current != nil
+				{
+					symbols.names[self.symbol] = c.module.symbol(current)
+				}
+			}
+		}
+		else if self.kind == 8
+		{
+			c.module.coroutineCalls = true
+			target = c.module.functions[self.name]
+			if target != nil
+			{
+				current = c.coroutineCaptureWrapper(self.node, target)
+				if current != nil
+				{
+					symbols.names[self.symbol] = c.module.symbol(current)
+				}
+			}
+		}
+		else if self.kind == 9
+		{
+			c.module.coroutineCalls = true
+			current = c.indirectCoroutineWrapper(self.node, self.sourceType, self.flag)
+			if current != nil
+			{
+				symbols.names[self.symbol] = c.module.symbol(current)
+			}
+		}
+		else if self.diagnostic
+		{
+			symbols.names[self.symbol] = c.diagnosticFile(self.name)
+		}
+		else if self.literal
+		{
+			current = c.stringSymbol(self.value, self.name)
+			symbols.names[self.symbol] = current
+			symbols.names[self.symbol + ".bytes"] = current + ".bytes"
+		}
+		else if self.sig != nil
+		{
+			f = c.externalRuntimeProvider(self.node, self.name, self.symbol, self.sig)
+			if f != nil and strings.HasPrefix(self.name, "$diagnostic.")
+			{
+				f.weak = true
+			}
+		}
+		else
+		{
+			_ = c.module.function(self.name)
+		}
+	}
+}
+
+fn amd64WriteSourceType(w:NativeFragmentWriter, t:check.SType)
+{
+	w.number(t.kind)
+	w.number(t.width)
+	w.text(t.name)
+	w.text(t.ownership)
+	w.flag(t.nullable)
+}
+
+fn amd64ReadSourceType(r:NativeFragmentReader) check.SType
+{
+	t = new check.SType(r.number(), r.number(), r.text())
+	t.ownership = r.text()
+	t.nullable = r.number() != 0
+	ret t
+}
+
+fn amd64ReadSourceLookup(r:NativeFragmentReader, deps:AMD64SourceDependencies) AMD64SourceLookup
+{
+	lookup = new AMD64SourceLookup(r.text())
+	kind = r.number()
+	if kind == 0
+	{
+		if deps.targets[lookup.name] == ""
+		{
+			r.failed = true
+		}
+	}
+	else if kind == 1
+	{
+		id = r.number()
+		if id <= 0 or id > len(deps.nodes)
+		{
+			r.failed = true
+			ret lookup
+		}
+		lookup.node = deps.nodes[id - 1]
+		lookup.symbol = r.text()
+		sig = new check.FnSig
+		for group = [sig.params, sig.results]
+		{
+			count = r.count()
+			for i = 0; i < count and !r.failed; i += 1
+			{
+				append(group, amd64ReadSourceType(r))
+			}
+		}
+		lookup.sig = sig
+	}
+	else if kind == 2
+	{
+		lookup.literal = true
+		lookup.value = r.text()
+		lookup.symbol = r.text()
+	}
+	else if kind == 3
+	{
+		lookup.diagnostic = true
+		lookup.symbol = r.text()
+	}
+	else if kind == 4
+	{
+		id = r.number()
+		if id <= 0 or id > len(deps.nodes)
+		{
+			r.failed = true
+			ret lookup
+		}
+		lookup.kind = 4
+		lookup.node = deps.nodes[id - 1]
+		lookup.symbol = r.text()
+		sig = new check.FnSig
+		for group = [sig.params, sig.results]
+		{
+			count = r.count()
+			for i = 0; i < count and !r.failed; i += 1
+			{
+				append(group, amd64ReadSourceType(r))
+			}
+		}
+		lookup.sig = sig
+	}
+	else if kind == 5
+	{
+		id = r.number()
+		if id <= 0 or id > len(deps.nodes)
+		{
+			r.failed = true
+			ret lookup
+		}
+		lookup.kind = 5
+		lookup.node = deps.nodes[id - 1]
+		lookup.symbol = r.text()
+		lookup.sourceType = amd64ReadSourceType(r)
+		lookup.targetType = amd64ReadSourceType(r)
+	}
+	else if kind == 6
+	{
+		id = r.number()
+		if id <= 0 or id > len(deps.nodes)
+		{
+			r.failed = true
+			ret lookup
+		}
+		lookup.kind = 6
+		lookup.node = deps.nodes[id - 1]
+		lookup.sourceType = amd64ReadSourceType(r)
+	}
+	else if kind == 7 or kind == 8
+	{
+		id = r.number()
+		if id <= 0 or id > len(deps.nodes)
+		{
+			r.failed = true
+			ret lookup
+		}
+		lookup.kind = kind
+		lookup.node = deps.nodes[id - 1]
+		lookup.symbol = r.text()
+		lookup.value = r.text()
+		lookup.flag = r.number() != 0
+	}
+	else if kind == 9
+	{
+		id = r.number()
+		if id <= 0 or id > len(deps.nodes)
+		{
+			r.failed = true
+			ret lookup
+		}
+		lookup.kind = 9
+		lookup.node = deps.nodes[id - 1]
+		lookup.symbol = r.text()
+		lookup.flag = r.number() != 0
+		lookup.sourceType = amd64ReadSourceType(r)
+	}
+	else
+	{
+		r.failed = true
+	}
+	ret lookup
+}
+
+fn amd64ReadSourceHomes(r:NativeFragmentReader) []int64
+{
+	count = r.count()
+	if count == 0
+	{
+		ret nil
+	}
+	out = new([]int64)
+	for i = 0; i < count and !r.failed; i += 1
+	{
+		append(out, r.number())
+	}
+	ret out
+}

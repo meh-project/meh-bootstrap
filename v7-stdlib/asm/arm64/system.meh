@@ -1,0 +1,537 @@
+@mod arm64
+@inc strings
+
+const MRS:int64 = 232
+const MSR:int64 = 233
+const SVC:int64 = 234
+const YIELD:int64 = 235
+const DMB:int64 = 236
+const DSB:int64 = 237
+const ISB:int64 = 238
+const SEV:int64 = 239
+const WFE:int64 = 248
+const SYS:int64 = 249
+const SMC:int64 = 250
+const BRK:int64 = 251
+const WFI:int64 = 252
+const HLT:int64 = 253
+const ERET:int64 = 254
+const HVC:int64 = 255
+const DAIFSet:int64 = 266
+const DAIFClear:int64 = 267
+
+const BarrierOSHLD:int64 = 1
+const BarrierOSHST:int64 = 2
+const BarrierOSH:int64 = 3
+const BarrierNSHLD:int64 = 5
+const BarrierNSHST:int64 = 6
+const BarrierNSH:int64 = 7
+const BarrierISHLD:int64 = 9
+const BarrierISHST:int64 = 10
+const BarrierISH:int64 = 11
+const BarrierLD:int64 = 13
+const BarrierST:int64 = 14
+const BarrierSY:int64 = 15
+
+fn validBarrierDomain(domain:int64) bool
+{
+	match domain
+	{
+		case 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15: ret true
+		default: ret false
+	}
+}
+
+fn barrierDomainName(domain:int64) string
+{
+	match domain
+	{
+		case 1: ret "oshld"
+		case 2: ret "oshst"
+		case 3: ret "osh"
+		case 5: ret "nshld"
+		case 6: ret "nshst"
+		case 7: ret "nsh"
+		case 9: ret "ishld"
+		case 10: ret "ishst"
+		case 11: ret "ish"
+		case 13: ret "ld"
+		case 14: ret "st"
+		default: ret "sy"
+	}
+}
+
+const NZCV:int64 = 0xda10
+const FPCR:int64 = 0xda20
+const FPSR:int64 = 0xda21
+const TPIDR_EL0:int64 = 0xde82
+const TPIDRRO_EL0:int64 = 0xde83
+const CNTVCT_EL0:int64 = 0xdf02
+const CNTFRQ_EL0:int64 = 0xdf00
+const CTR_EL0:int64 = 0xd801
+
+fn systemInstruction(i:Instruction) bool
+{
+	ret (i.opcode >= MRS and i.opcode <= SEV) or (i.opcode >= WFE and i.opcode <= HVC) or i.opcode == DAIFSet or i.opcode == DAIFClear
+}
+fn systemRegisterInstruction(i:Instruction) bool
+{
+	ret i.opcode == MRS or i.opcode == MSR
+}
+
+fn systemFixedWord(opcode:int64) uint32
+{
+	if opcode == YIELD
+	{
+		ret 0xd503203f
+	}
+	if opcode == DMB
+	{
+		ret 0xd5033fbf
+	}
+	if opcode == DSB
+	{
+		ret 0xd5033f9f
+	}
+	if opcode == ISB
+	{
+		ret 0xd5033fdf
+	}
+	if opcode == SEV
+	{
+		ret 0xd503209f
+	}
+	if opcode == WFE
+	{
+		ret 0xd503205f
+	}
+	if opcode == WFI
+	{
+		ret 0xd503207f
+	}
+	if opcode == ERET
+	{
+		ret 0xd69f03e0
+	}
+	ret 0
+}
+
+fn systemFixedOpcode(word:uint32) int64
+{
+	if word == systemFixedWord(WFE)
+	{
+		ret WFE
+	}
+	if word == systemFixedWord(WFI)
+	{
+		ret WFI
+	}
+	if word == systemFixedWord(ERET)
+	{
+		ret ERET
+	}
+	for opcode = YIELD; opcode <= SEV; opcode += 1
+	{
+		if word == systemFixedWord(opcode)
+		{
+			ret opcode
+		}
+	}
+	ret 0
+}
+
+// SystemRegister packs the architectural op0/op1/CRn/CRm/op2 fields for a raw
+// MRS/MSR operand. It validates encoding, not register availability, access
+// permission or execution privilege; those depend on the execution environment.
+fn SystemRegister(op0:int64, op1:int64, crn:int64, crm:int64, op2:int64) int64, error
+{
+	if op0 < 2 or op0 > 3 or op1 < 0 or op1 > 7 or crn < 0 or crn > 15 or crm < 0 or crm > 15 or op2 < 0 or op2 > 7
+	{
+		ret 0, instructionError("invalid system-register field")
+	}
+	ret (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2, nil
+}
+
+fn parseSysRegDecimal(text:string) int64, bool
+{
+	if len(text) == 0
+	{
+		ret 0, false
+	}
+	value = int64(0)
+	for c = strbytes(text)
+	{
+		if c < 48 or c > 57
+		{
+			ret 0, false
+		}
+		value = (value * 10) + int64(c - 48)
+		if value > 31
+		{
+			ret 0, false
+		}
+	}
+	ret value, true
+}
+
+// ParseSystemRegister resolves a canonical architectural system register name
+// (case-insensitive) or a raw S<op0>_<op1>_C<crn>_C<crm>_<op2> spelling.
+fn ParseSystemRegister(name:string) int64, error
+{
+	lower = strings.ToLower(strings.Trim(name))
+	match lower
+	{
+		case "midr_el1": ret 0xc000, nil
+		case "mpidr_el1": ret 0xc005, nil
+		case "revidr_el1": ret 0xc006, nil
+		case "sctlr_el1": ret 0xc080, nil
+		case "actlr_el1": ret 0xc081, nil
+		case "cpacr_el1": ret 0xc082, nil
+		case "ttbr0_el1": ret 0xc100, nil
+		case "ttbr1_el1": ret 0xc101, nil
+		case "tcr_el1": ret 0xc102, nil
+		case "spsr_el1": ret 0xc200, nil
+		case "elr_el1": ret 0xc201, nil
+		case "sp_el0": ret 0xc208, nil
+		case "spsel": ret 0xc210, nil
+		case "currentel": ret 0xc212, nil
+		case "esr_el1": ret 0xc290, nil
+		case "far_el1": ret 0xc300, nil
+		case "par_el1": ret 0xc3a0, nil
+		case "mair_el1": ret 0xc510, nil
+		case "vbar_el1": ret 0xc600, nil
+		case "tpidr_el1": ret 0xc684, nil
+		case "cntkctl_el1": ret 0xc708, nil
+		case "ctr_el0": ret CTR_EL0, nil
+		case "dczid_el0": ret 0xd807, nil
+		case "nzcv": ret NZCV, nil
+		case "daif": ret 0xda11, nil
+		case "fpcr": ret FPCR, nil
+		case "fpsr": ret FPSR, nil
+		case "tpidr_el0": ret TPIDR_EL0, nil
+		case "tpidrro_el0": ret TPIDRRO_EL0, nil
+		case "cntfrq_el0": ret CNTFRQ_EL0, nil
+		case "cntpct_el0": ret 0xdf01, nil
+		case "cntvct_el0": ret CNTVCT_EL0, nil
+		case "cntp_tval_el0": ret 0xdf10, nil
+		case "cntp_ctl_el0": ret 0xdf11, nil
+		case "cntp_cval_el0": ret 0xdf12, nil
+		case "cntv_tval_el0": ret 0xdf18, nil
+		case "cntv_ctl_el0": ret 0xdf19, nil
+		case "cntv_cval_el0": ret 0xdf1a, nil
+		case "sctlr_el2": ret 0xe080, nil
+		case "hcr_el2": ret 0xe088, nil
+		case "cptr_el2": ret 0xe08a, nil
+		case "spsr_el2": ret 0xe200, nil
+		case "elr_el2": ret 0xe201, nil
+		case "esr_el2": ret 0xe290, nil
+		case "far_el2": ret 0xe300, nil
+		case "vbar_el2": ret 0xe600, nil
+		case "tpidr_el2": ret 0xe682, nil
+		case "cnthctl_el2": ret 0xe708, nil
+		case "cntvoff_el2": ret 0xe703, nil
+		case "icc_pmr_el1": ret 0xc230, nil
+		case "icc_iar0_el1": ret 0xc640, nil
+		case "icc_eoir0_el1": ret 0xc641, nil
+		case "icc_bpr0_el1": ret 0xc643, nil
+		case "icc_iar1_el1": ret 0xc660, nil
+		case "icc_eoir1_el1": ret 0xc661, nil
+		case "icc_bpr1_el1": ret 0xc663, nil
+		case "icc_ctlr_el1": ret 0xc664, nil
+		case "icc_sre_el1": ret 0xc665, nil
+		case "icc_igrpen0_el1": ret 0xc666, nil
+		case "icc_igrpen1_el1": ret 0xc667, nil
+	}
+	if strings.HasPrefix(lower, "s")
+	{
+		parts = strings.Split(strings.Substring(lower, 1, len(lower) - 1), "_")
+		if len(parts) == 5 and strings.HasPrefix(parts[2], "c") and strings.HasPrefix(parts[3], "c")
+		{
+			op0, ok0 = parseSysRegDecimal(parts[0])
+			op1, ok1 = parseSysRegDecimal(parts[1])
+			crn, ok2 = parseSysRegDecimal(strings.Substring(parts[2], 1, len(parts[2]) - 1))
+			crm, ok3 = parseSysRegDecimal(strings.Substring(parts[3], 1, len(parts[3]) - 1))
+			op2, ok4 = parseSysRegDecimal(parts[4])
+			if ok0 and ok1 and ok2 and ok3 and ok4
+			{
+				ret SystemRegister(op0, op1, crn, crm, op2)
+			}
+		}
+	}
+	ret 0, instructionError("unsupported system register '" + name + "'")
+}
+
+fn encodeSystem(i:Instruction) uint32, error
+{
+	if i.rm != nil or i.condition != 0 or i.bit != 0 or i.shift != 0 or i.shiftKind != 0 or i.extension != 0
+	{
+		ret 0, instructionError("unexpected system instruction operand")
+	}
+	if systemRegisterInstruction(i)
+	{
+		if i.immediate != 0 or i.systemRegister < 0x8000 or i.systemRegister > 0xffff
+		{
+			ret 0, instructionError("invalid MRS/MSR system-register operand")
+		}
+		r = i.rd
+		word = int64(0xd5200000)
+		if i.opcode == MSR
+		{
+			if i.rd != nil
+			{
+				ret 0, instructionError("unexpected MSR destination")
+			}
+			r = i.rn
+			word = 0xd5000000
+		}
+		else if i.rn != nil
+		{
+			ret 0, instructionError("unexpected MRS source")
+		}
+		if !validGPR(r, 64, false, true)
+		{
+			ret 0, instructionError("MRS/MSR requires X register or XZR")
+		}
+		ret uint32(word | (i.systemRegister << 5) | r.number), nil
+	}
+	if i.opcode == SYS
+	{
+		if i.rd != nil or !validGPR(i.rn, 64, false, true) or i.immediate < 0 or i.immediate > 0x3fff
+		{
+			ret 0, instructionError("invalid SYS operands")
+		}
+		ret uint32(0xd5080000 | (i.immediate << 5) | i.rn.number), nil
+	}
+	if i.rd != nil or i.rn != nil
+	{
+		ret 0, instructionError("unexpected system register operand")
+	}
+	if i.opcode == DAIFSet or i.opcode == DAIFClear
+	{
+		if i.immediate < 0 or i.immediate > 15 or i.systemRegister != 0
+		{
+			ret 0, instructionError("invalid DAIF interrupt mask")
+		}
+		word = uint32(0xd50340df)
+		if i.opcode == DAIFClear
+		{
+			word = 0xd50340ff
+		}
+		ret word | uint32(i.immediate << 8), nil
+	}
+	if (i.opcode == DMB or i.opcode == DSB) and i.immediate != 0
+	{
+		if !validBarrierDomain(i.immediate) or i.systemRegister != 0
+		{
+			ret 0, instructionError("invalid barrier domain")
+		}
+		base = int64(0xd503309f)
+		if i.opcode == DMB
+		{
+			base = 0xd50330bf
+		}
+		ret uint32(base | (i.immediate << 8)), nil
+	}
+	word = systemFixedWord(i.opcode)
+	if word != 0
+	{
+		if i.immediate != 0 or i.systemRegister != 0
+		{
+			ret 0, instructionError("unexpected system instruction operand")
+		}
+		ret word, nil
+	}
+	word = 0xd4000001
+	if i.opcode == HVC
+	{
+		word = 0xd4000002
+	}
+	else if i.opcode == SMC
+	{
+		word = 0xd4000003
+	}
+	else if i.opcode == BRK
+	{
+		word = 0xd4200000
+	}
+	else if i.opcode == HLT
+	{
+		word = 0xd4400000
+	}
+	if i.immediate < 0 or i.immediate > 65535
+	{
+		ret 0, instructionError("exception immediate out of range")
+	}
+	ret word | uint32(i.immediate << 5), nil
+}
+
+fn decodeSystem(encoded:uint32) Instruction, error
+{
+	word = int64(encoded)
+	i = new Instruction
+	fixed = systemFixedOpcode(encoded)
+	if fixed != 0
+	{
+		i.opcode = fixed
+	}
+	else if (word & 0xfffff0df) == 0xd50340df
+	{
+		i.opcode = DAIFSet
+		if (word & 32) != 0
+		{
+			i.opcode = DAIFClear
+		}
+		i.immediate = (word >> 8) & 15
+	}
+	else if (word & 0xfffff0ff) == 0xd503309f or (word & 0xfffff0ff) == 0xd50330bf
+	{
+		domain = (word >> 8) & 15
+		if !validBarrierDomain(domain)
+		{
+			ret nil, instructionError("reserved barrier domain")
+		}
+		i.opcode = DSB
+		if (word & 0xff) == 0xbf
+		{
+			i.opcode = DMB
+		}
+		if domain != BarrierSY
+		{
+			i.immediate = domain
+		}
+	}
+	else if (word & 0xfff80000) == 0xd5080000
+	{
+		i.opcode = SYS
+		i.immediate = (word >> 5) & 0x3fff
+		i.rn = decodedGPR(word & 31, 64, false)
+	}
+	else if (word & 0xffe0001f) == 0xd4000001
+	{
+		i.opcode = SVC
+		i.immediate = (word >> 5) & 65535
+	}
+	else if (word & 0xffe0001f) == 0xd4000002
+	{
+		i.opcode = HVC
+		i.immediate = (word >> 5) & 65535
+	}
+	else if (word & 0xffe0001f) == 0xd4000003
+	{
+		i.opcode = SMC
+		i.immediate = (word >> 5) & 65535
+	}
+	else if (word & 0xffe0001f) == 0xd4200000
+	{
+		i.opcode = BRK
+		i.immediate = (word >> 5) & 65535
+	}
+	else if (word & 0xffe0001f) == 0xd4400000
+	{
+		i.opcode = HLT
+		i.immediate = (word >> 5) & 65535
+	}
+	else
+	{
+		i.opcode = MSR
+		if (word & 0x00200000) != 0
+		{
+			i.opcode = MRS
+		}
+		i.systemRegister = (word >> 5) & 65535
+		if i.opcode == MRS
+		{
+			i.rd = decodedGPR(word & 31, 64, false)
+		}
+		else
+		{
+			i.rn = decodedGPR(word & 31, 64, false)
+		}
+	}
+	check, err = encodeSystem(i)
+	if err != nil or check != encoded
+	{
+		ret nil, instructionError("reserved system encoding")
+	}
+	ret i, nil
+}
+
+fn systemRegisterName(number:int64) string
+{
+	ret "S" + (number >> 14).str() + "_" + ((number >> 11) & 7).str() + "_C" + ((number >> 7) & 15).str() + "_C" + ((number >> 3) & 15).str() + "_" + (number & 7).str()
+}
+
+fn formatSystem(i:Instruction) string
+{
+	if i.opcode == YIELD
+	{
+		ret "yield"
+	}
+	if i.opcode == WFE
+	{
+		ret "wfe"
+	}
+	if i.opcode == WFI
+	{
+		ret "wfi"
+	}
+	if i.opcode == SEV
+	{
+		ret "sev"
+	}
+	if i.opcode == ERET
+	{
+		ret "eret"
+	}
+	if i.opcode == DMB
+	{
+		ret "dmb " + barrierDomainName(i.immediate)
+	}
+	if i.opcode == DSB
+	{
+		ret "dsb " + barrierDomainName(i.immediate)
+	}
+	if i.opcode == ISB
+	{
+		ret "isb"
+	}
+	if i.opcode == SVC
+	{
+		ret "svc #" + i.immediate.str()
+	}
+	if i.opcode == HVC
+	{
+		ret "hvc #" + i.immediate.str()
+	}
+	if i.opcode == SMC
+	{
+		ret "smc #" + i.immediate.str()
+	}
+	if i.opcode == BRK
+	{
+		ret "brk #" + i.immediate.str()
+	}
+	if i.opcode == HLT
+	{
+		ret "hlt #" + i.immediate.str()
+	}
+	if i.opcode == DAIFSet
+	{
+		ret "msr DAIFSet, #" + i.immediate.str()
+	}
+	if i.opcode == DAIFClear
+	{
+		ret "msr DAIFClr, #" + i.immediate.str()
+	}
+	if i.opcode == SYS
+	{
+		fields = i.immediate
+		ret "sys #" + (fields >> 11).str() + ", c" + ((fields >> 7) & 15).str() + ", c" + ((fields >> 3) & 15).str() + ", #" + (fields & 7).str() + ", " + registerName(i.rn)
+	}
+	name = systemRegisterName(i.systemRegister)
+	if i.opcode == MRS
+	{
+		ret "mrs " + registerName(i.rd) + ", " + name
+	}
+	ret "msr " + name + ", " + registerName(i.rn)
+}

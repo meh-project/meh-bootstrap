@@ -1,0 +1,397 @@
+@mod runtime
+
+// Channel policy, ported from meh_runtime.cpp. Meh owns the channel state and
+// all sender and receiver waiter lists. Select waiters share those queues with
+// ordinary operations, just as they do in the Go runtime. The native side only exposes
+// opaque coroutine park/wake transitions whose layout is architecture-
+// dependent. The channel struct is stable: element_size at offset 0, capacity
+// at 8, count at 16, head at 24, tail at 32, closed at 40, slot at 48,
+// buffer at 56, and Meh waiter-list heads at 64/72 with matching tails at
+// 80/88. The final word is the channel's independent lock. Channel state
+// and waiter-list mutation use this lock; scheduler state is not involved in
+// ordinary send/receive operations.
+const ChanSendHeadOffset:int64 = 64
+const ChanRecvHeadOffset:int64 = 72
+const ChanSendTailOffset:int64 = 80
+const ChanRecvTailOffset:int64 = 88
+const ChanLockOffset:int64 = 96
+const ChanSize:int64 = 104
+
+// chanBytes mirrors the C memcpy of a channel element: the compiler passes the
+// value by address, and the buffer slots are raw byte areas.
+fn chanBytes(dest:uint64, src:uint64, n:int64)
+{
+	if n == 8
+	{
+		rawStore64(dest, 0, rawLoad64(src, 0))
+		ret
+	}
+	for i = 0; i < n; i += 1
+	{
+		rawStore8(dest, i, rawLoad8(src, i))
+	}
+}
+
+// chanZero mirrors the C memset of a closed-channel receive destination.
+fn chanZero(dest:uint64, n:int64)
+{
+	for i = 0; i < n; i += 1
+	{
+		rawStore8(dest, i, 0)
+	}
+}
+
+extern fn sched_yield() int32
+
+fn chanLock(c:uint64)
+{
+	if c == uint(0)
+	{
+		ret
+	}
+	// Concurrent mode is published before native worker creation begins.
+	// A newborn worker must not take the cooperative path while its creator
+	// is still updating the worker count.
+	if coroFixedWorkerTotal == 1 or !coroCountsAtomic
+	{
+		ret
+	}
+	lock = c + uint(ChanLockOffset)
+	retries = 0
+	for
+	{
+		// Test the lock with a monotonic load before attempting the exchange.
+		// Under contention this avoids issuing a failed CAS on every spin.
+		if rawAtomicLoad32(lock) != 0
+		{
+			retries += 1
+			if (retries & 63) == 0 and build.OS() != "wasi" and build.OS() != "none" and build.OS() != "ennui"
+			{
+				_ = sched_yield()
+			}
+			else
+			{
+				rawCpuRelax()
+			}
+			continue
+		}
+		if rawAtomicCAS32(lock, 0, 1) == 0
+		{
+			break
+		}
+		retries += 1
+		if (retries & 63) == 0 and build.OS() != "wasi" and build.OS() != "none" and build.OS() != "ennui"
+		{
+			_ = sched_yield()
+		}
+		else
+		{
+			rawCpuRelax()
+		}
+	}
+	if runtimeDiagnosticsEnabled and retries > 0 and chanStatsEnabled
+	{
+		_ = rawAtomicAdd64(chanStatsData + uint(ChanStatsLockRetries * 8), retries)
+	}
+}
+
+fn chanUnlock(c:uint64)
+{
+	if c == uint(0)
+	{
+		ret
+	}
+	if coroFixedWorkerTotal == 1 or !coroCountsAtomic
+	{
+		ret
+	}
+	_ = rawAtomicCAS32(c + uint(ChanLockOffset), 1, 0)
+}
+
+fn chanNew(elementSize:int64, capacity:int64) chan
+{
+	c = rawAlloc(ChanSize)
+	rawStore64(c, 0, elementSize)
+	rawStore64(c, 8, capacity)
+	rawStore64(c, 16, 0)
+	rawStore64(c, 24, 0)
+	rawStore64(c, 32, 0)
+	rawStore32(c, 40, 0)
+	rawStorePtr(c, 48, uint(0))
+	rawStorePtr(c, 56, uint(0))
+	rawStorePtr(c, ChanSendHeadOffset, uint(0))
+	rawStorePtr(c, ChanRecvHeadOffset, uint(0))
+	rawStorePtr(c, ChanSendTailOffset, uint(0))
+	rawStorePtr(c, ChanRecvTailOffset, uint(0))
+	rawStore32(c, ChanLockOffset, 0)
+	if capacity > 0
+	{
+		if elementSize > 0 and capacity > runtimeMaxInt64 / elementSize
+		{
+			meh_oom()
+		}
+		rawStorePtr(c, 56, rawAlloc(capacity * elementSize))
+	}
+	else
+	{
+		rawStorePtr(c, 48, rawAlloc(elementSize))
+	}
+	ret rawWrap(c)
+}
+
+// chanSend mirrors meh_chan_send: a closed channel drops the value, a ready
+// channel receives it into the ring or slot and wakes one receiver, otherwise
+// the coroutine parks on the senders list and re-checks when woken.
+fn chanSend(c:uint64, value:uint64)
+{
+	chanSendOwned(c, value, 0)
+}
+
+// chanSendOwned releases a moved payload if close wins before the send is
+// transferred. Once the send reaches a receiver or channel storage, that
+// owner is responsible for its eventual cleanup.
+fn chanSendOwned(c:uint64, value:uint64, release:uint64)
+{
+	if c == uint(0)
+	{
+		if release != uint(0)
+		{
+			rawCallFn(release, value)
+		}
+		ret
+	}
+	if release != uint(0)
+	{
+		coroChannelRegister(value, release, false)
+	}
+	for
+	{
+		chanLock(c)
+		if rawLoad32(c, 40) != 0
+		{
+			chanUnlock(c)
+			if release != uint(0)
+			{
+				rawCallFn(release, value)
+			}
+			coroChannelPayloadDone(value)
+			ret
+		}
+		if rawLoadPtr(c, ChanRecvHeadOffset) != uint(0) and chanDirectReceive(c, value)
+		{
+			chanUnlock(c)
+			coroChannelPayloadDone(value)
+			ret
+		}
+		cap = rawLoad64(c, 8)
+		count = rawLoad64(c, 16)
+		es = rawLoad64(c, 0)
+		ready = cap > 0 and count < cap
+		if ready
+		{
+			dest = uint(0)
+			if cap > 0
+			{
+				tail = rawLoad64(c, 32)
+				dest = rawLoadPtr(c, 56) + uint(tail * es)
+				tail += 1
+				if tail == cap
+				{
+					tail = 0
+				}
+				rawStore64(c, 32, tail)
+				rawStore64(c, 16, count + 1)
+			}
+			if es == 8
+			{
+				rawStore64(dest, 0, rawLoad64(value, 0))
+			}
+			else
+			{
+				chanBytes(dest, value, es)
+			}
+			raceRelease(dest)
+			if runtimeDiagnosticsEnabled and chanStatsEnabled
+			{
+				chanStatsAdd(0)
+			}
+			chanUnlock(c)
+			coroChannelPayloadDone(value)
+			ret
+		}
+		if runtimeDiagnosticsEnabled and chanStatsEnabled
+		{
+			chanStatsAdd(2)
+		}
+		coro = meh_tls_coro_get()
+		raceRelease(coro + uint(CoroDescriptorRaceFiberOffset))
+		node = chanWaitPush(c, true, value, coro)
+		coroParkChannel(coro, 1, c, 0, 0, node)
+		if (chanNodeFlags(node) & ChanNodeDirectFlag) != 0
+		{
+			coroChannelPayloadDone(value)
+			ret
+		}
+		chanLock(c)
+		chanRemoveNode(c, ChanSendHeadOffset, node)
+		chanUnlock(c)
+	}
+}
+
+fn chanRecvOwned(c:uint64, dest:uint64, release:uint64) bool
+{
+	if release != uint(0)
+	{
+		coroChannelRegister(dest, release, false)
+	}
+	ready = chanRecv(c, dest)
+	coroChannelPayloadDone(dest)
+	ret ready
+}
+
+// chanRecv mirrors meh_chan_recv: a channel with a buffered value copies it
+// into dest and wakes one sender, a closed empty channel zeroes dest and
+// reports false, otherwise the coroutine parks on the receivers list.
+fn chanRecv(c:uint64, dest:uint64) bool
+{
+	if c == uint(0)
+	{
+		ret false
+	}
+	for
+	{
+		chanLock(c)
+		count = rawLoad64(c, 16)
+		cap = rawLoad64(c, 8)
+		es = rawLoad64(c, 0)
+		if count > 0
+		{
+			src = uint(0)
+			if cap > 0
+			{
+				head = rawLoad64(c, 24)
+				src = rawLoadPtr(c, 56) + uint(head * es)
+				head += 1
+				if head == cap
+				{
+					head = 0
+				}
+				rawStore64(c, 24, head)
+				rawStore64(c, 16, count - 1)
+			}
+			else
+			{
+				src = rawLoadPtr(c, 48)
+				rawStore64(c, 16, 0)
+			}
+			raceAcquire(src)
+			if es == 8
+			{
+				rawStore64(dest, 0, rawLoad64(src, 0))
+			}
+			else
+			{
+				chanBytes(dest, src, es)
+			}
+			// Diagnostics count handoff attempts even when the queue is empty.
+			if rawLoadPtr(c, ChanSendHeadOffset) != uint(0) or (runtimeDiagnosticsEnabled and chanStatsEnabled)
+			{
+				if !chanDirectSend(c, 0, true)
+				{
+					chanWake(c, 0)
+				}
+			}
+			if runtimeDiagnosticsEnabled and chanStatsEnabled
+			{
+				if cap > 0
+				{
+					chanStatsAdd(3)
+				}
+				else
+				{
+					chanStatsAdd(4)
+				}
+			}
+			chanUnlock(c)
+			ret true
+		}
+		if rawLoad32(c, 40) != 0
+		{
+			raceAcquire(c + 40)
+			chanZero(dest, es)
+			chanUnlock(c)
+			ret false
+		}
+		hasSenders = rawLoadPtr(c, ChanSendHeadOffset) != uint(0)
+		if (hasSenders or (runtimeDiagnosticsEnabled and chanStatsEnabled)) and chanDirectSend(c, dest, false)
+		{
+			chanUnlock(c)
+			ret true
+		}
+		if runtimeDiagnosticsEnabled and chanStatsEnabled
+		{
+			chanStatsAdd(5)
+		}
+		coro = meh_tls_coro_get()
+		node = chanWaitPush(c, false, dest, coro)
+		// An ordinary receiver is about to park. Wake an already-queued
+		// ordinary sender so it can perform the direct handoff; select
+		// registration deliberately has no equivalent generic wake.
+		if hasSenders
+		{
+			chanWake(c, 0)
+		}
+		coroParkChannel(coro, 2, c, 0, 0, node)
+		flags = chanNodeFlags(node)
+		if (flags & ChanNodeDirectFlag) != 0
+		{
+			raceAcquire(coro + uint(CoroDescriptorRaceFiberOffset))
+			ret true
+		}
+		if (flags & ChanNodeRemovedFlag) != 0
+		{
+			continue
+		}
+		chanLock(c)
+		chanRemoveNode(c, ChanRecvHeadOffset, node)
+		chanUnlock(c)
+	}
+}
+
+// chanClose marks the channel closed under the lock and wakes every Meh-owned
+// receiver, sender and select waiter.
+fn chanClose(c:uint64)
+{
+	if c == uint(0)
+	{
+		ret
+	}
+	chanLock(c)
+	raceRelease(c + 40)
+	rawStore32(c, 40, 1)
+	chanCloseWake(c)
+	chanUnlock(c)
+}
+
+// chanFree mirrors meh_chan_free: release every buffered element through the
+// compiler-provided release stub, then free the ring, slot and struct. The
+// release stub receives the slot address so inline structs and interfaces can
+// release all of their fields. The owner must finish borrowed channel uses
+// before freeing it; this does not join or reclaim active waiter operations.
+fn chanFree(c:uint64, rel:uint64)
+{
+	if c == uint(0)
+	{
+		ret
+	}
+	chanLock(c)
+	count = rawLoad64(c, 16)
+	head = rawLoad64(c, 24)
+	// A closed channel can still yield buffered values. Hide those values as
+	// well before unlocking, so teardown callbacks cannot transfer them again.
+	raceRelease(c + 40)
+	rawStore32(c, 40, 1)
+	rawStore64(c, 16, 0)
+	chanUnlock(c)
+	chanTeardown(c, rel, count, head)
+}

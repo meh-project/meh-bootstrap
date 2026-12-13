@@ -1,0 +1,915 @@
+@mod mehc
+@inc asm/arm64
+@inc asm/arm64obj
+
+// arm64PeepholeIsPlainMem64 reports whether item is a plain 64-bit unsigned-offset
+// LDR or STR with no relocation expression and a valid 64-bit base register.
+fn arm64PeepholeIsPlainMem64(item:arm64obj.Item, opcode:int64) bool
+{
+	if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil or item.expression != nil
+	{
+		ret false
+	}
+	i = item.instruction
+	if i.opcode != opcode or i.rd == nil or i.memory == nil
+	{
+		ret false
+	}
+	if i.memory.mode != arm64.UnsignedOffset or i.memory.index != nil or i.memory.extension != 0 or i.memory.scaled
+	{
+		ret false
+	}
+	base = i.memory.base
+	if base == nil or base.width != 64 or (base.kind != arm64.RegisterSP and base.kind != arm64.RegisterGPR)
+	{
+		ret false
+	}
+	if i.rd.width != 64
+	{
+		ret false
+	}
+	if opcode == arm64.LDR
+	{
+		ret i.rd.kind == arm64.RegisterGPR or i.rd.kind == arm64.RegisterSIMD
+	}
+	ret i.rd.kind == arm64.RegisterGPR or i.rd.kind == arm64.RegisterZero or i.rd.kind == arm64.RegisterSIMD
+}
+
+fn arm64PeepholeTryPair(first:arm64obj.Item, second:arm64obj.Item, opcode:int64) arm64obj.Item, bool
+{
+	if !arm64PeepholeIsPlainMem64(first, opcode) or !arm64PeepholeIsPlainMem64(second, opcode)
+	{
+		ret nil, false
+	}
+	i1 = first.instruction
+	i2 = second.instruction
+	if (i1.rd.kind == arm64.RegisterSIMD) != (i2.rd.kind == arm64.RegisterSIMD)
+	{
+		ret nil, false
+	}
+	b1 = i1.memory.base
+	b2 = i2.memory.base
+	if b1.kind != b2.kind or b1.number != b2.number
+	{
+		ret nil, false
+	}
+	o1 = i1.memory.offset
+	o2 = i2.memory.offset
+	r1:arm64.Register = nil
+	r2:arm64.Register = nil
+	baseOff = int64(0)
+	if o2 == (o1 + 8)
+	{
+		r1 = i1.rd
+		r2 = i2.rd
+		baseOff = o1
+	}
+	else if o1 == (o2 + 8)
+	{
+		r1 = i2.rd
+		r2 = i1.rd
+		baseOff = o2
+	}
+	else
+	{
+		ret nil, false
+	}
+	if baseOff < -512 or baseOff > 504 or ((baseOff % 8) != 0)
+	{
+		ret nil, false
+	}
+	if opcode == arm64.LDR
+	{
+		// Pair loads forbid overlapping destination registers, and the first
+		// load must not have overwritten the base register read by the second.
+		if i1.rd.number == i2.rd.number
+		{
+			ret nil, false
+		}
+		if b1.kind == arm64.RegisterGPR and i1.rd.kind == arm64.RegisterGPR and i1.rd.number == b1.number
+		{
+			ret nil, false
+		}
+	}
+	pair = new arm64.Instruction
+	if opcode == arm64.STR
+	{
+		pair.opcode = arm64.STP
+	}
+	else
+	{
+		pair.opcode = arm64.LDP
+	}
+	pair.rd = r1
+	pair.rt2 = r2
+	pair.memory = new arm64.MemoryOperand(b1, arm64.SignedOffset, baseOff)
+	ret arm64obj.Instruction(pair, nil), true
+}
+
+fn arm64PeepholeMakeCopy(dst:arm64.Register, src:arm64.Register) arm64obj.Item
+{
+	move = new arm64.Instruction
+	move.rd = dst
+	if dst.kind == arm64.RegisterSIMD
+	{
+		move.opcode = arm64.FMOVReg
+		move.rn = src
+	}
+	else if src.kind == arm64.RegisterZero
+	{
+		move.opcode = arm64.MOVZ
+		move.immediate = 0
+		move.shift = 0
+	}
+	else
+	{
+		move.opcode = arm64.ORRReg
+		move.rn = arm64.ZR(64)
+		move.rm = src
+	}
+	ret arm64obj.Instruction(move, nil)
+}
+
+fn arm64PeepholeCopySource64(item:arm64obj.Item) arm64.Register, arm64.Register, bool
+{
+	if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil or item.expression != nil
+	{
+		ret nil, nil, false
+	}
+	i = item.instruction
+	if i.opcode != arm64.ORRReg or i.shift != 0 or i.shiftKind != arm64.LSL
+	{
+		ret nil, nil, false
+	}
+	if i.rd == nil or i.rd.kind != arm64.RegisterGPR or i.rd.width != 64
+	{
+		ret nil, nil, false
+	}
+	if i.rn == nil or i.rn.kind != arm64.RegisterZero or i.rn.width != 64
+	{
+		ret nil, nil, false
+	}
+	if i.rm == nil or i.rm.kind != arm64.RegisterGPR or i.rm.width != 64
+	{
+		ret nil, nil, false
+	}
+	ret i.rd, i.rm, true
+}
+
+fn arm64PeepholeIsX0(r:arm64.Register) bool
+{
+	ret r != nil and r.kind == arm64.RegisterGPR and r.width == 64 and r.number == 0
+}
+
+fn arm64PeepholeIsCmpX0Zero(item:arm64obj.Item) bool
+{
+	if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil or item.expression != nil
+	{
+		ret false
+	}
+	i = item.instruction
+	ret i.opcode == arm64.SUBSImm and i.rd != nil and i.rd.kind == arm64.RegisterZero and i.rd.width == 64 and arm64PeepholeIsX0(i.rn) and i.immediate == 0 and i.shift == 0
+}
+
+fn arm64PeepholeIsCsetX0(item:arm64obj.Item) int64
+{
+	if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil or item.expression != nil
+	{
+		ret -1
+	}
+	i = item.instruction
+	if i.opcode != arm64.CSINC or !arm64PeepholeIsX0(i.rd) or i.rn == nil or i.rn.kind != arm64.RegisterZero or i.rn.width != 64 or i.rm == nil or i.rm.kind != arm64.RegisterZero or i.rm.width != 64 or i.condition < 0 or i.condition >= 14
+	{
+		ret -1
+	}
+	ret i.condition
+}
+
+fn arm64PeepholeIsBoolConstX0(item:arm64obj.Item) bool
+{
+	if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil or item.expression != nil
+	{
+		ret false
+	}
+	i = item.instruction
+	ret i.opcode == arm64.MOVZ and arm64PeepholeIsX0(i.rd) and i.shift == 0 and (i.immediate == 0 or i.immediate == 1)
+}
+
+fn arm64PeepholeClobbersFlags(item:arm64obj.Item) bool
+{
+	if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil
+	{
+		ret false
+	}
+	op = item.instruction.opcode
+	ret op == arm64.SUBSImm or op == arm64.SUBSReg or op == arm64.ADDSImm or op == arm64.ADDSReg or op == arm64.ANDSImm or op == arm64.ANDSReg or op == arm64.BL or op == arm64.RET
+}
+
+// arm64PeepholeItems applies Bitwuzla-verified local instruction peepholes:
+// dead consecutive stack-load elimination, store-to-load forwarding across
+// clobbering stack loads, copy-to-CBZ/CBNZ dependency breaking, redundant
+// boolean materialisation folding, and adjacent 64-bit STR/LDR pairing into STP/LDP.
+fn arm64PeepholeItems(items:[]arm64obj.Item) []arm64obj.Item
+{
+	// Pass 1: eliminate dead consecutive stack loads to the same register and
+	// duplicate consecutive stack stores to the same slot.
+	cleaned = new([]arm64obj.Item)
+	for item = items
+	{
+		if len(cleaned) > 0 and arm64PeepholeIsPlainMem64(item, arm64.LDR) and item.instruction.memory.base.kind == arm64.RegisterSP
+		{
+			prev = cleaned[len(cleaned) - 1]
+			if arm64PeepholeIsPlainMem64(prev, arm64.LDR) and prev.instruction.memory.base.kind == arm64.RegisterSP
+			{
+				if prev.instruction.rd.kind == item.instruction.rd.kind and prev.instruction.rd.number == item.instruction.rd.number
+				{
+					cleaned[len(cleaned) - 1] = item
+					continue
+				}
+			}
+		}
+		if len(cleaned) > 0 and arm64PeepholeIsPlainMem64(item, arm64.STR) and item.instruction.memory.base.kind == arm64.RegisterSP
+		{
+			prev = cleaned[len(cleaned) - 1]
+			if arm64PeepholeIsPlainMem64(prev, arm64.STR) and prev.instruction.memory.base.kind == arm64.RegisterSP
+			{
+				if prev.instruction.memory.offset == item.instruction.memory.offset
+				{
+					cleaned[len(cleaned) - 1] = item
+					continue
+				}
+			}
+		}
+		append(cleaned, item)
+	}
+	// Pass 2: store-to-load forwarding (direct and across one clobbering stack load)
+	// and copy-to-CBZ/CBNZ dependency breaking.
+	forwarded = new([]arm64obj.Item)
+	i = int64(0)
+	n = len(cleaned)
+	for i < n
+	{
+		// Rule A: str xA,[sp,#o1]; ldr xA,[sp,#o2]; ldr xB,[sp,#o1]
+		//      -> str xA,[sp,#o1]; mov xB,xA; ldr xA,[sp,#o2]
+		if (i + 2) < n and arm64PeepholeIsPlainMem64(cleaned[i], arm64.STR) and arm64PeepholeIsPlainMem64(cleaned[i + 1], arm64.LDR) and arm64PeepholeIsPlainMem64(cleaned[i + 2], arm64.LDR)
+		{
+			s1 = cleaned[i].instruction
+			l1 = cleaned[i + 1].instruction
+			l2 = cleaned[i + 2].instruction
+			if s1.memory.base.kind == arm64.RegisterSP and l1.memory.base.kind == arm64.RegisterSP and l2.memory.base.kind == arm64.RegisterSP and s1.memory.offset == l2.memory.offset and s1.rd.kind != arm64.RegisterZero and s1.rd.kind == l1.rd.kind and s1.rd.number == l1.rd.number and s1.rd.kind == l2.rd.kind and s1.rd.number != l2.rd.number
+			{
+				_, canPair = arm64PeepholeTryPair(cleaned[i + 1], cleaned[i + 2], arm64.LDR)
+				if !canPair
+				{
+					append(forwarded, cleaned[i])
+					append(forwarded, arm64PeepholeMakeCopy(l2.rd, s1.rd))
+					append(forwarded, cleaned[i + 1])
+					i += 3
+					continue
+				}
+			}
+		}
+		// Rule C: str xA,[sp,#o1]; ldr xB,[sp,#o1] -> str xA,[sp,#o1] (+ mov xB,xA if xB != xA)
+		if (i + 1) < n and arm64PeepholeIsPlainMem64(cleaned[i], arm64.STR) and arm64PeepholeIsPlainMem64(cleaned[i + 1], arm64.LDR)
+		{
+			s1 = cleaned[i].instruction
+			l1 = cleaned[i + 1].instruction
+			if s1.memory.base.kind == arm64.RegisterSP and l1.memory.base.kind == arm64.RegisterSP and s1.memory.offset == l1.memory.offset and (s1.rd.kind == arm64.RegisterSIMD) == (l1.rd.kind == arm64.RegisterSIMD)
+			{
+				append(forwarded, cleaned[i])
+				if s1.rd.kind != l1.rd.kind or s1.rd.number != l1.rd.number
+				{
+					append(forwarded, arm64PeepholeMakeCopy(l1.rd, s1.rd))
+				}
+				i += 2
+				continue
+			}
+		}
+		// Rule B: mov xR, xS ; cbz/cbnz xR, L -> mov xR, xS ; cbz/cbnz xS, L
+		if (i + 1) < n
+		{
+			dst, src, isCopy = arm64PeepholeCopySource64(cleaned[i])
+			next = cleaned[i + 1]
+			if isCopy and next != nil and next.kind == arm64obj.ItemInstruction and next.instruction != nil and (next.instruction.opcode == arm64.CBZ or next.instruction.opcode == arm64.CBNZ) and next.instruction.rd != nil and next.instruction.rd.kind == arm64.RegisterGPR and next.instruction.rd.width == 64 and next.instruction.rd.number == dst.number
+			{
+				branch = new arm64.Instruction
+				branch.opcode = next.instruction.opcode
+				branch.rd = src
+				branch.immediate = next.instruction.immediate
+				append(forwarded, cleaned[i])
+				append(forwarded, arm64obj.Instruction(branch, next.expression))
+				i += 2
+				continue
+			}
+		}
+		// Rule D: canonical bool in x0 (MOVZ #0/#1 or CSET) ; cmp x0, #0 ; cset x0, ne
+		// -> drop redundant cset x0, ne (and cmp x0, #0 if next clobbers flags).
+		if (i + 2) < n and (arm64PeepholeIsBoolConstX0(cleaned[i]) or arm64PeepholeIsCsetX0(cleaned[i]) >= 0) and arm64PeepholeIsCmpX0Zero(cleaned[i + 1]) and arm64PeepholeIsCsetX0(cleaned[i + 2]) == 0
+		{
+			append(forwarded, cleaned[i])
+			if !((i + 3) < n and arm64PeepholeClobbersFlags(cleaned[i + 3]))
+			{
+				append(forwarded, cleaned[i + 1])
+			}
+			i += 3
+			continue
+		}
+		// Rule E: cmp x0, #0 ; cset x0, ne ; cmp x0, #0 ; cset x0, eq
+		// followed by flag-clobbering instruction -> cmp x0, #0 ; cset x0, eq.
+		if (i + 4) < n and arm64PeepholeIsCmpX0Zero(cleaned[i]) and arm64PeepholeIsCsetX0(cleaned[i + 1]) == 0 and arm64PeepholeIsCmpX0Zero(cleaned[i + 2]) and arm64PeepholeIsCsetX0(cleaned[i + 3]) == 1 and arm64PeepholeClobbersFlags(cleaned[i + 4])
+		{
+			append(forwarded, cleaned[i + 2])
+			append(forwarded, cleaned[i + 3])
+			i += 4
+			continue
+		}
+		append(forwarded, cleaned[i])
+		i += 1
+	}
+	// Pass 3: pair adjacent 64-bit STR+STR -> STP and LDR+LDR -> LDP.
+	output = new([]arm64obj.Item)
+	i = int64(0)
+	n = len(forwarded)
+	for i < n
+	{
+		if (i + 1) < n
+		{
+			paired, ok = arm64PeepholeTryPair(forwarded[i], forwarded[i + 1], arm64.STR)
+			if ok
+			{
+				append(output, paired)
+				i += 2
+				continue
+			}
+			paired, ok = arm64PeepholeTryPair(forwarded[i], forwarded[i + 1], arm64.LDR)
+			if ok
+			{
+				append(output, paired)
+				i += 2
+				continue
+			}
+		}
+		append(output, forwarded[i])
+		i += 1
+	}
+	ret arm64PeepholeRelaxTbz(arm64PeepholePairHighPrologueZeroes(arm64PeepholeImmediateAndBranch(output)))
+}
+
+fn arm64PeepholeIsGPR(r:arm64.Register, reg:int64) bool
+{
+	ret r != nil and r.kind == arm64.RegisterGPR and r.number == reg
+}
+
+fn arm64PeepholeRegDeadAfter(items:[]arm64obj.Item, startIndex:int64, reg:int64) bool
+{
+	limit = startIndex + 24
+	if limit > len(items)
+	{
+		limit = len(items)
+	}
+	for k = startIndex; k < limit; k += 1
+	{
+		item = items[k]
+		if item == nil or item.kind != arm64obj.ItemInstruction or item.instruction == nil or item.expression != nil
+		{
+			ret false
+		}
+		inst = item.instruction
+		op = inst.opcode
+		if arm64PeepholeIsGPR(inst.rn, reg) or arm64PeepholeIsGPR(inst.rm, reg) or arm64PeepholeIsGPR(inst.ra, reg)
+		{
+			ret false
+		}
+		if inst.memory != nil and (arm64PeepholeIsGPR(inst.memory.base, reg) or arm64PeepholeIsGPR(inst.memory.index, reg))
+		{
+			ret false
+		}
+		if (op == arm64.STR or op == arm64.STRB or op == arm64.STRH or op == arm64.STP or op == arm64.STUR or op == arm64.STURB or op == arm64.STURH or op == arm64.CBZ or op == arm64.CBNZ or op == arm64.TBZ or op == arm64.TBNZ or op == arm64.MOVK or op == arm64.BFM or op == arm64.STLR or op == arm64.STXR or op == arm64.STLXR) and arm64PeepholeIsGPR(inst.rd, reg)
+		{
+			ret false
+		}
+		if op == arm64.STP and arm64PeepholeIsGPR(inst.rt2, reg)
+		{
+			ret false
+		}
+		if op == arm64.B or op == arm64.BCond or op == arm64.BL or op == arm64.BLR or op == arm64.BR or op == arm64.RET or op == arm64.CBZ or op == arm64.CBNZ or op == arm64.TBZ or op == arm64.TBNZ or op == arm64.SVC
+		{
+			ret false
+		}
+		if arm64PeepholeIsGPR(inst.rd, reg)
+		{
+			if (op >= arm64.ADDImm and op <= arm64.SUBSReg) or (op >= arm64.ANDReg and op <= arm64.BICSReg) or (op >= arm64.ANDImm and op <= arm64.ANDSImm) or op == arm64.MOVZ or op == arm64.MOVN or op == arm64.UBFM or op == arm64.SBFM or op == arm64.MADD or op == arm64.MSUB or op == arm64.UDIV or op == arm64.SDIV or op == arm64.LSLV or op == arm64.LSRV or op == arm64.ASRV or op == arm64.RORV or op == arm64.LDR or op == arm64.LDRB or op == arm64.LDRH or op == arm64.LDRSB or op == arm64.LDRSH or op == arm64.LDRSW or op == arm64.LDUR or op == arm64.LDURB or op == arm64.LDURH or op == arm64.LDURSB or op == arm64.LDURSH or op == arm64.LDURSW or op == arm64.LDP or op == arm64.LDPSW
+			{
+				ret true
+			}
+			ret false
+		}
+		if (op == arm64.LDP or op == arm64.LDPSW) and arm64PeepholeIsGPR(inst.rt2, reg)
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn arm64PeepholeMemScale(inst:arm64.Instruction) int64
+{
+	op = inst.opcode
+	if op == arm64.LDRB or op == arm64.LDRSB or op == arm64.STRB
+	{
+		ret 0
+	}
+	if op == arm64.LDRH or op == arm64.LDRSH or op == arm64.STRH
+	{
+		ret 1
+	}
+	if op == arm64.LDRSW
+	{
+		ret 2
+	}
+	if (op == arm64.LDR or op == arm64.STR) and inst.rd != nil and inst.rd.kind == arm64.RegisterGPR
+	{
+		if inst.rd.width == 32
+		{
+			ret 2
+		}
+		if inst.rd.width == 64
+		{
+			ret 3
+		}
+	}
+	ret -1
+}
+
+fn arm64PeepholeIndexedAndBitfield(items:[]arm64obj.Item) []arm64obj.Item
+{
+	out = new([]arm64obj.Item)
+	n = len(items)
+	i = int64(0)
+	for i < n
+	{
+		if (i + 1) < n
+		{
+			a = items[i]
+			b = items[i + 1]
+			if a != nil and b != nil and a.kind == arm64obj.ItemInstruction and b.kind == arm64obj.ItemInstruction and a.instruction != nil and b.instruction != nil and a.expression == nil and b.expression == nil
+			{
+				ai = a.instruction
+				bi = b.instruction
+				// Fold ADD xT, xBase, xIdx[, lsl #S] + LDR/STR rD, [xT]
+				// into LDR/STR rD, [xBase, xIdx[, lsl #S]] when xT is dead.
+				if ai.opcode == arm64.ADDReg and ai.shiftKind == arm64.LSL and ai.rd != nil and ai.rd.kind == arm64.RegisterGPR and ai.rd.width == 64 and ai.rn != nil and ai.rn.kind == arm64.RegisterGPR and ai.rn.width == 64 and ai.rm != nil and ai.rm.kind == arm64.RegisterGPR and ai.rm.width == 64 and bi.memory != nil and bi.memory.mode == arm64.UnsignedOffset and bi.memory.offset == 0 and bi.memory.index == nil and arm64PeepholeIsGPR(bi.memory.base, ai.rd.number)
+				{
+					memScale = arm64PeepholeMemScale(bi)
+					isStore = bi.opcode == arm64.STR or bi.opcode == arm64.STRB or bi.opcode == arm64.STRH
+					if memScale >= 0 and (ai.shift == 0 or (ai.shift == memScale and memScale > 0))
+					{
+						if !(isStore and arm64PeepholeIsGPR(bi.rd, ai.rd.number))
+						{
+							dead = (!isStore and arm64PeepholeIsGPR(bi.rd, ai.rd.number)) or arm64PeepholeRegDeadAfter(items, i + 2, ai.rd.number)
+							if dead
+							{
+								folded = new arm64.Instruction
+								folded.opcode = bi.opcode
+								folded.rd = bi.rd
+								mem = new arm64.MemoryOperand(ai.rn, arm64.RegisterOffset, 0)
+								mem.index = ai.rm
+								mem.extension = arm64.UXTX
+								mem.scaled = ai.shift > 0
+								folded.memory = mem
+								append(out, arm64obj.Instruction(folded, nil))
+								i += 2
+								continue
+							}
+						}
+					}
+				}
+				// Fold LSR/ASR xT, xSrc, #K + AND rD, xT, #((1<<W)-1)
+				// into UBFX rD, xSrc, #K, #W when K+W <= 64 and xT is dead.
+				if (ai.opcode == arm64.UBFM or ai.opcode == arm64.SBFM) and ai.bit == 63 and ai.shift >= 1 and ai.shift <= 62 and ai.rd != nil and ai.rd.kind == arm64.RegisterGPR and ai.rd.width == 64 and ai.rn != nil and ai.rn.kind == arm64.RegisterGPR and ai.rn.width == 64 and bi.opcode == arm64.ANDImm and bi.rd != nil and bi.rd.kind == arm64.RegisterGPR and bi.rd.width == 64 and arm64PeepholeIsGPR(bi.rn, ai.rd.number) and bi.rn.width == 64 and bi.logical != nil and bi.logical.elementWidth == 64 and bi.logical.rotation == 0 and bi.logical.ones >= 1
+				{
+					w = bi.logical.ones
+					if (ai.shift + w) <= 64
+					{
+						if bi.rd.number == ai.rd.number or arm64PeepholeRegDeadAfter(items, i + 2, ai.rd.number)
+						{
+							folded = new arm64.Instruction
+							folded.opcode = arm64.UBFM
+							folded.rd = bi.rd
+							folded.rn = ai.rn
+							folded.shift = ai.shift
+							folded.bit = ai.shift + w - 1
+							append(out, arm64obj.Instruction(folded, nil))
+							i += 2
+							continue
+						}
+					}
+				}
+			}
+		}
+		append(out, items[i])
+		i += 1
+	}
+	ret out
+}
+
+// arm64PeepholeImmediateAndBranch folds MOVZ+logical/shift into single
+// immediate instructions, folds LSL+ADD+LDR into shifted ADD+LDR, and removes
+// unconditional branches to the immediately following label.
+fn arm64PeepholeImmediateAndBranch(items:[]arm64obj.Item) []arm64obj.Item
+{
+	pass1 = new([]arm64obj.Item)
+	n = len(items)
+	i = int64(0)
+	for i < n
+	{
+		if (i + 1) < n
+		{
+			a = items[i]
+			b = items[i + 1]
+			if a != nil and b != nil and a.kind == arm64obj.ItemInstruction and b.kind == arm64obj.ItemInstruction and a.instruction != nil and b.instruction != nil and a.expression == nil and b.expression == nil
+			{
+				ai = a.instruction
+				bi = b.instruction
+				if ai.opcode == arm64.MOVZ and ai.shift == 0 and arm64PeepholeIsX0(ai.rd) and arm64PeepholeIsX0(bi.rd) and arm64PeepholeIsX0(bi.rm) and bi.rn != nil and bi.rn.kind == arm64.RegisterGPR and bi.rn.width == 64 and bi.rn.number != 0
+				{
+					imm = ai.immediate
+					if (bi.opcode == arm64.ANDReg or bi.opcode == arm64.ORRReg or bi.opcode == arm64.EORReg) and bi.shift == 0 and bi.shiftKind == arm64.LSL and imm > 0 and arm64LogicalImmediate(uint64(imm))
+					{
+						mask, maskErr = arm64.LogicalMask(uint64(imm), 64)
+						if maskErr == nil
+						{
+							folded = new arm64.Instruction
+							if bi.opcode == arm64.ANDReg
+							{
+								folded.opcode = arm64.ANDImm
+							}
+							else if bi.opcode == arm64.ORRReg
+							{
+								folded.opcode = arm64.ORRImm
+							}
+							else
+							{
+								folded.opcode = arm64.EORImm
+							}
+							folded.rd = bi.rd
+							folded.rn = bi.rn
+							folded.logical = mask
+							append(pass1, arm64obj.Instruction(folded, nil))
+							i += 2
+							continue
+						}
+					}
+					if (bi.opcode == arm64.LSLV or bi.opcode == arm64.LSRV or bi.opcode == arm64.ASRV) and imm >= 1 and imm <= 63
+					{
+						folded = new arm64.Instruction
+						folded.rd = bi.rd
+						folded.rn = bi.rn
+						if bi.opcode == arm64.LSLV
+						{
+							folded.opcode = arm64.UBFM
+							folded.shift = 64 - imm
+							folded.bit = 63 - imm
+						}
+						else if bi.opcode == arm64.LSRV
+						{
+							folded.opcode = arm64.UBFM
+							folded.shift = imm
+							folded.bit = 63
+						}
+						else
+						{
+							folded.opcode = arm64.SBFM
+							folded.shift = imm
+							folded.bit = 63
+						}
+						append(pass1, arm64obj.Instruction(folded, nil))
+						i += 2
+						continue
+					}
+				}
+			}
+		}
+		append(pass1, items[i])
+		i += 1
+	}
+	pass2 = new([]arm64obj.Item)
+	n = len(pass1)
+	i = int64(0)
+	for i < n
+	{
+		a = pass1[i]
+		if a != nil and a.kind == arm64obj.ItemInstruction and a.instruction != nil and a.expression != nil and a.expression.flavour == arm64obj.Direct and a.expression.addend == 0 and a.expression.subtract == ""
+		{
+			ai = a.instruction
+			if ai.opcode == arm64.B
+			{
+				fallthrough = false
+				for j = i + 1; j < n; j += 1
+				{
+					lbl = pass1[j]
+					if lbl == nil or lbl.kind != arm64obj.ItemLabel
+					{
+						break
+					}
+					if lbl.name == a.expression.symbol
+					{
+						fallthrough = true
+						break
+					}
+				}
+				if fallthrough
+				{
+					i += 1
+					continue
+				}
+			}
+			if (ai.opcode == arm64.CBZ or ai.opcode == arm64.CBNZ) and n < 100000 and (i + 2) < n
+			{
+				b = pass1[i + 1]
+				if b != nil and b.kind == arm64obj.ItemInstruction and b.instruction != nil and b.instruction.opcode == arm64.B and b.expression != nil and b.expression.flavour == arm64obj.Direct and b.expression.addend == 0 and b.expression.subtract == ""
+				{
+					matchesAfter = false
+					for j = i + 2; j < n; j += 1
+					{
+						lbl = pass1[j]
+						if lbl == nil or lbl.kind != arm64obj.ItemLabel
+						{
+							break
+						}
+						if lbl.name == a.expression.symbol
+						{
+							matchesAfter = true
+							break
+						}
+					}
+					if matchesAfter
+					{
+						inv = new arm64.Instruction
+						if ai.opcode == arm64.CBZ
+						{
+							inv.opcode = arm64.CBNZ
+						}
+						else
+						{
+							inv.opcode = arm64.CBZ
+						}
+						inv.rd = ai.rd
+						append(pass2, arm64obj.Instruction(inv, b.expression))
+						i += 2
+						continue
+					}
+				}
+			}
+		}
+		if (i + 2) < n
+		{
+			a = pass1[i]
+			b = pass1[i + 1]
+			c = pass1[i + 2]
+			if a != nil and b != nil and c != nil and a.kind == arm64obj.ItemInstruction and b.kind == arm64obj.ItemInstruction and c.kind == arm64obj.ItemInstruction and a.instruction != nil and b.instruction != nil and c.instruction != nil and a.expression == nil and b.expression == nil and c.expression == nil
+			{
+				ai = a.instruction
+				bi = b.instruction
+				ci = c.instruction
+				if ai.opcode == arm64.UBFM and arm64PeepholeIsX0(ai.rd) and ai.rn != nil and ai.rn.kind == arm64.RegisterGPR and ai.rn.width == 64 and ai.shift >= 61 and ai.shift <= 63 and ai.bit == (ai.shift - 1) and bi.opcode == arm64.ADDReg and bi.shift == 0 and bi.shiftKind == arm64.LSL and bi.rd != nil and bi.rd.kind == arm64.RegisterGPR and bi.rd.width == 64 and bi.rd.number != 0 and bi.rn != nil and bi.rn.kind == arm64.RegisterGPR and bi.rn.width == 64 and bi.rn.number != 0 and arm64PeepholeIsX0(bi.rm) and ci.opcode >= arm64.LDR and ci.opcode <= arm64.LDRSW and ci.rd != nil and ci.rd.kind == arm64.RegisterGPR and ci.rd.number == 0 and ci.memory != nil and ci.memory.base != nil and ci.memory.base.kind == arm64.RegisterGPR and ci.memory.base.number == bi.rd.number and ci.memory.index == nil
+				{
+					foldedAdd = new arm64.Instruction
+					foldedAdd.opcode = arm64.ADDReg
+					foldedAdd.rd = bi.rd
+					foldedAdd.rn = bi.rn
+					foldedAdd.rm = ai.rn
+					foldedAdd.shiftKind = arm64.LSL
+					foldedAdd.shift = 64 - ai.shift
+					append(pass2, arm64obj.Instruction(foldedAdd, nil))
+					append(pass2, c)
+					i += 3
+					continue
+				}
+			}
+		}
+		append(pass2, pass1[i])
+		i += 1
+	}
+	ret pass2
+}
+
+// arm64PeepholeRelaxTbz replaces TBZ/TBNZ with TST+B.EQ/B.NE in large
+// functions where a target label could exceed TBZ's +-32 KiB immediate range.
+fn arm64PeepholeRelaxTbz(items:[]arm64obj.Item) []arm64obj.Item
+{
+	if len(items) < 6000
+	{
+		ret items
+	}
+	out = new([]arm64obj.Item)
+	for item = items
+	{
+		if item != nil and item.kind == arm64obj.ItemInstruction and item.instruction != nil and (item.instruction.opcode == arm64.TBZ or item.instruction.opcode == arm64.TBNZ) and item.instruction.rd != nil and item.instruction.rd.kind == arm64.RegisterGPR and item.instruction.bit >= 0 and item.instruction.bit <= 63
+		{
+			old = item.instruction
+			mask, maskErr = arm64.LogicalMask(uint64(1) << uint64(old.bit), 64)
+			if maskErr != nil
+			{
+				append(out, item)
+				continue
+			}
+			test = new arm64.Instruction
+			test.opcode = arm64.ANDSImm
+			test.rd = arm64.ZR(64)
+			test.rn = arm64.GPR(old.rd.number, 64)
+			test.logical = mask
+			branch = new arm64.Instruction
+			branch.opcode = arm64.BCond
+			branch.condition = 0
+			if old.opcode == arm64.TBNZ
+			{
+				branch.condition = 1
+			}
+			append(out, arm64obj.Instruction(test, nil))
+			append(out, arm64obj.Instruction(branch, item.expression))
+			continue
+		}
+		append(out, item)
+	}
+	ret out
+}
+
+fn arm64PeepholeIsHighSpZeroStore(item:arm64obj.Item) int64, bool
+{
+	if !arm64PeepholeIsPlainMem64(item, arm64.STR)
+	{
+		ret 0, false
+	}
+	i = item.instruction
+	if i.rd.kind != arm64.RegisterZero or i.memory.base.kind != arm64.RegisterSP
+	{
+		ret 0, false
+	}
+	off = i.memory.offset
+	if off <= 504 or off > 4095 or ((off % 8) != 0)
+	{
+		ret 0, false
+	}
+	ret off, true
+}
+
+fn arm64PeepholeIsPrologueSafeItem(item:arm64obj.Item, seenInstruction:bool) bool
+{
+	if item == nil
+	{
+		ret false
+	}
+	if item.kind == arm64obj.ItemLabel
+	{
+		ret !seenInstruction
+	}
+	if item.kind != arm64obj.ItemInstruction or item.instruction == nil or item.expression != nil
+	{
+		ret false
+	}
+	i = item.instruction
+	op = i.opcode
+	if (op == arm64.SUBImm or op == arm64.ADDImm) and i.rd != nil and i.rn != nil
+	{
+		if i.rn.kind == arm64.RegisterSP
+		{
+			ret i.rd.kind == arm64.RegisterSP or (i.rd.kind == arm64.RegisterGPR and i.rd.number == 29)
+		}
+		if i.rn.kind == arm64.RegisterGPR and i.rn.number == 29 and i.rd.kind == arm64.RegisterGPR and i.rd.number == 29
+		{
+			ret true
+		}
+	}
+	if op == arm64.STP and i.memory != nil and i.memory.base != nil and i.memory.base.kind == arm64.RegisterSP and i.rd != nil and i.rt2 != nil
+	{
+		r1Ok = i.rd.kind == arm64.RegisterZero or (i.rd.kind == arm64.RegisterGPR and (i.rd.number >= 19))
+		r2Ok = i.rt2.kind == arm64.RegisterZero or (i.rt2.kind == arm64.RegisterGPR and (i.rt2.number >= 19))
+		ret r1Ok and r2Ok
+	}
+	if op == arm64.STR and i.memory != nil and i.memory.base != nil and i.memory.base.kind == arm64.RegisterSP and i.rd != nil
+	{
+		ret i.rd.kind == arm64.RegisterZero or (i.rd.kind == arm64.RegisterGPR and (i.rd.number == 8 or i.rd.number == 15 or i.rd.number >= 19))
+	}
+	ret false
+}
+
+// arm64PeepholePairHighPrologueZeroes rewrites runs of prologue
+// STR xzr, [sp, #off] (off > 504) using ADD x9, sp, #base + STP xzr, xzr, [x9, #rel].
+fn arm64PeepholePairHighPrologueZeroes(items:[]arm64obj.Item) []arm64obj.Item
+{
+	n = len(items)
+	seenInstruction = false
+	hasCandidate = false
+	scan = int64(0)
+	for scan < n
+	{
+		item = items[scan]
+		if !arm64PeepholeIsPrologueSafeItem(item, seenInstruction)
+		{
+			break
+		}
+		if item.kind == arm64obj.ItemInstruction
+		{
+			seenInstruction = true
+		}
+		off1, ok1 = arm64PeepholeIsHighSpZeroStore(item)
+		if ok1 and (scan + 1) < n
+		{
+			off2, ok2 = arm64PeepholeIsHighSpZeroStore(items[scan + 1])
+			if ok2 and off2 == (off1 + 8)
+			{
+				hasCandidate = true
+				break
+			}
+		}
+		scan += 1
+	}
+	if !hasCandidate
+	{
+		ret items
+	}
+	output = new([]arm64obj.Item)
+	seenInstruction = false
+	i = int64(0)
+	for i < n
+	{
+		item = items[i]
+		if !arm64PeepholeIsPrologueSafeItem(item, seenInstruction)
+		{
+			for i < n
+			{
+				append(output, items[i])
+				i += 1
+			}
+			break
+		}
+		if item.kind == arm64obj.ItemInstruction
+		{
+			seenInstruction = true
+		}
+		baseOff, ok = arm64PeepholeIsHighSpZeroStore(item)
+		if !ok
+		{
+			append(output, item)
+			i += 1
+			continue
+		}
+		chunkEnd = i
+		pairs = int64(0)
+		j = i
+		for j < n
+		{
+			o1, ok1 = arm64PeepholeIsHighSpZeroStore(items[j])
+			if !ok1 or o1 < baseOff or (o1 - baseOff) > 504
+			{
+				break
+			}
+			if (j + 1) < n
+			{
+				o2, ok2 = arm64PeepholeIsHighSpZeroStore(items[j + 1])
+				if ok2 and o2 == (o1 + 8) and (o1 - baseOff) <= 504
+				{
+					pairs += 1
+					j += 2
+					chunkEnd = j
+					continue
+				}
+			}
+			j += 1
+			chunkEnd = j
+		}
+		if pairs < 2
+		{
+			append(output, item)
+			i += 1
+			continue
+		}
+		baseReg = arm64.GPR(9, 64)
+		append(output, arm64obj.Instruction(arm64StackImmediate(arm64.ADDImm, baseReg, arm64.SP(64), baseOff, 0), nil))
+		k = i
+		for k < chunkEnd
+		{
+			o1, _ = arm64PeepholeIsHighSpZeroStore(items[k])
+			if (k + 1) < chunkEnd
+			{
+				o2, ok2 = arm64PeepholeIsHighSpZeroStore(items[k + 1])
+				if ok2 and o2 == (o1 + 8)
+				{
+					pair = new arm64.Instruction
+					pair.opcode = arm64.STP
+					pair.rd = arm64.ZR(64)
+					pair.rt2 = arm64.ZR(64)
+					pair.memory = new arm64.MemoryOperand(baseReg, arm64.SignedOffset, o1 - baseOff)
+					append(output, arm64obj.Instruction(pair, nil))
+					k += 2
+					continue
+				}
+			}
+			append(output, items[k])
+			k += 1
+		}
+		i = chunkEnd
+	}
+	ret output
+}

@@ -1,0 +1,241 @@
+@mod args
+@inc runtime
+
+// args: command-line argument parsing for CLI tools, inspired by Go's
+// climate/arg but with typed option declarations. Options are declared with
+// addFlag/addStr/addInt/addFloat/addChoice, positionals with addPos/addPosList,
+// and commands with addCommand; parse() consumes the raw arguments from the
+// argv builtin and the get* methods return values. Values are stored as
+// strings and parsed on demand.
+//
+// The Command tree builds on the parser to automate nesting and running: each
+// command carries its own ArgParser, optional nested commands, and an optional
+// handler function fn (opt:ArgParser, args:[]string) error. runApp parses
+// each level, descends through subcommands, and runs the leaf handler;
+// -h/--help at any level and the auto-registered `help`/`help <path>` command
+// print the relevant help.
+//
+// Environment binding is deliberately not automatic: no option is ever fed
+// from an environment variable unless an opt-in method says so.
+
+// The kind of an option: flag is boolean, the rest carry a value.
+enum Kind
+{
+	Flag
+	Str
+	Int
+	Float
+	Choice
+}
+
+// ArgParser parses command-line arguments against declared options,
+// positionals and commands. Options, positionals and commands are stored in
+// declaration order for help output, and name lookups go through maps.
+class ArgParser
+{
+	name:string
+	desc:string
+	shortNames:[]string
+	longNames:[]string
+	optionHelps:[]string
+	kinds:[]int64
+	defs:[]string
+	values:[]string
+	valueLists:[][]string
+	repeatable:[]bool
+	choices:[][]string
+	targetOptions:[]bool
+	requiredFlags:[]bool
+	givenFlags:[]bool
+	posNames:[]string
+	posHelps:[]string
+	posRequired:[]bool
+	posListFlags:[]bool
+	posValues:[]string
+	posValueLists:[][]string
+	commandKeys:[]string
+	commandValues:[]string
+	commandHelps:[]string
+	commandGroupTitles:[]string
+	commandGroupCommands:[][]string
+	optionIndex:map[string]int64
+	posIndex:map[string]int64
+	commandIndex:map[string]int64
+	chosenCommand:string
+	remainingArgs:[]string
+	helpRequested:bool
+	root:weak Command
+
+	fn init(name:string, desc:string)
+	{
+		self.name = name
+		self.desc = desc
+		self.shortNames = new([]string)
+		self.longNames = new([]string)
+		self.optionHelps = new([]string)
+		self.kinds = new([]int64)
+		self.defs = new([]string)
+		self.values = new([]string)
+		self.valueLists = new([][]string)
+		self.repeatable = new([]bool)
+		self.choices = new([][]string)
+		self.targetOptions = new([]bool)
+		self.requiredFlags = new([]bool)
+		self.givenFlags = new([]bool)
+		self.posNames = new([]string)
+		self.posHelps = new([]string)
+		self.posRequired = new([]bool)
+		self.posListFlags = new([]bool)
+		self.posValues = new([]string)
+		self.posValueLists = new([][]string)
+		self.commandKeys = new([]string)
+		self.commandValues = new([]string)
+		self.commandHelps = new([]string)
+		self.commandGroupTitles = new([]string)
+		self.commandGroupCommands = new([][]string)
+		self.optionIndex = new(map[string]int64)
+		self.posIndex = new(map[string]int64)
+		self.commandIndex = new(map[string]int64)
+		self.remainingArgs = new([]string)
+		self.helpRequested = false
+		self.addFlag("h", "help", "Show this help")
+	}
+
+	fn addFlag(short:string, long:string, help:string)
+	{
+		self.addOption(short, long, help, int(Kind.Flag), "", new([]string), false, false)
+	}
+
+	fn addStr(short:string, long:string, help:string, def:string)
+	{
+		self.addOption(short, long, help, int(Kind.Str), def, new([]string), false, false)
+	}
+
+	fn addStrList(short:string, long:string, help:string)
+	{
+		self.addOption(short, long, help, int(Kind.Str), "", new([]string), false, true)
+	}
+
+	fn addInt(short:string, long:string, help:string, def:int64)
+	{
+		self.addOption(short, long, help, int(Kind.Int), def.str(), new([]string), false, false)
+	}
+
+	fn addFloat(short:string, long:string, help:string, def:float64)
+	{
+		self.addOption(short, long, help, int(Kind.Float), def.str(), new([]string), false, false)
+	}
+
+	fn addChoice(short:string, long:string, help:string, def:string, choices:[]string)
+	{
+		self.addOption(short, long, help, int(Kind.Choice), def, choices, false, false)
+	}
+
+	// addTargetChoice accepts one of the generated OS/arch choices, a raw
+	// LLVM triple, or a comma-separated list of either.  The target parser
+	// remains responsible for canonicalising accepted values later.
+	fn addTargetChoice(short:string, long:string, help:string, def:string, choices:[]string)
+	{
+		self.addChoice(short, long, help, def, choices)
+		self.targetOptions[len(self.targetOptions) - 1] = true
+	}
+
+	fn addOption(short:string, long:string, help:string, kind:int64, def:string, choices:[]string, required:bool, repeated:bool)
+	{
+		append(self.shortNames, short)
+		append(self.longNames, long)
+		append(self.optionHelps, help)
+		append(self.kinds, kind)
+		append(self.defs, def)
+		append(self.values, def)
+		append(self.valueLists, new([]string))
+		append(self.repeatable, repeated)
+		append(self.choices, choices)
+		append(self.targetOptions, false)
+		append(self.requiredFlags, required)
+		append(self.givenFlags, false)
+		idx = len(self.shortNames) - 1
+		_, present = self.optionIndex[short]
+		if short != "" and !present
+		{
+			self.optionIndex[short] = idx
+		}
+		_, present = self.optionIndex[long]
+		if long != "" and !present
+		{
+			self.optionIndex[long] = idx
+		}
+	}
+
+	fn required(name:string)
+	{
+		idx = self.lookup(name)
+		if idx >= 0
+		{
+			self.requiredFlags[idx] = true
+		}
+	}
+
+	fn addPos(name:string, help:string, required:bool)
+	{
+		append(self.posNames, name)
+		append(self.posHelps, help)
+		append(self.posRequired, required)
+		append(self.posListFlags, false)
+		append(self.posValues, "")
+		append(self.posValueLists, new([]string))
+		self.posIndex[name] = len(self.posNames) - 1
+	}
+
+	fn addPosList(name:string, help:string)
+	{
+		append(self.posNames, name)
+		append(self.posHelps, help)
+		append(self.posRequired, false)
+		append(self.posListFlags, true)
+		append(self.posValues, "")
+		append(self.posValueLists, new([]string))
+		self.posIndex[name] = len(self.posNames) - 1
+	}
+
+	fn addCommand(name:string, help:string, aliases:[]string)
+	{
+		append(self.commandKeys, name)
+		append(self.commandValues, name)
+		append(self.commandHelps, help)
+		idx = len(self.commandKeys) - 1
+		_, present = self.commandIndex[name]
+		if !present
+		{
+			self.commandIndex[name] = idx
+		}
+		for a = aliases
+		{
+			append(self.commandKeys, a)
+			append(self.commandValues, name)
+			append(self.commandHelps, "")
+			_, present = self.commandIndex[a]
+			if !present
+			{
+				self.commandIndex[a] = idx
+			}
+		}
+	}
+
+	// setCommandGroups controls command presentation in help output only.
+	// Commands not named by a group remain listed under Other commands.
+	fn setCommandGroups(titles:[]string, commands:[][]string)
+	{
+		self.commandGroupTitles = titles
+		self.commandGroupCommands = commands
+	}
+
+	fn optionName(idx:int64) string
+	{
+		if len(self.longNames[idx]) > 0
+		{
+			ret "--" + self.longNames[idx]
+		}
+		ret "-" + self.shortNames[idx]
+	}
+}

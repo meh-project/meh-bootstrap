@@ -1,0 +1,488 @@
+@mod mehc
+@inc os
+@inc binary
+@inc crypto
+@inc compiler
+@inc io
+@inc runtime
+
+const buildCacheRecordMagic:string = "MEHCACHE2\n"
+const buildCacheImportRecordMagic:string = "MEHCACHE3\n"
+const buildCacheLinkRecordMagic:string = "MEHCACHE4\n"
+const buildCacheRecordDefaultLimit:int64 = 268435456
+const buildCacheRecordMaxLimit:int64 = 1073741824
+const buildCacheMiB:int64 = 1048576
+const buildCacheRecordMaxMiB:int64 = buildCacheRecordMaxLimit / buildCacheMiB
+
+// A cache record is one immutable publication unit, including required
+// sidecars. No independently published key can validate another generation.
+class BuildCacheRecord
+{
+	identity:string
+	artifact:[]byte
+	assembly:[]byte
+	header:[]byte
+	importLibrary:[]byte
+	linkProof:[]byte
+	publicationRename:fn (string, string) error
+
+	// Process-local guard; never serialised as part of the record.
+	fn init()
+	{
+		self.artifact = bytes(0)
+		self.assembly = bytes(0)
+		self.header = bytes(0)
+	}
+
+	fn magic() string
+	{
+		if len(self.linkProof) > 0
+		{
+			ret buildCacheLinkRecordMagic
+		}
+		if len(self.importLibrary) > 0
+		{
+			ret buildCacheImportRecordMagic
+		}
+		ret buildCacheRecordMagic
+	}
+
+	fn payloads() [][]byte
+	{
+		parts = [self.artifact, self.assembly, self.header]
+		if len(self.importLibrary) > 0 or len(self.linkProof) > 0
+		{
+			append(parts, self.importLibrary)
+		}
+		if len(self.linkProof) > 0
+		{
+			append(parts, self.linkProof)
+		}
+		ret parts
+	}
+
+	fn prefix() string
+	{
+		text = self.magic() + self.identity + "\n"
+		for part = self.payloads()
+		{
+			text += len(part).str() + "\n"
+		}
+		ret text
+	}
+}
+
+fn cacheRecordHex(value:string) bool
+{
+	if len(value) != 64
+	{
+		ret false
+	}
+	for character = strbytes(value)
+	{
+		if (character < 48 or character > 57) and (character < 97 or character > 102)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn cacheRecordDigest(record:BuildCacheRecord) string
+{
+	fields = [strbytes(record.magic()), strbytes(record.identity)]
+	for part = record.payloads()
+	{
+		append(fields, part)
+	}
+	digests = bytes(32 * len(fields))
+	for i, part = fields
+	{
+		_ = crypto.SHA256RangeInto(part, 0, len(part), digests, 32 * i)
+	}
+	ret binary.Hex(contentSHA256(digests))
+}
+
+fn cacheRecordCopy(output:[]byte, offset:int64, input:[]byte)
+{
+	_ = runtime.CopyBytes(output, offset, input, 0, len(input))
+}
+
+fn encodeBuildCacheRecord(record:BuildCacheRecord) []byte, error
+{
+	if record == nil or !cacheRecordHex(record.identity) or len(record.artifact) == 0
+	{
+		ret nil, error("invalid cache record identity or artifact")
+	}
+	header = strbytes(record.prefix() + cacheRecordDigest(record) + "\n")
+	parts = record.payloads()
+	total = len(header)
+	for part = parts
+	{
+		if len(part) > 9223372036854775807 - total
+		{
+			ret nil, error("cache record is too large")
+		}
+		total += len(part)
+	}
+	output = bytes(total)
+	cacheRecordCopy(output, 0, header)
+	offset = len(header)
+	for part = parts
+	{
+		cacheRecordCopy(output, offset, part)
+		offset += len(part)
+	}
+	ret output, nil
+}
+
+fn cacheRecordLine(data:[]byte, offset:int64) string, int64, bool
+{
+	if offset < 0 or offset >= len(data)
+	{
+		ret "", offset, false
+	}
+	end = offset
+	for end < len(data) and end - offset <= 64
+	{
+		if data[end] == 10
+		{
+			ret str(data, offset, end - offset), end + 1, true
+		}
+		end += 1
+	}
+	ret "", offset, false
+}
+
+fn cacheRecordLength(text:string) int64, bool
+{
+	data = strbytes(text)
+	if len(data) == 0 or (len(data) > 1 and data[0] == 48)
+	{
+		ret 0, false
+	}
+	value:int64 = 0
+	for character = data
+	{
+		if character < 48 or character > 57
+		{
+			ret 0, false
+		}
+		digit = int(character) - 48
+		if value > (9223372036854775807 - digit) / 10
+		{
+			ret 0, false
+		}
+		value = value * 10 + digit
+	}
+	ret value, true
+}
+
+fn decodeBuildCacheRecord(data:[]byte) BuildCacheRecord, error
+{
+	if len(data) < len(buildCacheRecordMagic)
+	{
+		ret nil, error("unsupported cache record")
+	}
+	magic = str(data, 0, len(buildCacheRecordMagic))
+	count = 3
+	if magic == buildCacheLinkRecordMagic
+	{
+		count = 5
+	}
+	else if magic == buildCacheImportRecordMagic
+	{
+		count = 4
+	}
+	else if magic != buildCacheRecordMagic
+	{
+		ret nil, error("unsupported cache record")
+	}
+	identity, offset, ok = cacheRecordLine(data, len(buildCacheRecordMagic))
+	if !ok or !cacheRecordHex(identity)
+	{
+		ret nil, error("invalid cache record identity")
+	}
+	lengths = new([]int64)
+	for index = 0; index < count; index += 1
+	{
+		text, next, valid = cacheRecordLine(data, offset)
+		if !valid
+		{
+			ret nil, error("truncated cache record header")
+		}
+		length, valid = cacheRecordLength(text)
+		if !valid
+		{
+			ret nil, error("invalid cache record length")
+		}
+		append(lengths, length)
+		offset = next
+	}
+	digest, next, valid = cacheRecordLine(data, offset)
+	if !valid or !cacheRecordHex(digest)
+	{
+		ret nil, error("invalid cache record digest")
+	}
+	offset = next
+	remaining = len(data) - offset
+	for length = lengths
+	{
+		if length > remaining
+		{
+			ret nil, error("truncated cache record payload")
+		}
+		remaining -= length
+	}
+	if remaining != 0 or lengths[0] == 0
+	{
+		ret nil, error("invalid cache record payload")
+	}
+	record = new BuildCacheRecord
+	record.identity = identity
+	record.artifact = data[offset:offset + lengths[0]]
+	offset += lengths[0]
+	record.assembly = data[offset:offset + lengths[1]]
+	offset += lengths[1]
+	record.header = data[offset:offset + lengths[2]]
+	if count >= 4
+	{
+		if lengths[3] == 0 and count == 4
+		{
+			ret nil, error("empty cache record import library")
+		}
+		offset += lengths[2]
+		if lengths[3] != 0
+		{
+			record.importLibrary = data[offset:offset + lengths[3]]
+		}
+	}
+	if count == 5
+	{
+		if lengths[4] == 0
+		{
+			ret nil, error("empty cache record linker proof")
+		}
+		offset += lengths[3]
+		record.linkProof = data[offset:offset + lengths[4]]
+	}
+	if cacheRecordDigest(record) != digest
+	{
+		ret nil, error("cache record digest mismatch")
+	}
+	ret record, nil
+}
+
+// Callers check the descriptor size and limit before allocating. Fill one
+// buffer directly, then check EOF so growth cannot be accepted as a prefix.
+fn readExactBuildBytes(reader:io.Reader, size:int64) []byte, error
+{
+	data = bytes(size)
+	total:int64 = 0
+	for total < size
+	{
+		length = size - total
+		if length > 1048576
+		{
+			length = 1048576
+		}
+		count, e = reader.read(bytesView(data, total, length))
+		if e != nil
+		{
+			ret nil, e
+		}
+		if count <= 0 or count > length
+		{
+			ret nil, error("incomplete build input read")
+		}
+		total += count
+	}
+	count, e = reader.read(bytes(1))
+	if e != nil
+	{
+		ret nil, e
+	}
+	if count != 0
+	{
+		ret nil, error("build input grew while reading")
+	}
+	ret data, nil
+}
+
+// Records combine several independently sized payloads, so the generic
+// network-oriented ReadAll limit is not a limit on the complete record.
+// Bound the read to its open regular file and reject size/metadata changes.
+fn readBuildCacheBytes(path:string, limit:int64) []byte, error
+{
+	ret readMatchingBuildBytes(path, limit, "")
+}
+
+fn readMatchingBuildBytes(path:string, limit:int64, expectedIdentity:string) []byte, error
+{
+	if limit < 1 or limit > buildCacheRecordMaxLimit
+	{
+		ret nil, error("invalid build cache record limit")
+	}
+	f, openError = os.Open(path, "r")
+	if openError != nil
+	{
+		ret nil, openError
+	}
+	before, statError = f.StatInfo()
+	if statError != nil
+	{
+		f.close()
+		ret nil, statError
+	}
+	if !before.IsRegular() or before.Size < 0
+	{
+		f.close()
+		ret nil, error("cache record requires a regular file with a non-negative size")
+	}
+	if before.Size > limit
+	{
+		f.close()
+		ret nil, error("cache record exceeds --cache-record-limit")
+	}
+	// Large records use fixed-width magic and identity lines. A stale key
+	// needs only one small read. Accepted records still pass every size,
+	// metadata and checksum check on this same descriptor.
+	if expectedIdentity != "" and before.Size > 4096
+	{
+		headerSize = len(buildCacheRecordMagic) + 64 + 1
+		header = bytes(headerSize)
+		count, e = f.read(header)
+		if e != nil
+		{
+			f.close()
+			ret nil, e
+		}
+		if count == headerSize
+		{
+			magic = str(header, 0, len(buildCacheRecordMagic))
+			identity, _, ok = cacheRecordLine(header, len(buildCacheRecordMagic))
+			if (magic == buildCacheRecordMagic or magic == buildCacheImportRecordMagic or magic == buildCacheLinkRecordMagic) and ok and identity != expectedIdentity and cacheRecordHex(identity)
+			{
+				f.close()
+				ret nil, error("identity mismatch")
+			}
+		}
+		_, e = f.seek(0, 0)
+		if e != nil
+		{
+			f.close()
+			ret nil, e
+		}
+	}
+	data, readError = readExactBuildBytes(f, before.Size)
+	if readError != nil
+	{
+		f.close()
+		ret nil, readError
+	}
+	after, statError = f.StatInfo()
+	closeError = f.close()
+	if statError != nil
+	{
+		ret nil, statError
+	}
+	if closeError != nil
+	{
+		ret nil, closeError
+	}
+	if before.Mode != after.Mode or before.Device != after.Device or before.Inode != after.Inode or before.Size != after.Size or before.Modified != after.Modified or before.Changed != after.Changed or len(data) != before.Size
+	{
+		ret nil, error("cache record changed while reading")
+	}
+	ret data, nil
+}
+
+fn readBuildCacheRecord(path:string, expectedIdentity:string, limit:int64) BuildCacheRecord
+{
+	data, readError = readMatchingBuildBytes(path, limit, expectedIdentity)
+	if readError != nil
+	{
+		if compiler.RecordingBuild()
+		{
+			compiler.RecordDecision("cache-reject", "", path, readError.str())
+		}
+		ret nil
+	}
+	record, decodeError = decodeBuildCacheRecord(data)
+	if decodeError != nil
+	{
+		if compiler.RecordingBuild()
+		{
+			compiler.RecordDecision("cache-reject", "", path, decodeError.str())
+		}
+		ret nil
+	}
+	if record.identity != expectedIdentity
+	{
+		compiler.RecordDecision("cache-reject", "", path, "identity mismatch")
+		ret nil
+	}
+	ret record
+}
+
+// Readers see the old complete inode or the new complete inode. Failed writes,
+// closes and renames never change the previously committed cache record.
+fn writeBuildCacheRecord(path:string, record:BuildCacheRecord, limit:int64) bool
+{
+	if limit < 1 or limit > buildCacheRecordMaxLimit
+	{
+		diagnosticMessage("warning: invalid build cache record limit")
+		ret false
+	}
+	if record == nil
+	{
+		diagnosticMessage("warning: could not encode build cache record: invalid record")
+		ret false
+	}
+	// Reject oversized payloads before encoding. The prefix excludes the
+	// final 64-byte digest and its newline.
+	framing = len(record.prefix()) + 65
+	remaining = limit - framing
+	for part = record.payloads()
+	{
+		if len(part) > remaining
+		{
+			diagnosticMessage("warning: build cache record exceeds --cache-record-limit")
+			ret false
+		}
+		remaining -= len(part)
+	}
+	data, encodeError = encodeBuildCacheRecord(record)
+	if encodeError != nil
+	{
+		diagnosticMessage("warning: could not encode build cache record: " + encodeError.str())
+		ret false
+	}
+	current, readError = readBuildCacheBytes(path, limit)
+	if readError == nil and binary.Equal(current, data)
+	{
+		ret record.publicationRename == nil or record.publicationRename("", "") == nil
+	}
+	tmp, writeError = writeArtifactTemporary(path, data, 0o644)
+	if writeError != nil
+	{
+		diagnosticMessage("warning: could not write build cache record '" + path + "': " + writeError.str())
+		ret false
+	}
+	defer os.Remove(tmp)
+	renameError:error
+	if record.publicationRename == nil
+	{
+		renameError = os.Rename(tmp, path)
+	}
+	else
+	{
+		renameError = record.publicationRename(tmp, path)
+	}
+	if renameError != nil
+	{
+		diagnosticMessage("warning: could not publish build cache record '" + path + "': " + renameError.str())
+		ret false
+	}
+	ret true
+}

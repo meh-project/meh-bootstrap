@@ -1,0 +1,126 @@
+@mod mehc
+@inc check
+@inc asm/arm64
+@inc syntax
+
+// Capture the lvalue once, then reuse ordinary map reads and writes.
+fn arm64MapCompoundCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
+{
+	lhs = n.parts[0]
+	mapType = arm64ExprType(lhs.parts[0], s)
+	keyType = arm64MapKeyFor(mapType, s)
+	valueType = arm64MapValueFor(mapType, s)
+	if !arm64MapStorageType(mapType, s) or (!arm64IntegerType(valueType) and !arm64ScalarFloatType(valueType) and valueType.kind != check.TK.Str)
+	{
+		s.error = "Darwin/arm64 direct backend supports compound indexed writes to supported scalar maps only at " + s.sourcePath + ":" + n.line.str()
+		ret new Arm64Code
+	}
+	ret arm64CapturedIndexCompoundCode(n, mapType, keyType, valueType, s, depth)
+}
+
+fn arm64ListStringCompoundCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
+{
+	// Capture the lvalue before the RHS, then read its current string value.
+	ret arm64CapturedIndexCompoundCode(n, arm64ExprType(n.parts[0].parts[0], s), new check.SType(check.TK.Int, 64, ""), new check.SType(check.TK.Str, 0, ""), s, depth)
+}
+
+fn arm64CapturedIndexCompoundCode(n:syntax.Node, receiverType:check.SType, keyType:check.SType, valueType:check.SType, s:Arm64State, depth:int64) Arm64Code
+{
+	lhs = n.parts[0]
+	slot = s.scratchBase + depth * s.scratchStride
+	code = arm64ExpressionCode(lhs.parts[0], s, depth + 1)
+	tracked = s.currentSignature != nil and s.currentSignature.ownership != "manual" and arm64CollectionReleasable(receiverType, s)
+	if tracked
+	{
+		arm64CodeAppend(code, arm64OwnCollectionCode(lhs.parts[0], receiverType, s, depth + 1))
+	}
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), slot * 8, s))
+	ownerOffsets = new([]int64)
+	ownerTypes = new([]check.SType)
+	if tracked
+	{
+		append(ownerOffsets, slot * 8)
+		append(ownerTypes, receiverType)
+	}
+	arm64CodeAppend(code, arm64RegisterContainerOwnersCode(ownerOffsets, ownerTypes, depth, s))
+	arm64CodeAppend(code, arm64CodeJoin([arm64StoreCallArgumentCode(lhs.parts[1], keyType, s, depth + 1, (slot + 1) * 8), arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), (slot + 1) * 8, s)]))
+	arm64CodeAppend(code, arm64OwnStringCode(lhs.parts[1], keyType, s, depth + 1))
+	arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), (slot + 1) * 8, s))
+	if arm64StringType(keyType)
+	{
+		append(ownerOffsets, (slot + 1) * 8)
+		append(ownerTypes, keyType)
+		arm64CodeAppend(code, arm64RegisterContainerOwnersCode(ownerOffsets, ownerTypes, depth, s))
+	}
+	rightType = arm64ExprType(n.parts[1], s)
+	rightRegister = arm64.GPR(0, 64)
+	if arm64ScalarFloatType(rightType)
+	{
+		rightRegister = arm64.SIMD(0, 64)
+	}
+	arm64CodeAppend(code, arm64ExpressionCode(n.parts[1], s, depth + 1))
+	// An expression spill preserves full-width integer intermediates.
+	arm64CodeAppend(code, arm64RawValueCode(8, true, rightRegister, arm64.SP(64), (slot + 2) * 8, s))
+	parentLocals = s.locals
+	parentTypes = s.localTypes
+	scope = arm64CopyLocalScope(s)
+	s.locals = scope.locals
+	s.localTypes = scope.types
+	receiver = new syntax.Node(syntax.N.Name)
+	receiver.text = ".map.compound.receiver." + arm64Label(s)
+	s.locals[receiver.text] = slot
+	s.localTypes[receiver.text] = receiverType
+	key = new syntax.Node(syntax.N.Name)
+	key.text = ".map.compound.key." + arm64Label(s)
+	s.locals[key.text] = slot + 1
+	s.localTypes[key.text] = keyType
+	right = new syntax.Node(syntax.N.Name)
+	right.text = ".index.compound.right." + arm64Label(s)
+	s.locals[right.text] = slot + 2
+	s.localTypes[right.text] = rightType
+	index = new syntax.Node(syntax.N.Index)
+	append(index.parts, receiver)
+	append(index.parts, key)
+	binary = new syntax.Node(syntax.N.Binary)
+	binary.text = n.text
+	binary.line = n.line
+	binary.source = n.source
+	append(binary.parts, index)
+	append(binary.parts, right)
+	write = new syntax.Node(syntax.N.Assign)
+	write.line = n.line
+	write.source = n.source
+	append(write.parts, index)
+	append(write.parts, binary)
+	if arm64MapType(receiverType)
+	{
+		arm64CodeAppend(code, arm64MapWriteCode(write, s, depth + 1))
+	}
+	else
+	{
+		arm64CodeAppend(code, arm64IndexedListStoreCode(write, valueType, s, depth + 1, true))
+	}
+	s.locals = parentLocals
+	s.localTypes = parentTypes
+	if len(s.error) > 0
+	{
+		ret new Arm64Code
+	}
+	if s.cancellationTemporaryStride > 0 and len(ownerOffsets) > 0
+	{
+		arm64CodeAppend(code, arm64ForgetCancellationTableCode((s.cancellationTemporaryBase + depth * s.cancellationTemporaryStride) * 8, s))
+	}
+	if arm64OwnedString(n.parts[1], s) and arm64StringType(rightType)
+	{
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), (slot + 2) * 8, s), arm64CallCode("_mehfn.strRelease")]))
+	}
+	if arm64StringType(keyType)
+	{
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), (slot + 1) * 8, s), arm64CallCode("_mehfn.strRelease")]))
+	}
+	if tracked
+	{
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), slot * 8, s), arm64ReleaseCollectionCode(receiverType, s)]))
+	}
+	ret code
+}

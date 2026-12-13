@@ -1,0 +1,147 @@
+@mod mehc
+@inc crypto
+@inc link/pelink
+@inc link/pelink/files
+@inc strings
+
+const windowsLibraryProofLimit:int64 = 262144
+const windowsLibraryLookupLimit:int64 = 512
+
+fn windowsLibraryProofName(name:string) bool
+{
+	if len(name) > 1024 or !pelink.ValidDefaultLibraryReference(name) or strings.Contains(name, ":")
+	{
+		ret false
+	}
+	slash = strings.Replace(name, "\\", "/")
+	if slash[0] == 47
+	{
+		ret false
+	}
+	for part = strings.Split(slash, "/")
+	{
+		if part == ".."
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn windowsLibraryFingerprint(input:pelink.Input) string
+{
+	if input == nil
+	{
+		ret "-"
+	}
+	hash = new crypto.Sha256
+	cacheDigestField(hash, input.name)
+	cacheDigestBytes(hash, input.data)
+	ret cacheDigestFinish(hash)
+}
+
+fn windowsLibraryPathFingerprint(path:string) string
+{
+	if path == ""
+	{
+		ret "p-"
+	}
+	ret "p" + moduleDigest(strbytes(path))
+}
+
+// The proof records each lookup the linker actually made, including lookups
+// that found nothing. Replay uses today's search paths and the same resolver.
+class WindowsLibraryLookups
+{
+	paths:[]string
+	proof:string
+	count:int64
+	complete:bool
+
+	fn init(paths:[]string)
+	{
+		self.paths = paths
+		self.complete = true
+	}
+
+	fn resolve(name:string) pelink.Input, error
+	{
+		input, e = files.FindDefaultLibrary(name, self.paths)
+		if e == nil and self.complete
+		{
+			self.record(name, windowsLibraryFingerprint(input))
+		}
+		ret input, e
+	}
+
+	fn locate(name:string) string, error
+	{
+		path, e = files.LocateDefaultLibrary(name, self.paths)
+		if e == nil and self.complete
+		{
+			self.record(name, windowsLibraryPathFingerprint(path))
+		}
+		ret path, e
+	}
+
+	fn record(name:string, fingerprint:string)
+	{
+		if !windowsLibraryProofName(name) or self.count == windowsLibraryLookupLimit or len(name) + len(fingerprint) + 2 > windowsLibraryProofLimit - len(self.proof)
+		{
+			self.complete = false
+			ret
+		}
+		self.proof += name + "\n" + fingerprint + "\n"
+		self.count += 1
+	}
+
+	fn matches(proof:[]byte) bool
+	{
+		if len(proof) == 0
+		{
+			ret true
+		}
+		if len(proof) > windowsLibraryProofLimit
+		{
+			ret false
+		}
+		fields = strings.Split(str(proof), "\n")
+		count = len(fields) - 1
+		if count < 2 or count > windowsLibraryLookupLimit * 2 or (count & 1) != 0 or fields[count] != ""
+		{
+			ret false
+		}
+		for index = 0; index < count; index += 2
+		{
+			name = fields[index]
+			fingerprint = fields[index + 1]
+			if !windowsLibraryProofName(name)
+			{
+				ret false
+			}
+			if strings.HasPrefix(fingerprint, "p")
+			{
+				if fingerprint != "p-" and !cacheRecordHex(fingerprint[1:nil])
+				{
+					ret false
+				}
+				path, e = files.ReplayDefaultLibraryPath(name, self.paths)
+				if e != nil or windowsLibraryPathFingerprint(path) != fingerprint
+				{
+					ret false
+				}
+				continue
+			}
+			if fingerprint != "-" and !cacheRecordHex(fingerprint)
+			{
+				ret false
+			}
+			input, e = files.ReplayDefaultLibrary(name, self.paths)
+			if e != nil or windowsLibraryFingerprint(input) != fingerprint
+			{
+				ret false
+			}
+		}
+		ret true
+	}
+}

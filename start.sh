@@ -119,12 +119,22 @@ while [ "$number" -le "$last" ]; do
 	if [ "$number" -gt 1 ]; then set -- --static-runtime --static-stdlib; fi
 	# Explicit embedded linkage and output keep products inside bootstrap/.
 	backend=
+	runtime_env=
+	procs_env=
 	if [ "$number" -eq 3 ]; then
 		backend=llvm
 		set -- "$@" --profile-symbols --opt=none
 		if [ "$(uname -s)" = Darwin ]; then set -- "$@" --macos-version 15.0; fi
+	elif [ "$number" -eq 5 ]; then
+		set -- "$@" --runtime=full
+	elif [ "$number" -eq 7 ]; then
+		runtime_env="$ROOT/v6-stdlib/runtime"
+		set -- "$@" --runtime-dir "$ROOT/v6-stdlib/runtime"
+	elif [ "$number" -eq 8 ]; then
+		procs_env=1
 	fi
-	if ! MEH_BACKEND="$backend" "$ROOT/mehc" build "$ROOT/v$number" --stdlib "$ROOT/v$number-stdlib" \
+	if ! MEH_BACKEND="$backend" MEH_RUNTIME="$runtime_env" MEHPROCS="$procs_env" \
+		"$ROOT/mehc" build "$ROOT/v$number" --stdlib "$ROOT/v$number-stdlib" \
 		"$@" -o "$output" --force; then
 		echo "error: bootstrap generation v$number failed; previous compiler retained" >&2
 		exit 1

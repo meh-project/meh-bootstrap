@@ -1,0 +1,100 @@
+@mod scriptnet
+@inc net
+@inc script/core
+@inc syntax
+@inc tls
+
+class NetShared
+{
+	network:map[int64]net.Conn
+	secureNetwork:map[int64]tls.SecureConn
+	nextNetwork:int64
+
+	fn init()
+	{
+		self.network = new(map[int64]net.Conn)
+		self.secureNetwork = new(map[int64]tls.SecureConn)
+		self.nextNetwork = 1
+	}
+}
+
+class NetState
+{
+	e:scriptcore.Engine
+	shared:NetShared
+}
+
+fn netSharedFor(e:scriptcore.Engine) NetShared
+{
+	r = e.root()
+	r.lockHost()
+	defer r.unlockHost()
+	s, ok = r.extensions["net":NetShared]
+	if ok and s != nil
+	{
+		ret s
+	}
+	s = new NetShared
+	r.extensions["net"] = s
+	ret s
+}
+
+fn netStateFor(e:scriptcore.Engine) NetState
+{
+	view = new NetState
+	view.e = e
+	view.shared = netSharedFor(e)
+	ret view
+}
+
+fn netModuleHost(e:scriptcore.Engine, member:string, args:[]scriptcore.Value, site:syntax.Node) scriptcore.Value
+{
+	ret netStateFor(e).netHost(member, args, site)
+}
+
+fn httpModuleHost(e:scriptcore.Engine, member:string, args:[]scriptcore.Value, site:syntax.Node) scriptcore.Value
+{
+	ret netStateFor(e).httpHost(member, args, site)
+}
+
+fn tlsModuleHost(e:scriptcore.Engine, member:string, args:[]scriptcore.Value, site:syntax.Node) scriptcore.Value
+{
+	ret netStateFor(e).tlsHost(member, args, site)
+}
+
+fn netKindCall(e:scriptcore.Engine, n:syntax.Node, value:scriptcore.Value, args:[]scriptcore.Value) scriptcore.Value
+{
+	ret netStateFor(e).networkCall(n, value, args)
+}
+
+fn netCloseAll(e:scriptcore.Engine) bool
+{
+	r = e.root()
+	r.lockHost()
+	s, ok = r.extensions["net":NetShared]
+	r.unlockHost()
+	if !ok or s == nil
+	{
+		ret true
+	}
+	view = new NetState
+	view.e = e
+	view.shared = s
+	view.closeNetworkFiles()
+	ret true
+}
+
+@init
+fn initScriptNet()
+{
+	scriptcore.RegisterDefaultModule("net", netModuleHost)
+	scriptcore.RegisterDefaultModule("http", httpModuleHost)
+	scriptcore.RegisterDefaultModule("tls", tlsModuleHost)
+	scriptcore.RegisterDefaultKindMethod("netconn", netKindCall)
+	scriptcore.RegisterDefaultKindMethod("tlsconn", netKindCall)
+	scriptcore.RegisterDefaultCloser(netCloseAll)
+	for mod = ["os", "url", "socket", "resolver", "crypto", "x509", "checksum", "gzip", "deflate", "utf8", "utf8wire"]
+	{
+		scriptcore.RegisterDefaultFacadeModule(mod)
+	}
+}

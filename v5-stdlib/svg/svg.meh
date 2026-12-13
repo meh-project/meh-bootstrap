@@ -1,0 +1,278 @@
+@mod svg
+@inc image
+@inc io
+@inc strings
+@inc xml
+
+const svgErrorInput:string = "svg: malformed or unsupported document"
+const svgErrorUnsafe:string = "svg: active or external SVG content is not supported"
+const svgErrorLimit:string = "svg: allocation limit exceeded"
+
+// Decode rasterises a safe static SVG using image.DefaultLimit.
+fn Decode(data:[]byte) image.Image, error
+{
+	out, e = DecodeLimit(data, image.DefaultLimit)
+	ret out, e
+}
+
+// DecodeLimit rasterises SVG while bounding the RGBA8 result. The XML input
+// is also bounded by the same limit.
+fn DecodeLimit(data:[]byte, limit:int64) image.Image, error
+{
+	if limit < 0
+	{
+		ret nil, error(svgErrorLimit)
+	}
+	tokens, e = xml.Parse(data)
+	if e != nil
+	{
+		ret nil, e
+	}
+	if len(data) > limit and limit < len(data)
+	{
+		ret nil, error(svgErrorLimit)
+	}
+	width, height, viewX, viewY, viewWidth, viewHeight, e = svgDimensions(tokens)
+	if e != nil
+	{
+		ret nil, e
+	}
+	imageBytes, ok = svgCheckedBytes(width, height)
+	if !ok or imageBytes > limit
+	{
+		ret nil, error(svgErrorLimit)
+	}
+	out, e = image.NewLimit(width, height, limit)
+	if e != nil
+	{
+		ret nil, e
+	}
+	e = svgRaster(tokens, out, viewX, viewY, viewWidth, viewHeight)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret out, nil
+}
+
+// DecodeReader buffers a reader under io's normal input limit.
+fn DecodeReader(reader:io.Reader) image.Image, error
+{
+	data, e = io.ReadAllBytes(reader)
+	if e != nil
+	{
+		ret nil, e
+	}
+	out, e = Decode(data)
+	ret out, e
+}
+
+// DecodeReaderLimit bounds both XML input and the decoded image.
+fn DecodeReaderLimit(reader:io.Reader, limit:int64) image.Image, error
+{
+	if limit < 0
+	{
+		ret nil, error(svgErrorLimit)
+	}
+	data, e = io.ReadAmountBytes(reader, limit)
+	if e != nil
+	{
+		ret nil, e
+	}
+	out, e = DecodeLimit(data, limit)
+	ret out, e
+}
+
+// DecodeConfig returns SVG dimensions without rasterising it.
+fn DecodeConfig(data:[]byte) image.Config, error
+{
+	tokens, e = xml.Parse(data)
+	if e != nil
+	{
+		ret new image.Config, e
+	}
+	width, height, _, _, _, _, e = svgDimensions(tokens)
+	if e != nil
+	{
+		ret new image.Config, e
+	}
+	out = new image.Config
+	out.width = width
+	out.height = height
+	ret out, nil
+}
+
+// DecodeConfigReader probes a bounded reader.
+fn DecodeConfigReader(reader:io.Reader, limit:int64) image.Config, error
+{
+	data, e = io.ReadAmountBytes(reader, limit)
+	if e != nil
+	{
+		ret new image.Config, e
+	}
+	out, e = DecodeConfig(data)
+	ret out, e
+}
+
+fn svgDimensions(tokens:[]xml.Token) int64, int64, float64, float64, float64, float64, error
+{
+	rootIndex:int64 = -1
+	for i = 0; i < len(tokens); i += 1
+	{
+		if int(tokens[i].kind) == int(xml.TokenKind.StartElement)
+		{
+			rootIndex = i
+			break
+		}
+	}
+	if rootIndex < 0 or tokens[rootIndex].name.local != "svg"
+	{
+		ret 0, 0, 0.0, 0.0, 0.0, 0.0, error(svgErrorInput)
+	}
+	root = tokens[rootIndex]
+	if svgUnsafeAttributes(root)
+	{
+		ret 0, 0, 0.0, 0.0, 0.0, 0.0, error(svgErrorUnsafe)
+	}
+	widthText, widthOK = svgAttribute(root, "width")
+	heightText, heightOK = svgAttribute(root, "height")
+	viewText, viewOK = svgAttribute(root, "viewBox")
+	viewX:float64 = 0.0
+	viewY:float64 = 0.0
+	viewWidth:float64 = 0.0
+	viewHeight:float64 = 0.0
+	if viewOK
+	{
+		viewX, viewY, viewWidth, viewHeight, viewOK = svgFourNumbers(viewText)
+	}
+	if !widthOK and viewOK
+	{
+		widthText = format("{}", viewWidth)
+		widthOK = true
+	}
+	if !heightOK and viewOK
+	{
+		heightText = format("{}", viewHeight)
+		heightOK = true
+	}
+	if !widthOK or !heightOK
+	{
+		ret 0, 0, 0.0, 0.0, 0.0, 0.0, error(svgErrorInput)
+	}
+	widthValue, ok = svgLength(widthText)
+	heightValue, ok2 = svgLength(heightText)
+	if !ok or !ok2 or widthValue <= 0 or heightValue <= 0 or widthValue > 32768 or heightValue > 32768
+	{
+		ret 0, 0, 0.0, 0.0, 0.0, 0.0, error(svgErrorInput)
+	}
+	if !viewOK
+	{
+		viewX = 0
+		viewY = 0
+		viewWidth = widthValue
+		viewHeight = heightValue
+	}
+	if viewWidth <= 0 or viewHeight <= 0
+	{
+		ret 0, 0, 0.0, 0.0, 0.0, 0.0, error(svgErrorInput)
+	}
+	ret int(widthValue), int(heightValue), viewX, viewY, viewWidth, viewHeight, nil
+}
+
+fn svgAttribute(token:xml.Token, key:string) string, bool
+{
+	for a = token.attributes
+	{
+		if a.name.local == key
+		{
+			ret a.value, true
+		}
+	}
+	ret "", false
+}
+fn svgUnsafeAttributes(token:xml.Token) bool
+{
+	for a = token.attributes
+	{
+		if strings.HasPrefix(a.name.local, "on") or a.name.local == "href" or a.name.local == "filter" or strings.Contains(a.value, "http:") or strings.Contains(a.value, "https:") or strings.Contains(a.value, "data:")
+		{
+			ret true
+		}
+	}
+	ret false
+}
+fn svgAttrNumber(token:xml.Token, key:string, fallback:float64) float64, bool
+{
+	text, ok = svgAttribute(token, key)
+	if !ok
+	{
+		ret fallback, true
+	}
+	value, valid = svgLength(text)
+	ret value, valid
+}
+fn svgLength(text:string) float64, bool
+{
+	bs = strbytes(strings.Trim(text))
+	if len(bs) == 0
+	{
+		ret 0.0, false
+	}
+	percent:bool = false
+	end = len(bs)
+	if bs[end - 1] == 37
+	{
+		percent = true
+		end = end - 1
+	}
+	if end >= 2 and ((bs[end - 2] == 112 and bs[end - 1] == 120) or (bs[end - 2] == 112 and bs[end - 1] == 116) or (bs[end - 2] == 105 and bs[end - 1] == 110))
+	{
+		end = end - 2
+	}
+	if end <= 0
+	{
+		ret 0.0, false
+	}
+	value = float(svgText(bs, 0, end))
+	if percent
+	{
+		value = value / 100
+	}
+	ret value, true
+}
+fn svgFourNumbers(text:string) float64, float64, float64, float64, bool
+{
+	fields = strings.Fields(text)
+	if len(fields) != 4
+	{
+		ret 0.0, 0.0, 0.0, 0.0, false
+	}
+	a = float(fields[0])
+	b = float(fields[1])
+	c = float(fields[2])
+	d = float(fields[3])
+	ret a, b, c, d, true
+}
+fn svgCheckedBytes(w:int64, h:int64) int64, bool
+{
+	if w <= 0 or h <= 0 or w > 9223372036854775807 / h
+	{
+		ret 0, false
+	}
+	v = w * h
+	if v > 9223372036854775807 / 4
+	{
+		ret 0, false
+	}
+	ret v * 4, true
+}
+// svgText returns the string covering the half-open byte range [start, end),
+// matching the end-exclusive convention used by the XML tokenizer.
+fn svgText(bs:[]byte, start:int64, end:int64) string
+{
+	if end <= start
+	{
+		ret ""
+	}
+	ret str(bs, start, end - start)
+}

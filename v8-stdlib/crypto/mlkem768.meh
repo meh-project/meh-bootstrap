@@ -1,0 +1,96 @@
+@mod crypto
+
+// ML-KEM-768, FIPS 203. Shares the parameterised core in mlkem.meh.
+
+// MLKEM768PublicKey is an encoded ML-KEM-768 encapsulation key.
+class MLKEM768PublicKey
+{
+	encoded:[]byte
+
+	fn init(encoded:[]byte)
+	{
+		self.encoded = encoded
+	}
+}
+
+// MLKEM768PrivateKey is an encoded ML-KEM-768 decapsulation key.
+class MLKEM768PrivateKey
+{
+	encoded:[]byte
+	publicKey:MLKEM768PublicKey
+
+	fn init(encoded:[]byte, publicKey:MLKEM768PublicKey)
+	{
+		self.encoded = encoded
+		self.publicKey = publicKey
+	}
+}
+
+// MLKEM768KeyPair contains an ML-KEM-768 public and private key.
+class MLKEM768KeyPair
+{
+	publicKey:MLKEM768PublicKey
+	privateKey:MLKEM768PrivateKey
+
+	fn init(publicKey:MLKEM768PublicKey, privateKey:MLKEM768PrivateKey)
+	{
+		self.publicKey = publicKey
+		self.privateKey = privateKey
+	}
+}
+
+// MLKEM768PublicKeyFromBytes parses an encoded ML-KEM-768 public key.
+fn MLKEM768PublicKeyFromBytes(data:[]byte) MLKEM768PublicKey, error
+{
+	owned, e = kemDecodePublicBytes(kemParams768(), data)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret new MLKEM768PublicKey(owned), nil
+}
+
+// MLKEM768PrivateKeyFromBytes parses an encoded ML-KEM-768 private key.
+fn MLKEM768PrivateKeyFromBytes(data:[]byte) MLKEM768PrivateKey, error
+{
+	owned, pubBytes, e = kemDecodePrivateBytes(kemParams768(), data)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret new MLKEM768PrivateKey(owned, new MLKEM768PublicKey(pubBytes)), nil
+}
+
+// MLKEM768KeyGen derives an ML-KEM-768 key pair from a 64-byte seed.
+fn MLKEM768KeyGen(seed:[]byte) MLKEM768KeyPair, error
+{
+	pubBytes, privBytes, e = kemKeygenBytes(kemParams768(), seed)
+	if e != nil
+	{
+		ret nil, e
+	}
+	publicKey = new MLKEM768PublicKey(pubBytes)
+	ret new MLKEM768KeyPair(publicKey, new MLKEM768PrivateKey(privBytes, publicKey)), nil
+}
+
+// MLKEM768Encapsulate encapsulates a 32-byte message seed to the public key.
+fn MLKEM768Encapsulate(publicKey:MLKEM768PublicKey, coins:[]byte) []byte, []byte, error
+{
+	if publicKey == nil
+	{
+		ret bytes(0), bytes(0), error("crypto: invalid ML-KEM-768 public key")
+	}
+	ciphertext, shared, e = kemEncapsulateBytes(kemParams768(), publicKey.encoded, coins)
+	ret ciphertext, shared, e
+}
+
+// MLKEM768Decapsulate decapsulates a ciphertext and returns its shared key.
+fn MLKEM768Decapsulate(privateKey:MLKEM768PrivateKey, ciphertext:[]byte) []byte, error
+{
+	if privateKey == nil or privateKey.publicKey == nil
+	{
+		ret bytes(0), error("crypto: invalid ML-KEM-768 private key")
+	}
+	shared, e = kemDecapsulateBytes(kemParams768(), privateKey.encoded, privateKey.publicKey.encoded, ciphertext)
+	ret shared, e
+}

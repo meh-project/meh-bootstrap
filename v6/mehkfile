@@ -1,0 +1,13 @@
+@inc mehk
+
+// Build the compiler with an installed native mehc.
+fn targets()
+{
+	p = mehk.Project("github.com/Urethramancer/meh")
+	b = p.Binary("mehc")
+	b.Source(".")
+	// Release and self-host builds use the same optimisation policy.
+	b.Optimisation("release", "balanced")
+	p.Package("tgz")
+	mehk.AddProject(p)
+}

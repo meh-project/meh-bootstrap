@@ -1,0 +1,136 @@
+@mod runtime
+
+const hashTableInitialCapacity:int64 = 16
+const hashTableTombstone:uint64 = 0xffffffffffffffff
+const mapCapacityOffset:int64 = 40
+const setCapacityOffset:int64 = 32
+
+fn hashTableKeyHash(key:uint64, keySize:int64, keyKind:int64) uint64
+{
+	if keyKind == 1
+	{
+		text = rawLoadPtr(key, 0)
+		ret hashBytes(rawLoadPtr(text, 8), rawLoad64(text, 24))
+	}
+	if keyKind == 2 and (uint64(rawLoad64(key, 0)) << 1) == 0
+	{
+		ret 0
+	}
+	ret hashBytes(key, keySize)
+}
+
+// Reserve the empty and deleted slot markers even when the hash hits them.
+fn hashTableSlotHash(hash:uint64) uint64
+{
+	slot = hash + uint64(1)
+	if slot == 0 or slot == hashTableTombstone
+	{
+		ret 1
+	}
+	ret slot
+}
+
+fn hashTableKeysEqual(left:uint64, right:uint64, keySize:int64, keyKind:int64) bool
+{
+	if keyKind == 2
+	{
+		// Both Meh float widths occupy double-format collection slots.
+		// IEEE equality equates the two zeros and never equates a NaN.
+		a = uint64(rawLoad64(left, 0))
+		b = uint64(rawLoad64(right, 0))
+		magnitude = a << 1
+		if magnitude == 0
+		{
+			ret (b << 1) == 0
+		}
+		ret a == b and magnitude <= uint64(0xffe0000000000000)
+	}
+	if keyKind == 1
+	{
+		leftText = rawLoadPtr(left, 0)
+		rightText = rawLoadPtr(right, 0)
+		keySize = rawLoad64(leftText, 24)
+		if keySize != rawLoad64(rightText, 24)
+		{
+			ret false
+		}
+		left = rawLoadPtr(leftText, 8)
+		right = rawLoadPtr(rightText, 8)
+	}
+	for i = 0; i < keySize; i += 1
+	{
+		if rawLoad8(left, i) != rawLoad8(right, i)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// A hit returns the bitwise complement of its index. A miss returns the
+// first reusable index. A table below its growth threshold can still have
+// tombstones in every unused slot, so bound the probe even for insertion.
+fn hashTableProbe(table:uint64, key:uint64, hash:uint64, capacityOffset:int64) int64
+{
+	// Both layouts put key size at byte 8 and use the same offsets from
+	// capacity for the key kind and the two storage pointers.
+	keySize = rawLoad64(table, 8)
+	keyKind = rawLoad32(table, capacityOffset - 16)
+	capacity = rawLoad64(table, capacityOffset)
+	hashes = rawLoadPtr(table, capacityOffset + 8)
+	keys = rawLoadPtr(table, capacityOffset + 16)
+	mask = capacity - 1
+	index = int64(hash & uint64(mask))
+	empty = -1
+	for probes = 0; probes < capacity; probes += 1
+	{
+		h = uint64(rawLoad64(hashes, index * 8))
+		if h == 0
+		{
+			break
+		}
+		if h == hashTableTombstone
+		{
+			if empty < 0
+			{
+				empty = index
+			}
+		}
+		else if h == hash and hashTableKeysEqual(keys + uint64(index * keySize), key, keySize, keyKind)
+		{
+			ret -1 - index
+		}
+		index = (index + 1) & mask
+	}
+	if empty >= 0
+	{
+		ret empty
+	}
+	ret index
+}
+
+// Hash arrays are explicitly cleared because rawAlloc does not zero storage.
+fn hashTableAllocateSlots(capacity:int64) uint64
+{
+	hashes = rawAlloc(uint64(capacity) * 8)
+	for index = 0; index < capacity; index += 1
+	{
+		rawStore64(hashes, index * 8, 0)
+	}
+	ret hashes
+}
+
+// The newly allocated table has empty slots and no duplicate keys. Return
+// the new index so a map can move its value alongside the key.
+fn hashTableRehashKey(hashes:uint64, capacity:int64, hash:uint64, keys:uint64, key:uint64, keySize:int64) int64
+{
+	mask = capacity - 1
+	index = int64(hash & uint64(mask))
+	for rawLoad64(hashes, index * 8) != 0
+	{
+		index = (index + 1) & mask
+	}
+	rawStore64(hashes, index * 8, hash)
+	mapWriteCell(keys + uint64(index * keySize), key, keySize)
+	ret index
+}

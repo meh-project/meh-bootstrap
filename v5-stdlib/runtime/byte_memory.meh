@@ -1,0 +1,24 @@
+@mod runtime
+
+// bytesZeroRaw clears exactly count bytes without requiring a hosted runtime.
+// Non-positive counts do not access destination.
+fn bytesZeroRaw(destination:uint64, count:int64)
+{
+	if count == 8 and (destination & 7) == 0 { rawStore64(destination, 0, 0); ret }
+	i:int64 = 0
+	for i < count and ((destination + uint(i)) & 7) != 0
+	{
+		rawStore8(destination, i, 0)
+		i += 1
+	}
+	for count - i >= 8
+	{
+		rawStore64(destination, i, 0)
+		i += 8
+	}
+	for i < count
+	{
+		rawStore8(destination, i, 0)
+		i += 1
+	}
+}

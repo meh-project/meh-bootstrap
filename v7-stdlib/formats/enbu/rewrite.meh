@@ -1,0 +1,251 @@
+@mod enbu
+@inc formats/iff
+
+const maxRewriteSize:int64 = 0x7fffffffffffffff
+
+fn writableMetadata(bundle:Bundle, name:string) error
+{
+	if bundle.Control("MANF") == nil and (bundle.Control("SIGN") != nil or bundle.Control("SEAL") != nil)
+	{
+		ret bundleError("missing manifest for authentication")
+	}
+	for role = ["MANF", "HASH"]
+	{
+		if bundle.Control(role) == nil
+		{
+			continue
+		}
+		_, records, e = manifestFor(bundle, role)
+		if e != nil
+		{
+			ret e
+		}
+		found = false
+		for record = records
+		{
+			if record.Name != name
+			{
+				continue
+			}
+			if !hasFlag(record, MutableMetadata)
+			{
+				ret bundleError("metadata is bound to an existing digest")
+			}
+			found = true
+			break
+		}
+		if role == "MANF" and !found and bundle.Control("SEAL") != nil
+		{
+			ret bundleError("seal does not authorise this metadata")
+		}
+	}
+	ret nil
+}
+
+// RewriteMetadata writes a fresh bundle with changed named META, preserving
+// other contents, signatures, and the order of retained root chunks and
+// properties. Encoded byte limits are checked before writing. Use a separate destination.
+fn RewriteMetadata(bundle:Bundle, sink:iff.Sink, name:string, data:[]byte, limits:iff.Limits) int64, error
+{
+	if bundle == nil or name == "" or !nameValid(name)
+	{
+		ret 0, bundleError("invalid metadata name")
+	}
+	current = bundle.Find(name)
+	if current != nil and current.Role != "META"
+	{
+		ret 0, bundleError("name belongs to another role")
+	}
+	e:error = writableMetadata(bundle, name)
+	if e != nil
+	{
+		ret 0, e
+	}
+	ret rewriteNamedEntry(bundle, sink, current, "META", name, data, limits)
+}
+
+fn rewriteNamedEntry(bundle:Bundle, sink:iff.Sink, current:Entry, role:string, name:string, data:[]byte, limits:iff.Limits) int64, error
+{
+	format = bundle.Document.Format
+	id, e = roleID(format, role)
+	if e != nil
+	{
+		ret 0, e
+	}
+	prefixSize = 2 + len(name)
+	if len(data) > maxRewriteSize - prefixSize
+	{
+		ret 0, bundleError("replacement size overflows")
+	}
+	payloadSize = prefixSize + len(data)
+	extent, e = iff.DataChunkSize(format, id, payloadSize)
+	if e != nil
+	{
+		ret 0, e
+	}
+	if limits != nil and (payloadSize > limits.MaxChunk or extent > limits.MaxInput)
+	{
+		ret 0, bundleError("replacement exceeds IFF size limit")
+	}
+	edit = new bundleRewrite
+	edit.extraID = id
+	edit.extraName = name
+	edit.extraData = new([]byte)
+	putString(edit.extraData, name)
+	appendData(edit.extraData, data)
+	if current != nil
+	{
+		edit.replace[current.Chunk.Offset] = new chunkReplacement(id, edit.extraData)
+		edit.extraID = nil
+	}
+	ret rewriteBundle(bundle, sink, edit, limits)
+}
+
+class chunkReplacement
+{
+	id:[]byte
+	data:[]byte
+
+	fn init(id:[]byte, data:[]byte)
+	{
+		self.id = id
+		self.data = data
+	}
+}
+
+class bundleRewrite
+{
+	omit:map[int64]bool
+	replace:map[int64]chunkReplacement
+	frontIndex:bool
+	extraID:[]byte
+	extraName:string
+	extraData:[]byte
+
+	fn init()
+	{
+		self.omit = new(map[int64]bool)
+		self.replace = new(map[int64]chunkReplacement)
+	}
+}
+
+fn recordIndexPosition(index:[]byte, name:string, offset:int64) error
+{
+	if len(index) > MaxControlBytes - 10 - len(name)
+	{
+		ret bundleError("index exceeds size limit")
+	}
+	putString(index, name)
+	putUnsigned(index, uint64(offset), 8)
+	ret nil
+}
+
+fn checkRewriteExtent(bundle:Bundle, extent:int64, limits:iff.Limits) error
+{
+	maxInput = maxRewriteSize
+	maxPayload = maxRewriteSize
+	if limits != nil
+	{
+		maxInput = limits.MaxInput
+		maxPayload = limits.MaxChunk
+	}
+	signatureSize:int64 = 8
+	if bundle.Document.Format == iff.Format.IFF85
+	{
+		signatureSize = 0
+		if maxPayload > 2147483647
+		{
+			maxPayload = 2147483647
+		}
+	}
+	header = bundle.Root.Payload - bundle.Root.Offset
+	if extent - header > maxPayload or maxInput < signatureSize or extent > maxInput - signatureSize
+	{
+		ret bundleError("rewritten bundle exceeds IFF size limit")
+	}
+	ret nil
+}
+
+fn rewriteBundle(bundle:Bundle, sink:iff.Sink, edit:bundleRewrite, limits:iff.Limits) int64, error
+{
+	format = bundle.Document.Format
+	indexChunk = bundle.Control("INDX")
+	indexID:[]byte
+	if indexChunk != nil or edit.frontIndex
+	{
+		indexID, e = roleID(format, "INDX")
+		if e != nil
+		{
+			ret 0, e
+		}
+	}
+	index, e = planRewrite(bundle, indexChunk, indexID, edit, limits)
+	if e != nil
+	{
+		ret 0, e
+	}
+	writer, e = iff.NewWriter(format, sink, limits)
+	if e != nil
+	{
+		ret 0, e
+	}
+	e = writer.Begin(iff.Kind.Form, bundle.Root.Type)
+	if e != nil
+	{
+		ret 0, e
+	}
+	if edit.frontIndex
+	{
+		e = writer.Write(indexID, index)
+		if e != nil
+		{
+			ret 0, e
+		}
+	}
+	for chunk = bundle.Root.Children
+	{
+		if chunk == indexChunk
+		{
+			if !edit.frontIndex
+			{
+				e = writer.Write(indexID, index)
+				if e != nil
+				{
+					ret 0, e
+				}
+			}
+			continue
+		}
+		if edit.omit[chunk.Offset]
+		{
+			continue
+		}
+		replacement = edit.replace[chunk.Offset]
+		if replacement != nil
+		{
+			e = writer.Write(replacement.id, replacement.data)
+		}
+		else
+		{
+			e = writer.CopyChunk(bundle.Document, chunk)
+		}
+		if e != nil
+		{
+			ret 0, e
+		}
+	}
+	if len(edit.extraID) != 0
+	{
+		e = writer.Write(edit.extraID, edit.extraData)
+		if e != nil
+		{
+			ret 0, e
+		}
+	}
+	e = writer.End()
+	if e != nil
+	{
+		ret 0, e
+	}
+	ret writer.Finish()
+}

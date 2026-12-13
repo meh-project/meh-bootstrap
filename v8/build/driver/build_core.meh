@@ -1,0 +1,978 @@
+@inc os
+@mod mehc
+@inc check
+@inc strings
+@inc link/macholink
+@inc syntax
+
+fn cmdBuildFiles(files:[]string, o:BuildOptions) int64
+{
+	// Resolve project defaults in cmdBuild before validating its tools.
+	if len(files) == 0
+	{
+		ret cmdBuild(".", o)
+	}
+	if len(files) == 1
+	{
+		ret cmdBuild(files[0], o)
+	}
+	for file = files
+	{
+		prepareSourceVersions(file, o)
+	}
+	o = prepareBuildTarget(o)
+	o = promptInstallMissingToolchain(o)
+	if len(o.toolchainError) > 0
+	{
+		diagnosticMessage(o.toolchainError)
+		ret 1
+	}
+	if !nativeLinkDefaultCandidate(o)
+	{
+		validateBuildTools(o)
+	}
+	primary = files[0]
+	profileStart = check.TracePhaseBegin(primary, "source-load")
+	selected = new([]string)
+	for file = files
+	{
+		file = trimTrailingSlash(file)
+		if os.Isdir(file)
+		{
+			diagnosticMessage("error: multiple-source builds accept files, not directory '" + file + "'")
+			check.TracePhaseEnd(primary, "source-load", profileStart, false)
+			ret 1
+		}
+		append(selected, file)
+	}
+	sourceInputs = new check.SourceInputs
+	useNativeParseCache(sourceInputs, o)
+	items, errors = capturedSourceFileItems(selected, sourceInputs)
+	if len(errors) > 0
+	{
+		for message = errors
+		{
+			diagnosticMessage(message)
+		}
+		check.TracePhaseEnd(primary, "source-load", profileStart, false)
+		ret 1
+	}
+	check.TracePhaseEnd(primary, "source-load", profileStart, true)
+	ret buildCapturedItems(items, primary, "", o, selected, sourceInputs)
+}
+
+fn suffixedBuildOutput(path:string, suffix:string) string
+{
+	if len(suffix) == 0
+	{
+		ret path
+	}
+	extension = os.Ext(path)
+	base = path
+	if len(extension) > 0
+	{
+		base = strings.Substring(path, 0, len(path) - len(extension))
+	}
+	if strings.HasSuffix(base, "-" + suffix)
+	{
+		ret path
+	}
+	ret base + "-" + suffix + extension
+}
+
+// cmdBuildTargets expands a comma-separated target list into independent
+// builds. Each build retains the ordinary cache and optimisation pipeline but
+// receives a distinct output suffix so artefacts cannot overwrite each other.
+fn cmdBuildTargets(files:[]string, o:BuildOptions) int64
+{
+	if strings.IndexOf(o.target, ",") < 0
+	{
+		ret cmdBuildFiles(files, o)
+	}
+	targets = new([]string)
+	seen = new(map[string]bool)
+	for entry = strings.Split(o.target, ",")
+	{
+		entry = strings.Trim(entry)
+		if len(entry) == 0
+		{
+			diagnosticMessage("error: empty target in --target list")
+			ret 1
+		}
+		target, targetError = canonicalTriple(entry)
+		if len(targetError) > 0
+		{
+			diagnosticMessage("error: " + targetError)
+			ret 1
+		}
+		if seen[target]
+		{
+			diagnosticMessage("error: duplicate target '" + entry + "'")
+			ret 1
+		}
+		seen[target] = true
+		append(targets, target)
+	}
+	for target = targets
+	{
+		no = cloneBuildOptions(o)
+		no.target = target
+		no.outputSuffix = targetCacheLeaf(target)
+		if cmdBuildFiles(files, no) != 0
+		{
+			ret 1
+		}
+	}
+	ret 0
+}
+
+fn cmdBuild(file:string, o:BuildOptions) int64
+{
+	prepareSourceVersions(file, o)
+	// Mehkfiles resolve local declarations before target and tool validation.
+	file = trimTrailingSlash(file)
+	if os.Isdir(file) and os.Exists(file + "/mehkfile")
+	{
+		ret buildProjectDir(file, o)
+	}
+	o = prepareBuildTarget(o)
+	o = promptInstallMissingToolchain(o)
+	if os.Isdir(trimTrailingSlash(file))
+	{
+		o = checkoutBuildOptions(trimTrailingSlash(file), o)
+	}
+	if len(o.toolchainError) > 0
+	{
+		diagnosticMessage(o.toolchainError)
+		ret 1
+	}
+	if !nativeLinkDefaultCandidate(o)
+	{
+		validateBuildTools(o)
+	}
+	// Normalise directory arguments before testing them.  On macOS the
+	// directory predicate does not consistently accept a trailing slash, so
+	// `mehc build stdlib/` was mistaken for a source file.
+	file = trimTrailingSlash(file)
+	if os.Isdir(file)
+	{
+		ret buildProjectDir(file, o)
+	}
+	profileStart = check.TracePhaseBegin(file, "source-load")
+	sourceInputs = new check.SourceInputs
+	useNativeParseCache(sourceInputs, o)
+	content, rerr = sourceInputs.read(file)
+	if rerr != nil
+	{
+		diagnosticMessage("error: " + rerr.str())
+		check.TracePhaseEnd(file, "source-load", profileStart, false)
+		ret 1
+	}
+	items, ok = parseBuildSource(sourceInputs, content, file)
+	if !ok
+	{
+		check.TracePhaseEnd(file, "source-load", profileStart, false)
+		ret 1
+	}
+	for item = items
+	{
+		item.source = file
+	}
+	check.TracePhaseEnd(file, "source-load", profileStart, true)
+	sourceInputs.markRoot(file)
+	ret buildCapturedItems(items, file, "", o, nil, sourceInputs)
+}
+
+// buildItems analyses, emits and links a merged item list. primary is the
+// source path @inc resolves from; for a project build it is the directory.
+// project holds the source-directory view of the mehkfile target when primary
+// is a project directory.
+fn buildItems(items:[]syntax.Node, primary:string, specPath:string, o:BuildOptions) int64
+{
+	ret buildLoadedItems(items, primary, specPath, o, nil)
+}
+
+// buildLoadedItems keeps an explicit source group from loading siblings again.
+fn buildLoadedItems(items:[]syntax.Node, primary:string, specPath:string, o:BuildOptions, loaded:[]string) int64
+{
+	ret buildCapturedItems(items, primary, specPath, o, loaded, new check.SourceInputs)
+}
+
+fn buildCapturedItems(items:[]syntax.Node, primary:string, specPath:string, o:BuildOptions, loaded:[]string, sourceInputs:check.SourceInputs) int64
+{
+	previousUnit = check.RecordUnit(primary)
+	useNativeParseCache(sourceInputs, o)
+	defer check.RecordUnit(previousUnit)
+	o.cacheOutput = nil
+	o.pookaScript = nil
+	o.buildOutputPath = ""
+	o.trackOutputOwner = false
+	o.outputOwnerExpected = ""
+	o.outputAssembly = nil
+	o.cacheLogicalOutput = ""
+	o.linkInputs = nil
+	o.windowsProviderInputs = nil
+	o.linuxHostedRecipe = nil
+	o.nativeDefaultLink = false
+	o.darwinConfig = nil
+	o.darwinDriverPlan = nil
+	o.validatedLibraries = new([]check.DynLib)
+	o.darwinObjectInputs = new([]DarwinObjectInput)
+	o.darwinOsoPrefix = ""
+	o.darwinObjectSigner = ""
+	o.darwinSearchInputs = nil
+	o.temporaryLibraries = new([]string)
+	defer cleanupTemporaryLibraries(o)
+	o.arm64Producer = ""
+	o.closedLinuxCacheDir = ""
+	o.darwinImageOutput = false
+	o.darwinPreparedC = false
+	o = prepareBuildTarget(o)
+	o = promptInstallMissingToolchain(o)
+	if amd64WindowsTarget(selectedTarget(o))
+	{
+		o.windowsProviderInputs = new WindowsProviderInputs
+	}
+	previousTools = beginBuildToolInputs(o)
+	// AST-only inputs cannot publish an entry. Validate tools normally, but
+	// avoid acquiring identities which this invocation can never reuse.
+	if !sourceInputs.captured()
+	{
+		o.toolInputs.complete = false
+	}
+	defer restoreBuildToolInputs(previousTools)
+	autoLink = nativeLinkDefaultCandidate(o)
+	o.nativeDefaultLink = autoLink
+	if len(o.toolchainError) > 0
+	{
+		diagnosticMessage(o.toolchainError)
+		ret 1
+	}
+	if o.lockedModules
+	{
+		o.verifiedSources = new(map[string]string)
+		base = dirOf(primary)
+		if specPath != ""
+		{
+			base = specPath
+		}
+		dir = moduleRootFor(base)
+		if dir != ""
+		{
+			sources, err = verifiedModuleSources(dir, !o.offlineModules)
+			if err == ""
+			{
+				err = verifyModuleTargets(dir, sources, selectedTarget(o))
+			}
+			if err != ""
+			{
+				diagnosticMessage("error: " + err)
+				ret 1
+			}
+			o.verifiedSources = sources
+		}
+	}
+	if !autoLink
+	{
+		validateBuildTools(o)
+	}
+	stdlib = stdlibOrDiePath(o.stdlib)
+	seedInstallProviderInputs(o)
+	replayContext = ""
+	if sourceInputs.captured() and buildReplayEligible(o, specPath)
+	{
+		outPath = capturedBuildOutput(primary, nil, false, false, o)
+		replayContext = buildReplayContext(primary, outPath, stdlib, o)
+		if restoreBuildReplay(primary, stdlib, sourceInputs, replayContext, o)
+		{
+			ret 0
+		}
+		sourceInputs.discovery = new(map[string]string)
+		sourceInputs.discoveryEnabled = true
+	}
+	if items == nil and len(loaded) > 0
+	{
+		started = check.TracePhaseBegin(primary, "directory-parse")
+		parsed, errors = capturedSourceFileItems(loaded, sourceInputs)
+		check.TracePhaseEnd(primary, "directory-parse", started, len(errors) == 0)
+		if len(errors) > 0
+		{
+			for message = errors
+			{
+				diagnosticMessage(message)
+			}
+			ret 1
+		}
+		items = parsed
+	}
+	a, project = analyseCapturedBuild(items, primary, specPath, o, loaded, sourceInputs, stdlib)
+	if a == nil
+	{
+		ret 1
+	}
+	recordBuildSources(primary, sourceInputs)
+	check.RecordDecision("runtime", primary, a.runtimeSourcePath, o.runtimeMode)
+	buildValues = a.buildValues
+	providerInputs = ensureDarwinInputFiles(o)
+	if providerInputs != nil
+	{
+		inputError = captureDarwinLibraries(a.dynlibs, providerInputs)
+		if inputError != nil
+		{
+			diagnosticMessage("error: " + inputError.str())
+			ret 1
+		}
+	}
+	libraryItems = items
+	items = a.emissionItems(items)
+	links = collectLinks(items)
+	isProject = len(specPath) > 0
+	_, entrySig = a.entryFunction()
+	libraryMode = entrySig == nil and !hasTopLevelStatements(libraryItems)
+	if o.freestanding
+	{
+		libraryMode = false
+	}
+	triple = selectedTarget(o)
+	assembly:[]check.AssemblyDirective = nil
+	if autoLink
+	{
+		resolved, e = collectCapturedAssembly(items, primary, triple, stdlib, o.declaredNativeSources, sourceInputs)
+		if e != ""
+		{
+			diagnosticMessage("error: " + e)
+			ret 1
+		}
+		assembly = resolved
+		markNativeCompilers(o, assembly)
+		validateBuildTools(o)
+	}
+	if o.packRelativeRelocs and (!strings.HasSuffix(triple, "-linux-musl") or !usesInternalLinuxHosted(o) or amd64ObjectOnly(o) or (!o.sharedLibrary and (libraryMode or (!arm64ELFHosted(o) and !amd64HostedExecutable(o)))))
+	{
+		diagnosticMessage("error: --pack-relative-relocs requires a hosted Linux musl executable or shared library linked by mld")
+		ret 1
+	}
+	o.darwinImageOutput = (isDarwinArm64Backend(o) or (usesInternalDarwinLink(o) and !amd64ObjectOnly(o))) and !o.freestanding and !isDarwinArm64ObjectOnly(o) and (!libraryMode or o.sharedLibrary)
+	outPath = capturedBuildOutput(primary, project, isProject, libraryMode, o)
+	if sameBuildOutputPath(o.recordPath, outPath)
+	{
+		diagnosticMessage("error: --record conflicts with build output '" + outPath + "'")
+		ret 1
+	}
+	o.buildOutputPath = outPath
+	objectOnlyOutput = isDarwinArm64ObjectOnly(o) or (isAMD64NativeBackend(o) and amd64ObjectOnly(o))
+	o.trackOutputOwner = !o.freestanding and !objectOnlyOutput and !o.cacheOutputOwned and !generatedMehProvider(o)
+	if o.freestanding
+	{
+		for path = freestandingOutputPaths(outPath, o)
+		{
+			if sameBuildOutputPath(o.recordPath, path)
+			{
+				diagnosticMessage("error: --record conflicts with build output '" + path + "'")
+				ret 1
+			}
+			probe = new BuildOptions
+			probe.force = o.force
+			failure = prepareAuxiliaryOutput(path, probe)
+			if failure != ""
+			{
+				diagnosticMessage("error: " + failure)
+				ret 1
+			}
+		}
+	}
+	if o.trackOutputOwner and !o.force and !buildOutputMayBeReplaced(primary, outPath, o)
+	{
+		diagnosticMessage("'" + outPath + "' already exists (use --force to overwrite)")
+		ret 1
+	}
+	amd64RuntimeArchive = isAMD64NativeBackend(o) and libraryMode and !o.sharedLibrary and amd64RuntimeLibrary(o)
+	amd64UserArchive = isAMD64NativeBackend(o) and libraryMode and !o.sharedLibrary and amd64StaticUserLibrary(o)
+	amd64DarwinImage = isAMD64NativeBackend(o) and usesInternalDarwinLink(o) and o.darwinImageOutput
+	if isAMD64NativeBackend(o) and ((!amd64RuntimeArchive and !amd64UserArchive) or amd64WindowsTarget(triple))
+	{
+		if !libraryMode and amd64HostedExecutable(o)
+		{
+			if amd64HostedSharedStdlib(o)
+			{
+				status = amd64ResolveSharedStdlib(o, outPath)
+				if status != 0
+				{
+					ret status
+				}
+			}
+			if !o.staticRuntime
+			{
+				status = amd64ResolveSharedRuntime(o, outPath)
+				if status != 0
+				{
+					ret status
+				}
+			}
+			if !amd64DarwinImage
+			{
+				hit, cacheStatus, hostedCacheDir, hostedArtifact, hostedLayout = tryLinuxHostedExecutableCache(a, primary, outPath, triple, links, assembly, isProject, o)
+				if hit
+				{
+					ret cacheStatus
+				}
+				rc = buildAMD64NativeLeaf(a, libraryItems, primary, outPath, libraryMode, o, nil)
+				if rc == 0 and hostedCacheDir != ""
+				{
+					publishLinuxHostedExecutableCache(hostedCacheDir, hostedArtifact, hostedLayout, a, o, links, triple, replayContext)
+				}
+				ret rc
+			}
+		}
+		if !amd64DarwinImage
+		{
+			ret buildAMD64NativeLeaf(a, libraryItems, primary, outPath, libraryMode, o, nil)
+		}
+		if libraryMode and amd64SharedUserLibrary(o) and o.runtimeMode != "none"
+		{
+			status = amd64ResolveSharedRuntime(o, outPath)
+			if status != 0
+			{
+				ret status
+			}
+		}
+	}
+	if o.emitAsm and !amd64DarwinImage and !isDarwinArm64Target(triple) and !isARM64ELFBackend(o)
+	{
+		diagnosticMessage("error: --emit-asm requires a supported native backend")
+		ret 1
+	}
+	if !autoLink
+	{
+		resolved, aerr = collectCapturedAssembly(items, primary, triple, stdlib, o.declaredNativeSources, sourceInputs)
+		if aerr != ""
+		{
+			diagnosticMessage("error: " + aerr)
+			ret 1
+		}
+		assembly = resolved
+	}
+	if !runtimePolicySourceReady(a, o)
+	{
+		ret 1
+	}
+	assembly = runtimePolicyAssembly(assembly, o, a.runtimeSourcePath)
+	if amd64DarwinImage
+	{
+		if !libraryMode
+		{
+			selected = new([]check.AssemblyDirective)
+			for asset = assembly
+			{
+				if !check.RuntimePolicySource(asset.source, a.runtimeSourcePath)
+				{
+					append(selected, asset)
+				}
+			}
+			assembly = selected
+		}
+		else if !amd64RuntimeLibrary(o) and o.runtimeMode != "none"
+		{
+			assembly = withoutRuntimeAssembly(assembly)
+		}
+		o.amd64DarwinAssembly = assembly
+	}
+	else if darwinDefersRuntimeDiscovery(o) and !o.staticRuntime
+	{
+		assembly = withoutRuntimeAssembly(assembly)
+	}
+	compilerPath = ""
+	if a.moduleName == "mehc" and isCompilerProject(os.Dir(primary))
+	{
+		compilerPath = os.Dir(primary)
+	}
+	else if isCompilerProject(os.Dir(stdlib))
+	{
+		compilerPath = os.PathJoin(os.Dir(stdlib), "mehc")
+	}
+	captureError = captureOwnedAssembly(assembly, a.runtimeSourcePath, compilerPath, a.sourceInputs, internalHostedAssembler(o), isAppleTarget(triple), usesInternalDarwinLink(o) and !o.debugInfo)
+	if len(captureError) > 0
+	{
+		diagnosticMessage("error: " + captureError)
+		ret 1
+	}
+	if o.freestanding
+	{
+		if len(links) > 0
+		{
+			diagnosticMessage("error: @link is not available in freestanding mode")
+			ret 1
+		}
+		for asset = assembly
+		{
+			if asset.kind != "asm"
+			{
+				diagnosticMessage("error: native C and C++ sources are not available in freestanding mode")
+				ret 1
+			}
+		}
+	}
+	arm64Library = arm64ELFLibrary(o, libraryMode)
+	if isARM64ELFBackend(o) and !arm64Library
+	{
+		if o.freestanding
+		{
+			ret buildARM64Freestanding(a, items, o, triple, outPath, assembly)
+		}
+		if libraryMode
+		{
+			diagnosticMessage("error: native ARM64 ELF user libraries require a static archive built with --runtime none")
+			ret 1
+		}
+		if arm64ELFHosted(o)
+		{
+			o.arm64Producer = arm64NativeProducer
+			if len(o.externalRuntimePath) == 0 and !o.staticRuntime
+			{
+				if nativeMehTarget(triple)
+				{
+					runtime, stdlibLib = findInstalledMehLibraries(dirOf(outPath), o, !o.staticStdlib)
+					if len(runtime) == 0
+					{
+						ret 1
+					}
+					o.externalRuntimePath = runtime
+					o.externalStdlibPath = stdlibLib
+				}
+				else
+				{
+					runtime, runtimeStatus = buildExternalSharedRuntime(dirOf(outPath), o)
+					if runtimeStatus != 0
+					{
+						ret runtimeStatus
+					}
+					o.externalRuntimePath = runtime
+					if !o.staticStdlib
+					{
+						stdlibLib, stdlibStatus = buildExternalSharedStdlib(dirOf(outPath), o, runtime)
+						if stdlibStatus != 0
+						{
+							ret stdlibStatus
+						}
+						o.externalStdlibPath = stdlibLib
+					}
+				}
+			}
+			hit, cacheStatus, hostedCacheDir, hostedArtifact, hostedLayout = tryLinuxHostedExecutableCache(a, primary, outPath, triple, links, assembly, isProject, o)
+			if hit
+			{
+				ret cacheStatus
+			}
+			rc = buildARM64ELFProcess(a, items, o, triple, outPath, assembly, links)
+			if rc == 0 and hostedCacheDir != ""
+			{
+				publishLinuxHostedExecutableCache(hostedCacheDir, hostedArtifact, hostedLayout, a, o, links, triple, replayContext)
+			}
+			ret rc
+		}
+		if tryClosedLinuxImage(a, primary, outPath, links, assembly, isProject, o)
+		{
+			ret 0
+		}
+		ret buildARM64ELFProcess(a, items, o, triple, outPath, assembly, links)
+	}
+	if hasObjectiveCSource(assembly) and !isAppleHost()
+	{
+		diagnosticMessage("error: Objective-C and Objective-C++ sources require a macOS compiler host")
+		ret 1
+	}
+	o.nativeObjectiveC = hasObjectiveCSource(assembly)
+	markNativeCompilers(o, assembly)
+	cacheDir = buildCacheDir(primary, isProject, o)
+	artifact = stemName(outPath)
+	sources = capturedBuildSourcePaths(a, assembly)
+	foreignCacheable = !cacheForeignInputs(assembly, o.libraryNativeSources, sources, a.runtimeSourcePath)
+	flags = ""
+	objectOnly = isDarwinArm64ObjectOnly(o)
+
+	staticLibrary = libraryMode and !o.sharedLibrary
+	libraryName = ""
+	if libraryMode
+	{
+		libraryName = libraryNameFromOutput(outPath)
+		if len(o.libraryNameOverride) > 0
+		{
+			libraryName = o.libraryNameOverride
+		}
+		if !objectOnly and libraryHeaderConflicts(outPath)
+		{
+			diagnosticMessage("error: library output conflicts with generated header '" + libraryHeaderPath(outPath) + "'")
+			ret 1
+		}
+	}
+	// Native source builds use installed shared libraries. Cross builds
+	// generate target libraries; declarative builds supply plan-wide paths.
+	if !amd64DarwinImage and !isDarwinArm64Backend(o) and !o.freestanding and (!libraryMode or o.sharedLibrary) and o.sharedRuntime == "external" and len(o.externalRuntimePath) == 0 and !o.libraryWholeObject
+	{
+		if nativeMehTarget(triple)
+		{
+			runtime, stdlibLibrary = findInstalledMehLibraries(dirOf(outPath), o, !o.staticStdlib)
+			if len(runtime) == 0
+			{
+				ret 1
+			}
+			o.externalRuntimePath = runtime
+			o.externalStdlibPath = stdlibLibrary
+		}
+		else
+		{
+			runtime, runtimeRC = buildExternalSharedRuntime(dirOf(outPath), o)
+			if runtimeRC != 0
+			{
+				ret runtimeRC
+			}
+			o.externalRuntimePath = runtime
+			if !o.staticStdlib
+			{
+				stdlibLibrary, stdlibRC = buildExternalSharedStdlib(dirOf(outPath), o, runtime)
+				if stdlibRC != 0
+				{
+					ret stdlibRC
+				}
+				o.externalStdlibPath = stdlibLibrary
+			}
+		}
+	}
+	// Bind shared stdlib functions before ARM64 reachability and emission.
+	// A runtime-free in-process build can defer provider selection until
+	// native reachability finds an actual runtime dependency.
+	if isDarwinArm64Backend(o) and !darwinDefersRuntimeDiscovery(o) and !o.freestanding and (!libraryMode or o.sharedLibrary) and o.sharedRuntime == "external" and !o.staticStdlib and len(o.externalRuntimePath) == 0 and len(o.externalStdlibPath) == 0 and !o.libraryWholeObject and !objectOnly and nativeMehTarget(triple)
+	{
+		runtime, stdlibLibrary = findInstalledMehLibraries(dirOf(outPath), o, true)
+		if len(runtime) == 0
+		{
+			ret 1
+		}
+		o.externalRuntimePath = runtime
+		o.externalStdlibPath = stdlibLibrary
+	}
+	if !installedProviderInputsValid(o) or !runtimeProviderPathsValid(o)
+	{
+		ret 1
+	}
+	replayProducer = false
+	darwinPlan:Arm64ModulePlan = nil
+	scalarModule:Arm64ScalarModule = nil
+	if isDarwinArm64Backend(o) or arm64Library
+	{
+		if !arm64Library and o.staticRuntime and len(o.externalRuntimePath) == 0 and !objectOnly and !o.libraryWholeObject
+		{
+			runtime, runtimeRC = buildNativeStaticRuntime(o)
+			if runtimeRC != 0
+			{
+				ret runtimeRC
+			}
+			o.externalRuntimePath = runtime
+		}
+		if arm64CanDeferCachePreparation(o, assembly, foreignCacheable)
+		{
+			// The producer and assembly set are fixed without native reachability.
+			// Keep the ordinary captured-input key and validate all tool/providers.
+			if len(o.externalRuntimePath) > 0
+			{
+				assembly = withoutRuntimeAssembly(assembly)
+			}
+			o.nativeObjectiveC = hasObjectiveCSource(assembly)
+			markNativeCompilers(o, assembly)
+			o.arm64Producer = arm64NativeProducer
+			replayProducer = !o.nativeC and !o.nativeCpp and !o.nativeObjectiveC
+			validateBuildTools(o)
+		}
+		else
+		{
+			prepared, selected, selectedAssets, prepareCode = arm64PrepareBuild(a, items, libraryItems, libraryMode, libraryName, outPath, o, assembly)
+			if prepareCode != 0
+			{
+				ret prepareCode
+			}
+			darwinPlan = prepared
+			scalarModule = selected
+			assembly = selectedAssets
+		}
+	}
+	// Resolve LLVM static-library dependencies before freezing their identity,
+	// just as native module preparation resolves them above.
+	if !isDarwinArm64Backend(o) and staticLibrary and isDarwinArm64Target(triple) and o.staticRuntime and !o.libraryWholeObject and len(o.externalRuntimePath) == 0
+	{
+		runtime, runtimeRC = buildNativeStaticRuntime(o)
+		if runtimeRC != 0
+		{
+			ret runtimeRC
+		}
+		o.externalRuntimePath = runtime
+		assembly = withoutRuntimeAssembly(assembly)
+	}
+	nativeObjectIdentity = ""
+	if !foreignCacheable and darwinPlan != nil and darwinCacheableCInputs(o, assembly, sources, a.runtimeSourcePath)
+	{
+		nativeWorkspace = buildWorkspace()
+		defer cleanupBuildWorkspace(nativeWorkspace)
+		identity, nativeCode = darwinCaptureCObjects(o, darwinPlan, assembly, nativeWorkspace)
+		if nativeCode != 0
+		{
+			ret nativeCode
+		}
+		nativeObjectIdentity = identity
+		foreignCacheable = len(identity) > 0
+		o.darwinPreparedC = foreignCacheable
+	}
+	layout = cacheEmbeddedLayout(a.embedNodes)
+	if !o.freestanding
+	{
+		flags = capturedArtifactFlags(o, outPath, libraryMode, a.moduleName, nativeObjectIdentity, layout, cacheResolvedBuildValues(buildValues))
+	}
+	providerCacheable = foreignCacheable and !(isARM64ELFBackend(o) and o.sharedLibrary)
+	if usesInternalLinuxHosted(o) and !objectOnly and !staticLibrary and o.sharedLibrary
+	{
+		logicalOutput = outPath
+		if o.cacheLogicalOutput != ""
+		{
+			logicalOutput = o.cacheLogicalOutput
+		}
+		recipe, e = prepareLinuxHostedRecipe(o, triple, links, a.dynlibPaths(), logicalOutput, true)
+		if e != nil
+		{
+			if !tryExternalLinker(o, e)
+			{
+				diagnosticMessage("error: " + e.str())
+				ret 1
+			}
+			providerCacheable = false
+		}
+		else
+		{
+			o.linuxHostedRecipe = recipe
+			providerIdentity, providerError = linuxHostedRecipeIdentity(recipe)
+			if providerError != nil
+			{
+				diagnosticMessage("error: " + providerError.str())
+				ret 1
+			}
+			flags += cacheField(providerIdentity)
+			providerCacheable = foreignCacheable
+		}
+	}
+	o.validatedLibraries = a.dynlibs
+	if (usesDirectDarwinLink(o) or amd64DarwinImage) and !objectOnly and !staticLibrary
+	{
+		files = ensureDarwinInputFiles(o)
+		fileError = captureDarwinLibraries(a.dynlibs, files)
+		if fileError != nil
+		{
+			diagnosticMessage("error: " + fileError.str())
+			ret 1
+		}
+		if amd64DarwinImage and !libraryMode and o.staticRuntime
+		{
+			runtime, status = buildNativeStaticRuntime(o)
+			if status != 0
+			{
+				ret status
+			}
+			o.amd64DarwinStaticRuntime = runtime
+		}
+		providerIdentity, reusable = darwinResolvedProviderIdentity(o, triple, links, a.dynlibPaths(), files)
+		flags += cacheField(providerIdentity)
+		providerCacheable = foreignCacheable and reusable
+		if usesInternalDarwinLink(o)
+		{
+			files.seal()
+		}
+	}
+	else if isAppleHost() and isDarwinArm64Target(triple) and !objectOnly and !staticLibrary and foreignCacheable
+	{
+		files = ensureDarwinInputFiles(o)
+		fileError = captureDarwinLibraries(a.dynlibs, files)
+		if fileError != nil
+		{
+			diagnosticMessage("error: " + fileError.str())
+			ret 1
+		}
+		providerIdentity, reusable = darwinDriverProviderIdentity(o, triple, links, a.dynlibPaths(), outPath, files)
+		flags += cacheField(providerIdentity)
+		providerCacheable = reusable
+	}
+	if isDarwinArm64Target(triple) and staticLibrary
+	{
+		files = ensureDarwinInputFiles(o)
+		if files == nil
+		{
+			files = new macholink.DarwinInputFiles
+		}
+		dependencyIdentity, reusable = darwinStaticDependencyIdentity(o, files)
+		flags += cacheField(dependencyIdentity)
+		providerCacheable = foreignCacheable and reusable
+		files.seal()
+		o.linkInputs = files
+	}
+	identity = ""
+	// External dsymutil can follow additional debug references in foreign
+	// object DWARF. Only reuse outputs with completely captured inputs.
+	if o.debugInfo and o.darwinObjectSigner != ""
+	{
+		providerCacheable = false
+	}
+	if o.toolInputs != nil and !o.toolInputs.complete
+	{
+		providerCacheable = false
+	}
+	if !foreignCacheable
+	{
+		check.TraceMetric(outPath, "cache-foreign-inputs-incomplete", 1, "modules")
+	}
+	if !providerCacheable
+	{
+		check.TraceMetric(outPath, "cache-provider-inputs-incomplete", 1, "modules")
+	}
+	if !a.sourceInputs.captured()
+	{
+		check.TraceMetric(outPath, "cache-source-inputs-incomplete", 1, "modules")
+	}
+	if !o.freestanding and !objectOnly and providerCacheable and a.sourceInputs.freeze()
+	{
+		identity = capturedArtifactIdentity(a.sourceInputs, primary, flags, o)
+		if len(identity) > 0
+		{
+			o.cacheOutput = new BuildCacheRecord
+			o.cacheOutput.identity = identity
+			o.cacheOutput.publicationRename = executingCompilerRename
+		}
+	}
+	if !objectOnly and !o.force and !o.freestanding
+	{
+		if providerCacheable and cacheArtifactByIdentity(cacheDir, artifact, outPath, identity, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit, executingCompilerRename, o)
+		{
+			// Analysis can recover a missing or damaged replay description
+			// even when the ordinary artefact record is still intact.
+			if replayProducer and replayContext != "" and o.cacheOutput != nil
+			{
+				publishBuildReplay(cacheDir, artifact, replayContext, a, o, links, libraryMode, layout)
+			}
+			reportBuildCached(outPath, o)
+			ret 0
+		}
+	}
+	reportBuildStart(primary, outPath, o)
+	o.toolInputs.executing = o.cacheOutput != nil and len(o.cacheOutput.identity) > 0
+	if amd64RuntimeArchive or amd64UserArchive or amd64DarwinImage
+	{
+		runtimeAssets = assembly
+		if amd64UserArchive
+		{
+			runtimeAssets = nil
+		}
+		rc = buildAMD64NativeLeaf(a, libraryItems, primary, outPath, libraryMode, o, runtimeAssets)
+		if rc == 0 and a.sourceInputs.valid and cacheLinkInputsComplete(o) and cacheBuildToolsComplete(o)
+		{
+			_ = publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit)
+		}
+		ret rc
+	}
+	if isDarwinArm64Backend(o) or arm64Library
+	{
+		if darwinPlan == nil
+		{
+			prepared, selected, selectedAssets, prepareCode = arm64PrepareBuild(a, items, libraryItems, libraryMode, libraryName, outPath, o, assembly)
+			if prepareCode != 0
+			{
+				ret prepareCode
+			}
+			darwinPlan = prepared
+			scalarModule = selected
+			assembly = selectedAssets
+		}
+		if !libraryMode and scalarModule == nil
+		{
+			items = nil
+			libraryItems = nil
+		}
+		rc = buildArm64Native(darwinPlan, scalarModule, outPath, o, assembly)
+		if rc == 0 and !objectOnly and providerCacheable
+		{
+			if !a.sourceInputs.valid
+			{
+				check.TraceMetric(outPath, "cache-source-publication-incomplete", 1, "modules")
+			}
+			else if !cacheLinkInputsComplete(o)
+			{
+				check.TraceMetric(outPath, "cache-provider-publication-incomplete", 1, "modules")
+			}
+			else if !cacheBuildToolsComplete(o)
+			{
+				check.TraceMetric(outPath, "cache-tool-publication-incomplete", 1, "modules")
+			}
+			else if publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, libraryMode, staticLibrary, o.emitAsm, o.cacheRecordLimit) and replayProducer and (!staticLibrary or generatedMehProvider(o))
+			{
+				publishBuildReplay(cacheDir, artifact, replayContext, a, o, links, libraryMode, layout)
+			}
+		}
+		ret rc
+	}
+	diagnosticMessage(unavailableNativeBackend(o))
+	ret 1
+}
+
+// buildProjectDir builds a directory through its mehkfile when present. Plain
+// source directories are intentionally supported for root-controlled
+// workspaces, whose one controller owns every production target.
+fn buildProjectDir(dir:string, o:BuildOptions) int64
+{
+	dir = trimTrailingSlash(dir)
+	if os.Exists(dir + "/meh.mod")
+	{
+		manifest, err = readModuleManifest(dir, true)
+		if len(err) > 0
+		{
+			diagnosticMessage("error: " + err)
+			ret 1
+		}
+		if o.modulePathExplicit and o.modulePath != manifest.name and (o.overrideDeclarations or !os.Exists(dir + "/mehkfile"))
+		{
+			diagnosticMessage("error: --module-path disagrees with meh.mod")
+			ret 1
+		}
+		o.modulePath = manifest.name
+	}
+	if os.Exists(dir + "/mehkfile")
+	{
+		ret buildProjectDirMehk(dir, o)
+	}
+	ret buildSourceDirectory(dir, o)
+}
+
+fn buildSourceDirectory(dir:string, o:BuildOptions) int64
+{
+	files, ferr = projectFiles(dir, selectedTarget(o))
+	if len(ferr) > 0
+	{
+		diagnosticMessage("error: " + ferr)
+		ret 1
+	}
+	if len(files) == 0
+	{
+		diagnosticMessage("error: no Meh sources found in '" + dir + "'")
+		ret 1
+	}
+	sourceInputs = new check.SourceInputs
+	for file = files
+	{
+		_, e = sourceInputs.read(file)
+		if e != nil
+		{
+			diagnosticMessage("error: " + e.str())
+			ret 1
+		}
+		sourceInputs.markRoot(file)
+	}
+	o.sourceDirectory = true
+	if len(o.output) == 0
+	{
+		o.output = sourceDirectoryOutput(files)
+	}
+	ret buildCapturedItems(nil, files[0], "", o, files, sourceInputs)
+}

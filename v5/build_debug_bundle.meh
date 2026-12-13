@@ -1,0 +1,79 @@
+@mod mehc
+@inc os
+@inc compiler
+
+fn generateDarwinDebugBundle(image:string, bundle:string, o:BuildOptions) bool
+{
+	if usesInternalDarwinLink(o)
+	{
+		data = o.darwinDebugImage; o.darwinDebugImage = nil
+		if len(data) == 0 { diagnosticMessage("error: built-in Darwin linker supplied no debug companion"); ret false }
+		dwarf = bundle + "/Contents/Resources/DWARF"
+		e = os.Mkdirall(dwarf, 0o755)
+		if e == nil { e = writeArtifactBytes(os.PathJoin(dwarf, os.Base(image)), data, 0o644) }
+		plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>CFBundlePackageType</key><string>dSYM</string><key>CFBundleVersion</key><string>1</string></dict></plist>\n"
+		if e == nil { e = os.Writefile(bundle + "/Contents/Info.plist", plist) }
+		if e != nil { diagnosticMessage("error: writing the Darwin debug companion: " + e.str()); ret false }
+		ret true
+	}
+	arguments = [debugBundleTool(o), image, "-o", bundle]
+	printVerbose(o, arguments)
+	stdout, stderr, code, runError = runCmd(arguments)
+	if len(runError) == 0 and code == "0" { ret true }
+	diagnosticMessage("error: generating the debug symbol bundle failed: " + runError)
+	showOut(stdout, stderr)
+	ret false
+}
+
+// Prepare every companion file before publishing any of the new image. Reject
+// symlinked bundle directories rather than writing through an unrelated tree.
+fn collectDebugPublication(source:string, destination:string, outputs:[]PublicationFile, guard:PublicationGuard) string
+{
+	info, e = os.Lstat(source)
+	if e != nil or !info.IsDir() { ret "debug bundle source is not a directory: '" + source + "'" }
+	target, e = os.Lstat(destination)
+	if e != nil
+	{
+		if os.Mkdir(destination, 0o755) != nil { ret "could not create debug bundle directory: '" + destination + "'" }
+		append(guard.directories, destination)
+	}
+	else if !target.IsDir() { ret "debug bundle destination is not a directory: '" + destination + "'" }
+	names, e = os.Readdir(source)
+	if e != nil { ret "could not read debug bundle: " + e.str() }
+	for name = compiler.SortStrings(names)
+	{
+		input = os.PathJoin(source, name); output = os.PathJoin(destination, name)
+		entry, e = os.Lstat(input)
+		if e != nil { ret "could not inspect debug bundle entry: " + e.str() }
+		if entry.IsDir()
+		{
+			failure = collectDebugPublication(input, output, outputs, guard)
+			if len(failure) > 0 { ret failure }
+			continue
+		}
+		if !entry.IsRegular() { ret "debug bundle contains an unsupported entry: '" + input + "'" }
+		file, failure = publicationInput(output)
+		if len(failure) > 0 { ret failure }
+		content, e = os.Readfile(input)
+		if e != nil { ret "could not read debug bundle entry: " + e.str() }
+		file.content = content; file.mode = entry.Permissions()
+		append(outputs, file)
+	}
+	ret ""
+}
+
+// A debug image cannot be restored from the image-only cache record. Publish
+// the complete prepared companion/header before the image, with rollback on
+// failure, using the existing journalled file-publication protocol.
+fn publishDarwinDebugImage(source:string, destination:string, data:[]byte, bundle:string, header:string, o:BuildOptions) bool
+{
+	if bundle != "" { o.cacheOutput = nil }
+	if o.cacheOutput != nil
+	{
+		o.cacheOutput.artifact = data
+		if header != "" { o.cacheOutput.header = strbytes(header) }
+	}
+	if !publishBuildOutput(destination, data, 0o755, bundle, header, o) { ret false }
+	os.Remove(source)
+	ret true
+}

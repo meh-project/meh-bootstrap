@@ -1,0 +1,6 @@
+@mod os
+
+fn shellDescriptorsSupported() bool
+{
+	ret true
+}

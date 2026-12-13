@@ -1,0 +1,70 @@
+@mod mehc
+@inc compiler
+@inc amd64
+@inc syntax
+
+extend class AMD64ScalarModule
+{
+	fn coroutineNumericConversion(n:syntax.Node) bool
+	{
+		if !self.usesSynchronousRuntimeEntries() or n.kind!=syntax.N.Call or len(n.parts)!=1 { ret false }
+		types=self.analyser.scalarExpressionTypes
+		if !types.Conversion(n) or !amd64LeafType(types.Type(n)) { ret false }
+		value=n.parts[0]; source=types.Type(value)
+		if amd64LeafType(source) { ret self.coroutineScalarNodes(value) }
+		ret source!=nil and source.kind==compiler.TK.Str and self.coroutineBindingInitialiser(value,source)
+	}
+}
+
+extend class AMD64LeafCode
+{
+	// Keep the established 64-bit integer expression representation. Narrow
+	// values wrap at explicit conversions, stores and returns, not after each
+	// intermediate operation or at a private Meh call boundary.
+	fn narrow(t:compiler.SType)
+	{
+		if t == nil or (t.kind != compiler.TK.Int and t.kind != compiler.TK.UInt) or t.width == 64 { ret }
+		for direction = 0; direction < 2; direction += 1
+		{
+			i = new amd64.Instruction; i.opcode = amd64.SHLImm
+			if direction == 1 { i.opcode = amd64.SARImm; if t.kind == compiler.TK.UInt { i.opcode = amd64.SHRImm } }
+			i.destination = amd64.GPR(0, 64); i.immediate = 64 - t.width; i.immediateWidth = 8
+			self.instruction(i)
+		}
+	}
+
+	fn conversion(n:syntax.Node)
+	{
+		t = self.types.Type(n)
+		if len(n.parts) != 1 or !amd64LeafType(t)
+		{
+			self.fail(n, "numeric conversion requires supported scalar operands"); ret
+		}
+		source = self.types.Type(n.parts[0])
+		if self.stringType(source) and (t.kind==compiler.TK.Int or t.kind==compiler.TK.UInt or t.kind==compiler.TK.Float)
+		{
+			self.stringNumericConversion(n,t)
+			source=t
+		}
+		else
+		{
+			if !amd64LeafType(source) { self.fail(n, "numeric conversion requires supported scalar operands"); ret }
+			self.expression(n.parts[0])
+		}
+		if self.error!="" { ret }
+		if t.kind == compiler.TK.Float
+		{
+			self.coerceDouble(source, t)
+			// The established ABI carries both float widths as double. Only
+			// an explicit float32 cast performs this rounding round trip.
+			if t.width == 32
+			{
+				self.floating(amd64.MOVQToXMM, 0, 0)
+				self.floating(amd64.CVTSD2SS, 0, 0); self.floating(amd64.CVTSS2SD, 0, 0)
+				self.floating(amd64.MOVQFromXMM, 0, 0)
+			}
+		}
+		else if source.kind == compiler.TK.Float { self.fromDouble(t) }
+		self.narrow(t)
+	}
+}

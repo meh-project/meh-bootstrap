@@ -1,0 +1,261 @@
+@mod completion
+@inc args
+@inc strings
+
+// completion: shell completion for CLIs built on the args module. Install
+// adds a `completion` command that prints a Bash or Zsh completion script;
+// sourcing it from the shell makes option and command names complete on TAB.
+
+// Install adds a `completion` command to root. Running `<program> completion
+// bash` or `<program> completion zsh` prints the matching script for the
+// whole command tree.
+fn Install(program:string, root:args.Command)
+{
+	c = new args.Command("completion", "Generate shell completion scripts")
+	c.addPos("shell", "bash or zsh", true)
+	c.posChoices["shell"] = ["bash", "zsh"]
+	c.setHandler(fn (opt:args.ArgParser, args:[]string) error
+	{
+		if opt.root == nil
+		{
+			ret error("completion: no command tree root; run through the args runApp")
+		}
+		shell = opt.getPosStr("shell")
+		match shell
+		{
+			case "bash":
+			{
+				print(GenerateBash(program, opt.root))
+				ret nil
+			}
+			case "zsh":
+			{
+				print(GenerateZsh(program, opt.root))
+				ret nil
+			}
+			default: ret error("completion: unknown shell '" + shell + "' (use bash or zsh)")
+		}
+	})
+	root.addCommand(c)
+}
+
+// OptionNames returns the display names of option i, joined with |.
+fn OptionNames(opt:args.ArgParser, i:int64) string
+{
+	ret strings.Join(optionSpellings(opt, i), "|")
+}
+
+fn optionSpellings(opt:args.ArgParser, i:int64) []string
+{
+	names = new([]string)
+	if opt.longNames[i] != ""
+	{
+		append(names, "--" + opt.longNames[i])
+	}
+	if opt.shortNames[i] != ""
+	{
+		append(names, "-" + opt.shortNames[i])
+	}
+	ret names
+}
+
+fn shellQuote(s:string) string
+{
+	ret "'" + strings.Replace(s, "'", "'\\''") + "'"
+}
+
+fn quotedWords(words:[]string, separator:string) string
+{
+	quoted = new([]string)
+	for word = words
+	{
+		append(quoted, shellQuote(word))
+	}
+	ret strings.Join(quoted, separator)
+}
+
+fn sanitize(program:string) string
+{
+	out = ""
+	for b = strbytes(program)
+	{
+		if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57)
+		{
+			out = out + str([b])
+		}
+		else
+		{
+			out = out + "_"
+		}
+	}
+	ret out
+}
+
+// Each node describes only its own parser. Aliases lead to the same child
+// node. Numeric node identifiers keep command names out of shell patterns.
+fn nodeArm(cmd:args.Command, node:string) string
+{
+	opt = cmd.opt
+	options = new([]string)
+	arms = new([]string)
+	children = new([]string)
+	for i = 0; i < len(cmd.children); i += 1
+	{
+		child = cmd.children[i]
+		id = node + "_" + i.str()
+		names:[]string = [child.name]
+		for alias = child.aliases
+		{
+			append(names, alias)
+		}
+		append(arms, quotedWords(names, "|") + ") child=" + id + " ;;")
+		append(children, nodeArm(child, id))
+	}
+	if cmd.helpAdded
+	{
+		append(arms, "'help') child=help ;;")
+	}
+	for i = 0; i < len(opt.kinds); i += 1
+	{
+		names = optionSpellings(opt, i)
+		if len(names) == 0
+		{
+			continue
+		}
+		for name = names
+		{
+			append(options, name)
+		}
+		action = "kind=flag"
+		match opt.kinds[i]
+		{
+			case int(args.Kind.Str): action = "kind=file"
+			case int(args.Kind.Int), int(args.Kind.Float): action = "kind=number"
+			case int(args.Kind.Choice):
+			{
+				action = "kind=choice"
+				if opt.targetOptions[i]
+				{
+					action = "kind=target"
+				}
+				action = action + "; values=(" + quotedWords(opt.choices[i], " ") + ")"
+			}
+		}
+		append(arms, quotedWords(names, "|") + ") " + action + " ;;")
+	}
+	out = "    " + node + ")\n"
+	out = out + "        opts=(" + quotedWords(options, " ") + ")\n"
+	out = out + "        cmds=(" + quotedWords(opt.commandKeys, " ") + ")\n"
+	if len(opt.posNames) > 0
+	{
+		out = out + "        case $pos in\n"
+		for i = 0; i < len(opt.posNames); i += 1
+		{
+			pattern = i.str()
+			if opt.posListFlags[i]
+			{
+				pattern = "*"
+			}
+			action = "poskind=file"
+			hints, ok = cmd.posChoices[opt.posNames[i]]
+			if ok
+			{
+				action = "poskind=choice; positional=(" + quotedWords(hints, " ") + ")"
+			}
+			out = out + "            " + pattern + ") " + action + " ;;\n"
+		}
+		out = out + "        esac\n"
+	}
+	out = out + "        case $1 in\n            " + strings.Join(arms, "\n            ") + "\n        esac ;;\n"
+	ret out + strings.Join(children, "")
+}
+
+// Both shells use these functions to walk completed words and split the
+// current value from its option or comma-separated target prefix.
+fn shellWalker(fnName:string, root:args.Command) string
+{
+	out = fnName + "_node() {
+    kind= child= poskind=
+    values=() positional=()
+    case $node in
+" + nodeArm(root, "root") + "    esac\n}\n"
+	out = out + fnName + "_option() {
+    local word=$1 tail key
+    lead= rest= kind=
+    case $word in
+        --*) key=${word%%=*}
+             " + fnName + "_node \"$key\"
+             if [[ $word == *=* ]]; then lead=$key=; rest=${word#*=}; fi ;;
+        -?*) tail=${word#-}
+             while [[ -n $tail ]]; do
+                 key=-${tail:0:1}
+                 tail=${tail:1}
+                 " + fnName + "_node \"$key\"
+                 [[ $kind == flag ]] && continue
+                 lead=${word%\"$tail\"}
+                 rest=$tail
+                 break
+             done ;;
+    esac
+}
+"
+
+	ret out + fnName + "_scan() {
+    local node=root pos=0 ended= helping= pending= child kind poskind w rest
+    local -a opts cmds values positional
+    for w in \"$@\"; do
+        if [[ -n $pending ]]; then
+            pending=
+        elif [[ -n $ended ]]; then
+            (( pos += 1 ))
+        elif [[ $w == -- && -z $helping ]]; then
+            ended=1
+        elif [[ $w == -?* && -z $helping ]]; then
+            " + fnName + "_option \"$w\"
+            case $kind in
+                file|number|choice|target)
+                    if [[ -z $rest && $lead != *= ]]; then pending=1; fi ;;
+            esac
+        else
+            " + fnName + "_node \"$w\"
+            if (( pos == 0 )) && [[ -n $child ]]; then
+                if [[ $child == help ]]; then helping=1; else node=$child; fi
+            else
+                (( pos += 1 ))
+            fi
+        fi
+    done
+
+    lead=
+    if [[ -z $pending ]]; then
+        " + fnName + "_node ''
+        if [[ -z $ended && -z $helping && $cur == -* ]]; then
+            " + fnName + "_option \"$cur\"
+            if [[ -n $lead && -n $kind && $kind != flag ]]; then
+                cur=$rest
+            else
+                lead=
+                candidates=(\"${opts[@]}\")
+                if (( pos == 0 )); then candidates+=(\"${cmds[@]}\"); fi
+                return 0
+            fi
+        else
+            if [[ -z $ended ]] && (( pos == 0 )); then
+                for w in \"${cmds[@]}\"; do
+                    [[ -n $helping && $w == help ]] || candidates+=(\"$w\")
+                done
+            fi
+            [[ -n $helping ]] && return 0
+            kind=$poskind
+            values=(\"${positional[@]}\")
+        fi
+    fi
+    if [[ $kind == target && $cur == *,* ]]; then
+        lead+=${cur%,*},
+        cur=${cur##*,}
+    fi
+    candidates+=(\"${values[@]}\")
+    if [[ $kind == file ]]; then files=1; fi
+}
+"
+}

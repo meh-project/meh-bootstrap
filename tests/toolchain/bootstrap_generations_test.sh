@@ -28,7 +28,7 @@ cache) [ "$2" = clear ]; exit 0 ;;
 build)
  source=$2; shift 2
  case "$source" in "$BOOT"/v[0-9]*) ;; *) exit 31 ;; esac
- stdlib=; output=; embedded=0; scoped=0; macos=0
+ stdlib=; output=; embedded=0; scoped=0; macos=0; runtime_full=0; runtime_dir=
  while [ "$#" -gt 0 ]; do
   case "$1" in
   --stdlib) stdlib=$2; shift ;;
@@ -36,6 +36,8 @@ build)
   --static-runtime|--static-stdlib) embedded=$((embedded + 1)) ;;
   --profile-symbols|--opt=none) scoped=$((scoped + 1)) ;;
   --macos-version) [ "$2" = 15.0 ]; shift; macos=1 ;;
+  --runtime=full) runtime_full=1 ;;
+  --runtime-dir) runtime_dir=$2; shift ;;
   --force) ;;
   *) exit 32 ;;
   esac
@@ -47,9 +49,15 @@ build)
  case "$source" in */v1) [ "$embedded" = 0 ] ;; *) [ "$embedded" = 2 ] ;; esac
 case "$source" in
 */v3)
- [ "$MEH_BACKEND" = llvm ] && [ "$scoped" = 2 ] || exit 37
+ [ "$MEH_BACKEND" = llvm ] && [ "$scoped" = 2 ] && [ "$runtime_full" = 0 ] && [ -z "$runtime_dir" ] && [ -z "$MEHPROCS" ] || exit 37
  if [ "$(uname -s)" = Darwin ]; then [ "$macos" = 1 ] || exit 38; fi ;;
-*) [ -z "$MEH_BACKEND" ] && [ "$scoped" = 0 ] && [ "$macos" = 0 ] || exit 39 ;;
+*/v5)
+ [ -z "$MEH_BACKEND" ] && [ "$scoped" = 0 ] && [ "$macos" = 0 ] && [ "$runtime_full" = 1 ] && [ -z "$runtime_dir" ] && [ -z "$MEHPROCS" ] || exit 39 ;;
+*/v7)
+ [ -z "$MEH_BACKEND" ] && [ "$scoped" = 0 ] && [ "$macos" = 0 ] && [ "$runtime_full" = 0 ] && [ "$runtime_dir" = "$BOOT/v6-stdlib/runtime" ] && [ "$MEH_RUNTIME" = "$BOOT/v6-stdlib/runtime" ] && [ -z "$MEHPROCS" ] || exit 39 ;;
+*/v8)
+ [ -z "$MEH_BACKEND" ] && [ "$scoped" = 0 ] && [ "$macos" = 0 ] && [ "$runtime_full" = 0 ] && [ -z "$runtime_dir" ] && [ "$MEHPROCS" = 1 ] || exit 39 ;;
+*) [ -z "$MEH_BACKEND" ] && [ "$scoped" = 0 ] && [ "$macos" = 0 ] && [ "$runtime_full" = 0 ] && [ -z "$runtime_dir" ] && [ -z "$MEHPROCS" ] || exit 39 ;;
 esac
  if [ "${FAIL_GENERATION:-}" = "${source##*/}" ]; then
   printf 'incomplete\n' > "$output"

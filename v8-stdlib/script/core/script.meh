@@ -1,0 +1,436 @@
+@mod scriptcore
+@inc syntax
+@inc check
+@inc os
+@inc strings
+@inc runtime
+
+// script is the small, host-driven execution backend used for stage-2
+// mehkfiles.  It deliberately shares the parser and analyser with native Meh;
+// the module supplies execution for the safe build-definition subset.
+
+class Value
+{
+	kind:string
+	text:string
+	integer:int64
+	floating:float64
+	boolean:bool
+	list:[]Value
+	keys:[]string
+	keyOrder:[]string
+	keyDisplays:map[string]string
+	mapKeys:map[string]Value
+	values:map[string]Value
+	fields:map[string]Value
+	storage:[]byte
+	storageOffset:int64
+	native:any
+	variantCase:string
+	functionName:string
+	functionModule:string
+	functionBody:[]syntax.Node
+	functionParams:[]string
+	captures:map[string]Value
+	managed:bool
+
+	fn init()
+	{
+		// Scalars dominate interpreted execution, so the initialiser stays
+		// allocation-free. The constructors that introduce a composite kind
+		// allocate exactly the storage that kind uses.
+		self.kind = "nil"
+	}
+}
+
+// Deferred retains only the referenced lexical bindings. Each cell exposes
+// its latest value at cleanup, even after its original frame has been popped.
+class Deferred
+{
+	node:syntax.Node
+	captures:map[string]Value
+
+	fn init(action:syntax.Node, values:map[string]Value)
+	{
+		self.node = action
+		self.captures = values
+	}
+}
+
+class Flow
+{
+	returned:bool
+	broken:bool
+	continued:bool
+	exited:bool
+	values:[]Value
+
+	fn init()
+	{
+		self.values = new([]Value)
+	}
+}
+
+class Engine
+{
+	analyser:check.Analyzer
+	frames:[]map[string]Value
+	modules:[]string
+	constants:map[string]Value
+	resolvingConstants:map[string]bool
+	resolvingGlobals:map[string]bool
+	projectRunner:fn (string, string, string) int64
+	arguments:[]string
+	progname:string
+	exitRequested:bool
+	exitStatus:int64
+	deferred:[][]Deferred
+	iterationDeferred:[][]Deferred
+	stdoutAnsi:bool
+	streamOutput:bool
+	output:string
+	errOutput:string
+	error:string
+	hostModules:map[string]DefaultModuleEntry
+	hostKindMethods:map[string]DefaultKindEntry
+	hostClosers:[]fn (Engine) bool
+	facadeModules:map[string]bool
+	extensions:map[string]any
+	frameChildren:[][]int64
+	currentTaskId:int64
+	rootEngine:Engine
+
+	fn init(a:check.Analyzer, runner:fn (string, string, string) int64, arguments:[]string, progname:string)
+	{
+		self.analyser = a
+		self.frames = new([]map[string]Value)
+		self.modules = new([]string)
+		self.constants = new(map[string]Value)
+		self.resolvingConstants = new(map[string]bool)
+		self.resolvingGlobals = new(map[string]bool)
+		module = a.moduleName
+		if len(module) == 0
+		{
+			module = "main"
+		}
+		append(self.modules, module)
+		self.projectRunner = runner
+		self.arguments = arguments
+		self.progname = progname
+		self.deferred = new([][]Deferred)
+		self.iterationDeferred = new([][]Deferred)
+		self.hostModules = new(map[string]DefaultModuleEntry)
+		self.hostKindMethods = new(map[string]DefaultKindEntry)
+		self.hostClosers = new([]fn (Engine) bool)
+		self.facadeModules = new(map[string]bool)
+		self.extensions = new(map[string]any)
+		self.frameChildren = new([][]int64)
+		self.installDefaultHosts()
+	}
+
+	fn writeStdout(text:string)
+	{
+		r = self.root()
+		r.lockOutput()
+		defer r.unlockOutput()
+		if r.streamOutput
+		{
+			_, _ = os.Stdout().writeStr(text)
+		}
+		else
+		{
+			r.output += text
+		}
+	}
+
+	fn writeStderr(text:string)
+	{
+		r = self.root()
+		r.lockOutput()
+		defer r.unlockOutput()
+		if r.streamOutput
+		{
+			_, _ = os.Stderr().writeStr(text)
+		}
+		else
+		{
+			r.errOutput += text
+		}
+	}
+}
+
+// RunEx parses and analyses path for the host triple before interpreting it.
+// Native facade modules remain declarations only: calls cross the explicit
+// host registry above instead of interpreting their implementation bodies.
+fn RunEx(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64, arguments:[]string) string, string, int64
+{
+	ret RunExPolicy(path, stdlib, target, runner, arguments, false)
+}
+
+// RunExPolicy lets the CLI choose the terminal policy of captured stdout.
+fn RunExPolicy(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64, arguments:[]string, stdoutAnsi:bool) string, string, int64
+{
+	ret RunFile(path, stdlib, target, runner, arguments, false, stdoutAnsi)
+}
+
+// RunFile executes a script file with optional live stdout/stderr streaming.
+fn RunFile(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64, arguments:[]string, streamOutput:bool, stdoutAnsi:bool) string, string, int64
+{
+	sourceInputs = new check.SourceInputs
+	content, readError = sourceInputs.read(path)
+	if readError != nil
+	{
+		ret "", "error: " + readError.str(), 1
+	}
+	ret runAnalysedSource(StripShebang(content), path, os.Dir(path), sourceInputs, stdlib, target, runner, arguments, streamOutput, stdoutAnsi)
+}
+
+// RunSource parses, type-checks, and executes in-memory Meh source.
+fn RunSource(content:string, virtualPath:string, baseDir:string, stdlib:string, target:string, runner:fn (string, string, string) int64, arguments:[]string, streamOutput:bool, stdoutAnsi:bool) string, string, int64
+{
+	sourceInputs = new check.SourceInputs
+	ret runAnalysedSource(StripShebang(content), virtualPath, baseDir, sourceInputs, stdlib, target, runner, arguments, streamOutput, stdoutAnsi)
+}
+
+// RunSourceCached parses, type-checks, and executes in-memory Meh source while
+// reusing a caller-owned SourceInputs cache (such as a REPL session).
+fn RunSourceCached(content:string, virtualPath:string, baseDir:string, sourceInputs:check.SourceInputs, stdlib:string, target:string, runner:fn (string, string, string) int64, arguments:[]string, streamOutput:bool, stdoutAnsi:bool) string, string, int64
+{
+	inputs = sourceInputs
+	if inputs == nil
+	{
+		inputs = new check.SourceInputs
+	}
+	ret runAnalysedSource(StripShebang(content), virtualPath, baseDir, inputs, stdlib, target, runner, arguments, streamOutput, stdoutAnsi)
+}
+
+fn itemsHaveImports(items:[]syntax.Node) bool
+{
+	for i = 0; i < len(items); i += 1
+	{
+		if items[i].kind == syntax.N.Directive and items[i].text == "inc"
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn scriptSkipBodyModules() map[string]bool
+{
+	skip = new(map[string]bool)
+	skip["runtime"] = true
+	for k, v = defaultRegistry.facadeModules
+	{
+		if v
+		{
+			skip[k] = true
+		}
+	}
+	ret skip
+}
+
+fn runAnalysedSource(content:string, path:string, baseDir:string, sourceInputs:check.SourceInputs, stdlib:string, target:string, runner:fn (string, string, string) int64, arguments:[]string, streamOutput:bool, stdoutAnsi:bool) string, string, int64
+{
+	tokens = syntax.Lex(content)
+	p = new syntax.SyntaxParser(tokens)
+	items = p.parseFile()
+	if len(p.errors) > 0
+	{
+		d = p.diagnostics[0]
+		ret "", path + ":" + d.line.str() + ":" + d.column.str() + ": error: " + d.message, 1
+	}
+	for i = 0; i < len(items); i += 1
+	{
+		items[i].source = path
+	}
+	sourceInputs.markRoot(path)
+	a = new check.Analyzer(stdlib, baseDir, baseDir, path)
+	a.CaptureAssignmentTypes()
+	a.sourceInputs = sourceInputs
+	a.skipBodyModules = scriptSkipBodyModules()
+	if !itemsHaveImports(items)
+	{
+		a.runtimeOmitPrelude = true
+		a.RegisterScriptPrelude()
+	}
+	a.setTarget(target)
+	if !a.run(items)
+	{
+		if len(a.errors) > 0
+		{
+			ret "", a.errors[0], 1
+		}
+		ret "", path + ": script analysis failed", 1
+	}
+	e = new Engine(a, runner, arguments, path)
+	e.stdoutAnsi = stdoutAnsi
+	e.streamOutput = streamOutput
+	if !ValidateEngine(items, e)
+	{
+		e.closeHostResources()
+		ret "", e.error, 1
+	}
+	ok = e.runMain()
+	e.closeHostResources()
+	if !ok
+	{
+		ret e.output, e.error, 1
+	}
+	ret e.output, "", e.exitStatus
+}
+
+// Run preserves the controller-facing interface.
+fn Run(path:string, stdlib:string, target:string, runner:fn (string, string, string) int64) string, string
+{
+	arguments = new([]string)
+	out, err, status = RunEx(path, stdlib, target, runner, arguments)
+	if len(err) > 0
+	{
+		ret out, err
+	}
+	if status != 0
+	{
+		ret out, path + ": script exited with status " + status.str()
+	}
+	ret out, ""
+}
+
+// ValidateEngine validates both the primary items and all loaded module items.
+fn ValidateEngine(items:[]syntax.Node, e:Engine) bool
+{
+	if !validate(items, e)
+	{
+		ret false
+	}
+	ret validateLoaded(e.analyser.moduleItems, e)
+}
+
+fn validateLoaded(nodes:[]syntax.Node, e:Engine) bool
+{
+	modules = new(map[string]string)
+	for i = 0; i < len(nodes); i += 1
+	{
+		n = nodes[i]
+		if n.kind == syntax.N.Directive and n.text == "mod"
+		{
+			modules[n.source] = n.text2
+		}
+	}
+	for i = 0; i < len(nodes); i += 1
+	{
+		n = nodes[i]
+		module = modules[n.source]
+		if e.isFacade(module) and (IsStdlibSource(n.source, e.analyser.stdlibDir) or check.RuntimePolicySource(n.source, e.analyser.runtimeSourcePath))
+		{
+			continue
+		}
+		single = new([]syntax.Node)
+		append(single, n)
+		if !validate(single, e)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn IsStdlibSource(path:string, stdlib:string) bool
+{
+	if len(path) == 0 or len(stdlib) == 0
+	{
+		ret false
+	}
+	cleanPath = os.Clean(path)
+	root = os.Clean(stdlib)
+	if strbytes(root)[len(root) - 1] != 47
+	{
+		root = root + "/"
+	}
+	ret strings.HasPrefix(cleanPath, root)
+}
+
+// validate rejects execution constructs requiring the native runtime. It is
+// intentionally structural, so a failure is deterministic and source-located.
+fn validate(nodes:[]syntax.Node, e:Engine) bool
+{
+	ret validateAt(nodes, e, "", 0)
+}
+
+// Parser nodes retain locations on their top-level owner. Carry that source
+// into nested expressions so imported-module diagnostics name the module that
+// actually contains the rejected construct.
+fn validateAt(nodes:[]syntax.Node, e:Engine, parentSource:string, parentLine:int64) bool
+{
+	for i = 0; i < len(nodes); i += 1
+	{
+		n = nodes[i]
+		if len(n.source) == 0
+		{
+			n.source = parentSource
+		}
+		if n.line == 0
+		{
+			n.line = parentLine
+		}
+		if n.kind == syntax.N.ExternFn
+		{
+			e.fail(n, "extern declarations are unavailable in script mode")
+			ret false
+		}
+		if n.kind == syntax.N.Block and (n.flag or n.value != 0)
+		{
+			e.fail(n, "pool and unsafe blocks are unavailable in script mode")
+			ret false
+		}
+		if n.kind == syntax.N.Function and (n.value != 0 or n.text2 == "manual" or n.text2 == "auto")
+		{
+			e.fail(n, "function ownership modes are unavailable in script mode")
+			ret false
+		}
+		if n.kind == syntax.N.New and len(n.text) > 0
+		{
+			e.fail(n, "named allocators are unavailable in script mode")
+			ret false
+		}
+		if n.kind == syntax.N.Type and (strings.HasPrefix(n.text, "take:") or strings.HasPrefix(n.text, "borrow:") or strings.HasPrefix(n.text, "shared:") or strings.HasPrefix(n.text, "sync:"))
+		{
+			e.fail(n, "ownership-qualified types are unavailable in script mode")
+			ret false
+		}
+		if n.kind == syntax.N.Directive and n.text != "inc" and n.text != "mod" and n.text != "reexport" and n.text != "init"
+		{
+			e.fail(n, "directive '@" + n.text + "' is unavailable in script mode")
+			ret false
+		}
+		if n.kind == syntax.N.Call and (n.text == "move" or n.text == "take" or n.text == "share" or n.text == "free")
+		{
+			e.fail(n, "ownership operations are unavailable in script mode")
+			ret false
+		}
+		if n.kind == syntax.N.Call and (strings.HasPrefix(n.text, "raw") or n.text == "syscall")
+		{
+			e.fail(n, "raw operations are unavailable in script mode")
+			ret false
+		}
+		// Function values and indirect calls are ordinary interpreted values.
+		// The native compiler has already checked their signatures before this
+		// execution pass starts.
+		// Visit executable function bodies before their type annotations.  This
+		// keeps a receive/send diagnostic specific even though its channel
+		// parameter is itself also excluded from script mode.
+		if n.kind == syntax.N.Function or n.kind == syntax.N.Method
+		{
+			if !validateAt(n.tail, e, n.source, n.line) or !validateAt(n.parts, e, n.source, n.line) or !validateAt(n.extra, e, n.source, n.line) or !validateAt(n.more, e, n.source, n.line) or !validateAt(n.tparams, e, n.source, n.line)
+			{
+				ret false
+			}
+			continue
+		}
+		if !validateAt(n.parts, e, n.source, n.line) or !validateAt(n.extra, e, n.source, n.line) or !validateAt(n.more, e, n.source, n.line) or !validateAt(n.tail, e, n.source, n.line) or !validateAt(n.tparams, e, n.source, n.line)
+		{
+			ret false
+		}
+	}
+	ret true
+}

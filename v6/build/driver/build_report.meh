@@ -1,0 +1,232 @@
+@mod mehc
+@inc os
+@inc strings
+@inc compiler
+
+// Human-facing progress output for build-family commands. The MEHK_STATUS
+// line emitted by action mehkfiles remains a private machine protocol.
+// The active transaction prefixes destinations with its private stage root.
+mut installReportStage:string = ""
+mut installReportVolumes:[]string = nil
+
+mut activeBuildProgress:string = ""
+
+fn clearBuildProgress()
+{
+	if len(activeBuildProgress) == 0
+	{
+		ret
+	}
+	eprint("\r\e[2K")
+	activeBuildProgress = ""
+}
+
+fn buildProgressLabel() string
+{
+	ret activeBuildProgress
+}
+
+fn isMehkControllerBuild() bool
+{
+	v, ok = os.Getenv("MEHK_CONTROLLER")
+	ret ok and v == "1"
+}
+
+fn buildProgressPrefix() string
+{
+	control = bytes(5)
+	control[0] = 13
+	control[1] = 27
+	control[2] = 91
+	control[3] = 50
+	control[4] = 75
+	ret str(control, 0, len(control)) + "BUILD "
+}
+
+fn reportBuildStart(primary:string, outPath:string, o:BuildOptions)
+{
+	clearBuildProgress()
+	compiler.RecordDecision("compile", primary, outPath, "")
+	reportCacheStatus("built")
+	if o.quiet or isMehkControllerBuild() or nestedDetailHidden()
+	{
+		ret
+	}
+	eprintln("BUILD " + primary + " -> " + outPath + ": compiling")
+}
+
+fn reportBuildCached(outPath:string, o:BuildOptions)
+{
+	compiler.RecordDecision("reuse", "", outPath, o.cacheCompilerEpoch)
+	reportCacheStatus("cached")
+	if o.quiet or isMehkControllerBuild() or nestedDetailHidden()
+	{
+		ret
+	}
+	eprintln("BUILD " + outPath + ": up to date (cached)")
+}
+
+fn reportCacheStatus(status:string)
+{
+	path, ok = os.Getenv("MEHK_CACHE_REPORT")
+	if !ok or len(path) == 0
+	{
+		ret
+	}
+	old, err = os.Readfile(path)
+	if err == nil and old == "built"
+	{
+		ret
+	}
+	os.Writefile(path, status)
+}
+
+fn reportBuildArtifact(outPath:string, o:BuildOptions)
+{
+	clearBuildProgress()
+	if o.quiet or isMehkControllerBuild() or nestedDetailHidden()
+	{
+		ret
+	}
+	if os.Isatty(2)
+	{
+		eprintln(buildProgressPrefix() + outPath + ": linked")
+		ret
+	}
+	eprintln("BUILD " + outPath + ": linked")
+}
+
+fn reportBuildErrorLine(_:BuildOptions)
+{
+	clearBuildProgress()
+}
+
+fn reportInstallPrefix(dir:string, prefix:string, o:BuildOptions)
+{
+	if o.quiet or nestedDetailHidden()
+	{
+		ret
+	}
+	eprintln("INSTALL " + dir + ": prefix " + prefix)
+}
+
+fn reportInstallItem(kind:string, source:string, dest:string, o:BuildOptions)
+{
+	if o.quiet or nestedDetailHidden()
+	{
+		ret
+	}
+	if len(installReportVolumes) > 0
+	{
+		path = os.ToSlash(dest)
+		for index, volume = installReportVolumes
+		{
+			prefix = os.ToSlash(os.PathJoin(installReportStage, index.str())) + "/"
+			if !strings.HasPrefix(path, prefix)
+			{
+				continue
+			}
+			dest = os.PathJoin(volume, os.FromSlash(path[len(prefix):nil]))
+			break
+		}
+	}
+	else if len(installReportStage) > 0 and strings.HasPrefix(dest, installReportStage + "/")
+	{
+		dest = strings.Substring(dest, len(installReportStage), len(dest) - len(installReportStage))
+	}
+	eprintln("INSTALL " + kind + ": " + source + " -> " + dest)
+}
+
+fn reportPackage(archive:string, o:BuildOptions)
+{
+	if o.quiet or nestedDetailHidden()
+	{
+		ret
+	}
+	eprintln("PACKAGE: " + archive)
+}
+
+// reportCommandStart runs before preflight and cache discovery so a command
+// never appears to hang silently at startup.
+fn reportCommandStart(action:string, path:string, o:BuildOptions)
+{
+	if o.quiet or isNestedAction()
+	{
+		ret
+	}
+	path = reportPath(path)
+	label = action
+	if action == "build"
+	{
+		label = "BUILD"
+	}
+	else if action == "install"
+	{
+		label = "INSTALL"
+	}
+	else if action == "package"
+	{
+		label = "PACKAGE"
+	}
+	eprintln(label + " " + path + ": starting")
+}
+
+fn reportCommandResult(action:string, path:string, status:int64, o:BuildOptions)
+{
+	clearBuildProgress()
+	if o.quiet or isNestedAction()
+	{
+		ret
+	}
+	path = reportPath(path)
+	label = action
+	if action == "build"
+	{
+		label = "BUILD"
+	}
+	else if action == "install"
+	{
+		label = "INSTALL"
+	}
+	else if action == "package"
+	{
+		label = "PACKAGE"
+	}
+	else if action == "check"
+	{
+		label = "CHECK"
+	}
+	if status == 0
+	{
+		eprintln(label + " SUCCEEDED: " + path)
+	}
+	else
+	{
+		eprintln(label + " FAILED: " + path)
+	}
+}
+
+fn reportPath(path:string) string
+{
+	if len(path) == 0
+	{
+		ret "."
+	}
+	ret path
+}
+
+fn isNestedAction() bool
+{
+	v, ok = os.Getenv("MEHK_NESTED")
+	ret ok and v == "1"
+}
+
+fn nestedDetailHidden() bool
+{
+	if !isNestedAction()
+	{
+		ret false
+	}
+	verbose, hasVerbose = os.Getenv("MEHK_VERBOSE")
+	ret !hasVerbose or verbose != "1"
+}

@@ -1,0 +1,127 @@
+// http: HTTP/1.1 client over the net and tls modules. get() and getBytes()
+// fetch a URL and return the response body, following redirects and decoding
+// content-length and chunked bodies; request() returns the full Response.
+// Each request uses a fresh connection with Connection: close, with a 30s
+// read/write deadline.
+@mod http
+@inc io
+
+const httpMaxLine:int64 = 8192
+const httpMaxHeaders:int64 = 100
+const httpMaxHeaderBytes:int64 = 65536
+const httpMaxResponseBody:int64 = 67108864
+
+// Connection is the socket surface the http module needs; net.Conn and
+// tls.SecureConn both satisfy it.
+interface Connection
+{
+	fn read(buf:[]byte) int64, error
+	fn write(buf:[]byte) int64, error
+	fn writeStr(s:string) int64, error
+	fn close() error
+}
+
+// ResponseWriter is the server-side response surface. Headers must be set
+// before WriteHeader or the first body write.
+interface ResponseWriter
+{
+	// Header sets a response header before the response is committed.
+	fn Header(name:string, value:string)
+	// WriteHeader commits the response status and headers.
+	fn WriteHeader(status:int64) error
+	// Write writes response bytes.
+	fn Write(buf:[]byte) int64, error
+	// WriteString writes a response string.
+	fn WriteString(value:string) int64, error
+}
+
+// ConnHolder carries a Connection through function returns, which Meh's
+// codegen cannot yet do for an interface value directly.
+class ConnHolder
+{
+	conn:Connection
+	protocol:string
+	absoluteForm:bool
+	proxyAuthorization:string
+
+	fn init(c:Connection)
+	{
+		self.conn = c
+		self.protocol = ""
+		self.absoluteForm = false
+		self.proxyAuthorization = ""
+	}
+}
+
+// HttpHeader is one case-insensitive HTTP header name and value pair.
+class HttpHeader
+{
+	name:string
+	value:string
+}
+
+// Response is the parsed result of a request.
+class Response
+{
+	status:int64
+	reason:string
+	headers:map[string]string
+	headerList:[]HttpHeader
+	body:string
+	Body:io.ReadCloser
+	url:string
+	keepAlive:bool
+}
+
+// Request describes an HTTP request.
+class Request
+{
+	method:string
+	url:string
+	version:string
+	path:string
+	query:QueryValues
+	params:RouteMatch
+	headers:map[string]string
+	// scope carries mutable per-request authentication, tracing, metadata and
+	// application state through the HTTP request lifecycle.
+	scope:map[string]any
+	body:string
+	headerList:[]HttpHeader
+	Body:io.ReadCloser
+
+	fn init()
+	{
+		self.method = ""
+		self.url = ""
+		self.version = "HTTP/1.1"
+		self.path = ""
+		self.query = new QueryValues
+		self.params = new RouteMatch
+		self.headers = new(map[string]string)
+		self.scope = new(map[string]any)
+		self.body = ""
+		self.headerList = new([]HttpHeader)
+		self.Body = nil
+	}
+
+	// SetHeader replaces a request header, preserving its wire-order position.
+	fn SetHeader(name:string, value:string)
+	{
+		if !httpValidHeader(name, value) { ret }
+		key = strings.ToLower(name)
+		self.headers[key] = value
+		for header = self.headerList
+		{
+			if header.name == key
+			{
+				header.value = value
+				ret
+			}
+		}
+		header = new HttpHeader
+		header.name = key
+		header.value = value
+		append(self.headerList, header)
+	}
+}

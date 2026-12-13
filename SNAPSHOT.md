@@ -42,6 +42,38 @@ frozen stdlib release. V3 builds v4 on Darwin ARM64 using embedded runtime and
 stdlib, with the existing v3 sources and build flags. A standalone Darwin
 ARM64 rebuild through v4 passed all seven bootstrap checks.
 
+## v5
+
+Source: commit `24871bf4` ("Select Windows module sources and split large PE contributions").
+
+Bridges v4 (`v0.78.0`) past `_windows.meh` platform-source selection. Built by v4
+with `--runtime=full` so `runtimeDiagnosticsEnabled` stays true and v4 does not
+drop the untyped dead branch added in `5d8f4756`.
+
+## v6
+
+Source: commit `87898eec` (last commit before `cee73f2e` introduced `rawAtomicStore32`).
+
+Includes top-level `runtime/` discovery (`--runtime-dir` / `MEH_RUNTIME`) while
+preserving `v6-stdlib/runtime` for v5 and for bootstrapping v7.
+
+## v7
+
+Source: commit `a2cc9138` ("Add `@init` module hooks and `@reexport` meta-modules").
+
+Implements `rawAtomicStore32`, `@init`, and `@reexport` before `mehc/` and
+`stdlib/script/` begin using them. Built by v6 with `MEH_RUNTIME` and
+`--runtime-dir` pointed at `v6-stdlib/runtime`.
+
+## v8
+
+Source: compiler tag `v0.88.0`, commit `53de2f1e` (extracted via `mehsolate`).
+
+Built by v7 with `MEHPROCS=1` (bypassing v7's pre-`21e9a2b0` parallel-lowering
+`conformanceClasses` merge bug) against v8's own `stdlib/` and `runtime/`
+(stored at `v8-stdlib/runtime`). Produces a standalone `v0.88.0` seed compiler
+with full `@init`, `@reexport`, and checkout-library precedence fixes.
+
 ## Extraction attempts
 
 
@@ -60,7 +92,11 @@ ARM64 rebuild through v4 passed all seven bootstrap checks.
 | v2 | compiler `v0.74.0`, `7b7922334460e0f4de9baa688cde4ff88944aff5` | v1, host default (native on Darwin/arm64) |
 | v3 | compiler `v0.74.2`, `9c5010c38c2cd437b7e56042f1c56b07ed134e75` | v2, LLVM |
 | v4 | compiler `v0.78.0` | v3, host default (native on Darwin/arm64) |
-| Current compiler | live compiler checkout | v4, host default |
+| v5 | commit `24871bf4` | v4, `--runtime=full` |
+| v6 | commit `87898eec` | v5, host default |
+| v7 | commit `a2cc9138` | v6, `--runtime-dir v6-stdlib/runtime` |
+| v8 | compiler `v0.88.0`, `53de2f1e` | v7, `MEHPROCS=1` |
+| Current compiler | live compiler checkout | v8, host default |
 
 Every self-hosted generation after v1 uses `--static-runtime --static-stdlib`.
 v3 additionally requires command-scoped `MEH_BACKEND=llvm`, `--profile-symbols`,

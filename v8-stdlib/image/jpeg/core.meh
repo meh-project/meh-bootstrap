@@ -1,0 +1,589 @@
+@mod jpeg
+@inc image
+
+// jpeg_core is a small, bounded JPEG implementation. It deliberately keeps
+// the public image representation outside the codec and owns no native state.
+
+const jpegBad:string = "jpeg: malformed or unsupported input"
+const jpegLimit:string = "jpeg: allocation limit exceeded"
+
+class jpegComponent
+{
+	id:int64
+	h:int64
+	v:int64
+	qt:int64
+	dcTable:int64
+	acTable:int64
+	blocksX:int64
+	blocksY:int64
+	visibleBlocksX:int64
+	visibleBlocksY:int64
+	previous:int64
+	coefficients:[]int64
+	samples:[]uint8
+}
+
+class jpegDecoder
+{
+	data:[]byte
+	pos:int64
+	width:int64
+	height:int64
+	precision:int64
+	progressive:bool
+	maxH:int64
+	maxV:int64
+	restart:int64
+	components:[]jpegComponent
+	quant:[][]int64
+	dcTables:[]jpegHuffman
+	acTables:[]jpegHuffman
+	bitAcc:int64
+	bitCount:int64
+	marker:int64
+	bitError:bool
+	eobRun:int64
+	seenEOI:bool
+	decode:bool
+	limit:int64
+	allocationError:bool
+}
+
+fn jpegRead8(d:jpegDecoder) int64, bool
+{
+	if d.pos >= len(d.data)
+	{
+		ret 0, false
+	}
+	v = int(d.data[d.pos])
+	d.pos = d.pos + 1
+	ret v, true
+}
+fn jpegRead16(d:jpegDecoder) int64, bool
+{
+	a, ok = jpegRead8(d)
+	if !ok
+	{
+		ret 0, false
+	}
+	b, ok = jpegRead8(d)
+	if !ok
+	{
+		ret 0, false
+	}
+	ret (a << 8) | b, true
+}
+fn jpegMarker(d:jpegDecoder) int64, bool
+{
+	for i = d.pos; i < len(d.data) and d.data[i] != 255; i += 1
+	{
+		d.pos = i + 1
+	}
+	if d.pos >= len(d.data)
+	{
+		ret 0, false
+	}
+	for i = d.pos; i < len(d.data) and d.data[i] == 255; i += 1
+	{
+		d.pos = i + 1
+	}
+	if d.pos >= len(d.data)
+	{
+		ret 0, false
+	}
+	v = int(d.data[d.pos])
+	d.pos = d.pos + 1
+	ret v, true
+}
+fn jpegSegment(d:jpegDecoder, marker:int64) []byte, bool
+{
+	length, ok = jpegRead16(d)
+	if !ok or length < 2 or d.pos + length - 2 > len(d.data)
+	{
+		ret bytes(0), false
+	}
+	start = d.pos
+	d.pos = d.pos + length - 2
+	ret d.data[start:d.pos], true
+}
+
+fn jpegParseQuant(d:jpegDecoder, seg:[]byte) bool
+{
+	p:int64 = 0
+	for p < len(seg)
+	{
+		info = int(seg[p])
+		p += 1
+		precision = info >> 4
+		id = info & 15
+		if precision != 0 or id > 3 or p + 64 > len(seg)
+		{
+			ret false
+		}
+		q:[]int64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+		zig = jpegZigzagTable()
+		for i = 0; i < 64; i += 1
+		{
+			q[zig[i]] = int(seg[p])
+			p += 1
+		}
+		for i = len(d.quant); i <= id; i += 1
+		{
+			append(d.quant, new([]int64))
+		}
+		d.quant[id] = q
+	}
+	ret true
+}
+fn jpegParseHuffman(d:jpegDecoder, seg:[]byte) bool
+{
+	p:int64 = 0
+	for p < len(seg)
+	{
+		info = int(seg[p])
+		p += 1
+		kind = info >> 4
+		id = info & 15
+		if kind > 1 or id > 3 or p + 16 > len(seg)
+		{
+			ret false
+		}
+		counts:[]int64 = new([]int64)
+		total:int64 = 0
+		for i = 0; i < 16; i += 1
+		{
+			n = int(seg[p])
+			p += 1
+			append(counts, n)
+			total += n
+		}
+		if p + total > len(seg)
+		{
+			ret false
+		}
+		values:[]int64 = new([]int64)
+		for i = 0; i < total; i += 1
+		{
+			append(values, int(seg[p]))
+			p += 1
+		}
+		table, ok = jpegBuildHuffman(counts, values)
+		if !ok
+		{
+			ret false
+		}
+		if kind == 0
+		{
+			if id >= len(d.dcTables)
+			{
+				ret false
+			}
+			d.dcTables[id] = table
+		}
+		else
+		{
+			if id >= len(d.acTables)
+			{
+				ret false
+			}
+			d.acTables[id] = table
+		}
+	}
+	ret true
+}
+fn jpegParseFrame(d:jpegDecoder, seg:[]byte, progressive:bool) bool
+{
+	if len(seg) < 6
+	{
+		ret false
+	}
+	d.precision = int(seg[0])
+	if d.precision != 8
+	{
+		ret false
+	}
+	d.height = (int(seg[1]) << 8) | int(seg[2])
+	d.width = (int(seg[3]) << 8) | int(seg[4])
+	count = int(seg[5])
+	if d.width <= 0 or d.height <= 0 or (count != 1 and count != 3)
+	{
+		ret false
+	}
+	if len(seg) != 6 + count * 3
+	{
+		ret false
+	}
+	d.progressive = progressive
+	d.maxH = 0
+	d.maxV = 0
+	d.components = new([]jpegComponent)
+	p:int64 = 6
+	for i = 0; i < count; i += 1
+	{
+		c = new jpegComponent
+		c.id = int(seg[p])
+		hv = int(seg[p + 1])
+		c.h = hv >> 4
+		c.v = hv & 15
+		c.qt = int(seg[p + 2])
+		p += 3
+		if c.h < 1 or c.h > 4 or c.v < 1 or c.v > 4 or c.qt > 3
+		{
+			ret false
+		}
+		for other = d.components
+		{
+			if other.id == c.id
+			{
+				ret false
+			}
+		}
+		append(d.components, c)
+		if c.h > d.maxH
+		{
+			d.maxH = c.h
+		}
+		if c.v > d.maxV
+		{
+			d.maxV = c.v
+		}
+	}
+	coeffBytes:int64 = 0
+	for c = d.components
+	{
+		mcuWidth = (d.width + d.maxH * 8 - 1) / (d.maxH * 8)
+		mcuHeight = (d.height + d.maxV * 8 - 1) / (d.maxV * 8)
+		c.blocksX = mcuWidth * c.h
+		c.blocksY = mcuHeight * c.v
+		c.visibleBlocksX = (d.width * c.h + d.maxH * 8 - 1) / (d.maxH * 8)
+		c.visibleBlocksY = (d.height * c.v + d.maxV * 8 - 1) / (d.maxV * 8)
+		if d.decode
+		{
+			blocks = c.blocksX * c.blocksY
+			if blocks < 0 or blocks > 9223372036854775807 / 64 or blocks * 64 > 9223372036854775807 / 8
+			{
+				d.allocationError = true
+			}
+			else
+			{
+				coeffBytes = coeffBytes + blocks * 64 * 8
+			}
+		}
+	}
+	if d.decode
+	{
+		pixels, ok = jpegSafeBytes(d.width, d.height)
+		work, wok = jpegSafeAdd(pixels, coeffBytes)
+		work, wok = jpegSafeAdd(work, len(d.data) * 2)
+		if !ok or !wok or work > d.limit
+		{
+			d.allocationError = true
+		}
+		if !d.allocationError
+		{
+			zeroCoefficient:int64 = 0
+			for c = d.components
+			{
+				c.coefficients = new([]int64)
+				for i = 0; i < c.blocksX * c.blocksY * 64; i += 1
+				{
+					append(c.coefficients, zeroCoefficient)
+				}
+			}
+		}
+	}
+	ret true
+}
+
+fn JpegConfig(data:[]byte) image.Config, error
+{
+	d, e = jpegReadFrame(data, false, 0)
+	out = new image.Config
+	if e != nil
+	{
+		ret out, e
+	}
+	out.width = d.width
+	out.height = d.height
+	ret out, nil
+}
+
+fn jpegReadFrame(data:[]byte, decode:bool, limit:int64) jpegDecoder, error
+{
+	d = new jpegDecoder
+	d.data = data
+	d.decode = decode
+	d.limit = limit
+	d.quant = new([][]int64)
+	d.dcTables = [new jpegHuffman, new jpegHuffman, new jpegHuffman, new jpegHuffman]
+	d.acTables = [new jpegHuffman, new jpegHuffman, new jpegHuffman, new jpegHuffman]
+	first, ok = jpegRead8(d)
+	second, ok2 = jpegRead8(d)
+	if !ok or !ok2 or first != 255 or second != 216
+	{
+		ret d, error(jpegBad)
+	}
+	frameSeen = false
+	scanSeen = false
+	for
+	{
+		marker:int64 = 0
+		ok:bool = false
+		if d.marker != 0
+		{
+			marker = d.marker
+			d.marker = 0
+			ok = true
+		}
+		else
+		{
+			marker, ok = jpegMarker(d)
+		}
+		if !ok
+		{
+			ret d, error(jpegBad)
+		}
+		if marker == 217
+		{
+			d.seenEOI = true
+			break
+		}
+		if marker == 216 or marker == 1 or (marker >= 208 and marker <= 215)
+		{
+			ret d, error(jpegBad)
+		}
+		seg, ok = jpegSegment(d, marker)
+		if !ok
+		{
+			ret d, error(jpegBad)
+		}
+		if marker == 196
+		{
+			if !jpegParseHuffman(d, seg)
+			{
+				ret d, error(jpegBad)
+			}
+		}
+		else if marker == 219
+		{
+			if !jpegParseQuant(d, seg)
+			{
+				ret d, error(jpegBad)
+			}
+		}
+		else if marker == 192 or marker == 194
+		{
+			if frameSeen or !jpegParseFrame(d, seg, marker == 194)
+			{
+				ret d, error(jpegBad)
+			}
+			if d.allocationError
+			{
+				ret d, error(jpegLimit)
+			}
+			frameSeen = true
+		}
+		else if marker == 221
+		{
+			ret d, error(jpegBad)
+		}
+		else if marker == 218
+		{
+			if !d.progressive and scanSeen
+			{
+				ret d, error(jpegBad)
+			}
+			if !frameSeen or !jpegParseScanHeader(d, seg)
+			{
+				ret d, error(jpegBad)
+			}
+			scanSeen = true
+			if !jpegParseScan(d, seg)
+			{
+				ret d, error(jpegBad)
+			}
+			if d.marker == 217
+			{
+				d.seenEOI = true
+				break
+			}
+			if d.marker >= 208 and d.marker <= 215
+			{
+				ret d, error(jpegBad)
+			}
+		}
+		else if marker >= 224 and marker <= 254
+		{
+		}
+		else
+		{
+			ret d, error(jpegBad)
+		}
+	}
+	if !frameSeen or !scanSeen or !d.seenEOI or len(d.quant) == 0
+	{
+		ret d, error(jpegBad)
+	}
+	for c = d.components
+	{
+		if c.qt >= len(d.quant) or len(d.quant[c.qt]) != 64
+		{
+			ret d, error(jpegBad)
+		}
+	}
+	ret d, nil
+}
+
+// The scan header is checked separately so that the entropy reader never
+// starts on a truncated or unsupported progressive scan.
+fn jpegParseScanHeader(d:jpegDecoder, seg:[]byte) bool
+{
+	if len(seg) < 3
+	{
+		ret false
+	}
+	count = int(seg[0])
+	if count <= 0 or count > 3 or len(seg) != 1 + count * 2 + 3
+	{
+		ret false
+	}
+	if int(seg[len(seg) - 3]) > 63 or int(seg[len(seg) - 2]) > 63
+	{
+		ret false
+	}
+	ahAl = int(seg[len(seg) - 1])
+	if (ahAl >> 4) > 13 or (ahAl & 15) > 13 or (ahAl >> 4) != 0 and (ahAl >> 4) != (ahAl & 15) + 1
+	{
+		ret false
+	}
+	if !d.progressive and (int(seg[len(seg) - 3]) != 0 or int(seg[len(seg) - 2]) != 63 or ahAl != 0)
+	{
+		ret false
+	}
+	if d.progressive and int(seg[0]) > 1 and int(seg[len(seg) - 3]) != 0
+	{
+		ret false
+	}
+	if d.progressive and int(seg[len(seg) - 3]) == 0 and int(seg[len(seg) - 2]) != 0
+	{
+		ret false
+	}
+	ret true
+}
+
+fn jpegClip(v:int64) uint8
+{
+	if v < 0
+	{
+		ret 0
+	}
+	if v > 255
+	{
+		ret 255
+	}
+	ret uint8(v)
+}
+
+fn jpegRound(value:float64) int64
+{
+	if value >= 0.0
+	{
+		ret int(value + 0.5)
+	}
+	ret int(value - 0.5)
+}
+
+fn JpegDecode(data:[]byte, limit:int64) image.Image, error
+{
+	d, e = jpegReadFrame(data, true, limit)
+	if e != nil
+	{
+		ret nil, e
+	}
+	imageBytes, ok = jpegSafeBytes(d.width, d.height)
+	if !ok
+	{
+		ret nil, error(jpegLimit)
+	}
+	out, e = image.NewLimit(d.width, d.height, limit)
+	if e != nil
+	{
+		ret nil, e
+	}
+	for c = d.components
+	{
+		cw = (d.width * c.h + d.maxH - 1) / d.maxH
+		ch = (d.height * c.v + d.maxV - 1) / d.maxV
+		c.samples = bytes(cw * ch)
+		for by = 0; by < c.blocksY; by += 1
+		{
+			for bx = 0; bx < c.blocksX; bx += 1
+			{
+				jpegIDCT(c, d.quant[c.qt], bx, by, c.samples, cw, ch)
+			}
+		}
+	}
+	for y = 0; y < d.height; y += 1
+	{
+		for x = 0; x < d.width; x += 1
+		{
+			p = (y * d.width + x) * 4
+			if len(d.components) == 1
+			{
+				v = int(d.components[0].samples[(y * d.components[0].v / d.maxV) * ((d.width * d.components[0].h + d.maxH - 1) / d.maxH) + (x * d.components[0].h / d.maxH)])
+				out.Pixels()[p] = jpegClip(v)
+				out.Pixels()[p + 1] = jpegClip(v)
+				out.Pixels()[p + 2] = jpegClip(v)
+				out.Pixels()[p + 3] = 255
+			}
+			else
+			{
+				yv = jpegSample(d, d.components[0], x, y)
+				cb = jpegSample(d, d.components[1], x, y)
+				cr = jpegSample(d, d.components[2], x, y)
+				r = int(float(yv) + 1.402 * float(cr - 128))
+				g = int(float(yv) - 0.344136 * float(cb - 128) - 0.714136 * float(cr - 128))
+				b = int(float(yv) + 1.772 * float(cb - 128))
+				out.Pixels()[p] = jpegClip(r)
+				out.Pixels()[p + 1] = jpegClip(g)
+				out.Pixels()[p + 2] = jpegClip(b)
+				out.Pixels()[p + 3] = 255
+			}
+		}
+	}
+	ret out, nil
+}
+
+fn jpegSample(d:jpegDecoder, c:jpegComponent, x:int64, y:int64) int64
+{
+	cw = (d.width * c.h + d.maxH - 1) / d.maxH
+	xx = x * c.h / d.maxH
+	yy = y * c.v / d.maxV
+	if xx >= cw
+	{
+		xx = cw - 1
+	}
+	ret int(c.samples[yy * cw + xx])
+}
+fn jpegSafeBytes(w:int64, h:int64) int64, bool
+{
+	if w <= 0 or h <= 0 or w > 9223372036854775807 / h
+	{
+		ret 0, false
+	}
+	p = w * h
+	if p > 9223372036854775807 / 4
+	{
+		ret 0, false
+	}
+	ret p * 4, true
+}
+fn jpegSafeAdd(a:int64, b:int64) int64, bool
+{
+	if a < 0 or b < 0 or a > 9223372036854775807 - b
+	{
+		ret 0, false
+	}
+	ret a + b, true
+}

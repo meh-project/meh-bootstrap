@@ -1,0 +1,1143 @@
+@mod deflate
+const inflateErrorStoredLength:string = "gzip: invalid stored block length"
+const inflateErrorOutputLimit:string = "gzip: decompressed size exceeds the limit"
+const inflateErrorUnexpectedEnd:string = "gzip: unexpected blockEnd of input"
+const inflateErrorLengthCode:string = "gzip: invalid length code"
+const inflateErrorDistanceCode:string = "gzip: invalid distance code"
+const inflateErrorDistanceBeyondOutput:string = "gzip: distance exceeds output"
+const inflateErrorDistanceBeyondWindow:string = "gzip: distance exceeds window"
+const inflateErrorReservedBlockType:string = "gzip: reserved block type"
+
+fn InflateStored(br:BitReader, out:[]byte, limit:int64) error
+{
+	br.align()
+	b0 = br.bits(8)
+	if br.err != nil
+	{
+		ret br.err
+	}
+	b1 = br.bits(8)
+	if br.err != nil
+	{
+		ret br.err
+	}
+	l = b0 | (b1 << 8)
+	n0 = br.bits(8)
+	if br.err != nil
+	{
+		ret br.err
+	}
+	n1 = br.bits(8)
+	if br.err != nil
+	{
+		ret br.err
+	}
+	nl = n0 | (n1 << 8)
+	if l != ((~nl) & 0xFFFF)
+	{
+		ret error(inflateErrorStoredLength)
+	}
+	if len(out) > limit - l
+	{
+		ret error(inflateErrorOutputLimit)
+	}
+	start = br.pos
+	if l > len(br.data) - start
+	{
+		ret error(inflateErrorUnexpectedEnd)
+	}
+	addr = rawAddr(out)
+	oldLength = rawLoad64(addr, 8)
+	newLength = oldLength + l
+	if newLength > rawLoad64(addr, 16)
+	{
+		bytesGrow(addr, newLength - 1)
+	}
+	dst = rawLoadPtr(addr, 24)
+	src = rawLoadPtr(rawAddr(br.data), 24)
+	if l > 0
+	{
+		bytesMoveRaw(dst + uint(oldLength), src + uint(start), l)
+	}
+	rawStore64(addr, 8, newLength)
+	br.pos = start + l
+	ret nil
+}
+
+// InflateBitsFast consumes only the bytes required from the input buffer.
+// An exhausted buffer leaves the checked reader in charge.
+// It returns -1 when the checked reader must refill or report truncation.
+fn InflateBitsFast(braddr:uint64, n:int64) int64
+{
+	if n == 0
+	{
+		ret 0
+	}
+	nbits = rawLoad64(braddr, 32)
+	acc = uint(rawLoad64(braddr, 24))
+	if nbits < n
+	{
+		data = rawLoadPtr(braddr, 8)
+		pos = rawLoad64(braddr, 16)
+		if (n - nbits + 7) / 8 > rawLoad64(data, 8) - pos
+		{
+			ret -1
+		}
+		items = rawLoadPtr(data, 24)
+		for nbits < n
+		{
+			acc = acc | (uint(rawLoad8(items, pos)) << uint(nbits))
+			pos += 1
+			nbits += 8
+		}
+		rawStore64(braddr, 16, pos)
+	}
+	value = int(acc) & ((1 << n) - 1)
+	rawStore64(braddr, 24, int(acc >> uint(n)))
+	rawStore64(braddr, 32, nbits - n)
+	ret value
+}
+
+// The caller validates distance, output limits and capacity before copying.
+fn InflateCopyMatch(outitems:uint64, start:int64, length:int64, distance:int64)
+{
+	dst = outitems + uint(start)
+	i:int64 = 0
+	if distance == 1 or distance == 2 or distance == 4
+	{
+		pattern:int64 = 0
+		if distance == 1
+		{
+			pattern = rawLoad8(outitems, start - 1)
+			pattern = pattern | (pattern << 8)
+			pattern = pattern | (pattern << 16)
+		}
+		else if distance == 2
+		{
+			pattern = rawLoad16(outitems, start - 2)
+			pattern = pattern | (pattern << 16)
+		}
+		else
+		{
+			pattern = rawLoad32(outitems, start - 4)
+		}
+		pattern = pattern | (pattern << 32)
+		for i + 8 <= length
+		{
+			rawStore64(dst, i, pattern)
+			i += 8
+		}
+	}
+	else
+	{
+		copyDistance = distance
+		if distance < 8
+		{
+			// Seed a whole multiple of the period, then every word load
+			// comes entirely from bytes already produced by this match.
+			copyDistance = distance * 2
+			if distance == 3
+			{
+				copyDistance = 9
+			}
+			for i < copyDistance and i < length
+			{
+				rawStore8(dst, i, rawLoad8(outitems, start + i - distance))
+				i += 1
+			}
+		}
+		src = dst - uint(copyDistance)
+		if copyDistance >= 64
+		{
+			for i < length
+			{
+				chunk = length - i
+				if chunk > copyDistance
+				{
+					chunk = copyDistance
+				}
+				bytesMoveRaw(dst + uint(i), src + uint(i), chunk)
+				i += chunk
+			}
+			ret
+		}
+		for i + 8 <= length
+		{
+			rawStore64(dst, i, rawLoad64(src, i))
+			i += 8
+		}
+	}
+	for i < length
+	{
+		rawStore8(dst, i, rawLoad8(outitems, start + i - distance))
+		i += 1
+	}
+}
+
+fn packFastLitEntry(sym:int64, n:int64, lbaseitems:uint64, lextraitems:uint64) int64
+{
+	if sym <= 256
+	{
+		ret (sym << 9) | (n << 4) | n
+	}
+	if sym <= 285
+	{
+		lc = sym - 257
+		lb = rawLoad64(lbaseitems, lc << 3)
+		le = rawLoad64(lextraitems, lc << 3)
+		ret ((lb + 257) << 9) | ((n + le) << 4) | n
+	}
+	ret 0
+}
+
+fn buildFastLitTable(litItems:uint64, litFast:uint64, lbaseitems:uint64, lextraitems:uint64)
+{
+	for i = 0; i < 512; i += 1
+	{
+		e = rawLoad16(litItems, i << 1)
+		n = e & 15
+		if n != 0
+		{
+			packed = packFastLitEntry((e >> 4) - 1, n, lbaseitems, lextraitems)
+			rawStore32(litFast, i << 2, packed)
+			rawStore32(litFast, (i + 512) << 2, packed)
+			rawStore32(litFast, (i + 1024) << 2, packed)
+			rawStore32(litFast, (i + 1536) << 2, packed)
+		}
+		else if e == 0
+		{
+			rawStore32(litFast, i << 2, 0)
+			rawStore32(litFast, (i + 512) << 2, 0)
+			rawStore32(litFast, (i + 1024) << 2, 0)
+			rawStore32(litFast, (i + 1536) << 2, 0)
+		}
+		else
+		{
+			desc = rawLoad32(litItems, 1024 + (((e >> 4) - 1) << 2))
+			width = desc & 15
+			subMask = (1 << width) - 1
+			subBase = desc >> 4
+			for hi = 0; hi < 4; hi += 1
+			{
+				sub = rawLoad32(litItems, subBase + ((hi & subMask) << 2))
+				sn = sub & 15
+				p:int64 = 0
+				if (sn > 0) and (sn <= 11)
+				{
+					p = packFastLitEntry((sub >> 4) - 1, sn, lbaseitems, lextraitems)
+				}
+				rawStore32(litFast, (i + (hi << 9)) << 2, p)
+			}
+		}
+	}
+}
+
+fn buildFastDistTable(distItems:uint64, distFast:uint64, dbaseitems:uint64, dextraitems:uint64)
+{
+	for i = 0; i < 512; i += 1
+	{
+		e = rawLoad16(distItems, i << 1)
+		n = e & 15
+		if n != 0
+		{
+			d = (e >> 4) - 1
+			packed:int64 = 0
+			if d <= 29
+			{
+				db = rawLoad64(dbaseitems, d << 3)
+				de = rawLoad64(dextraitems, d << 3)
+				packed = (db << 9) | ((n + de) << 4) | n
+			}
+			rawStore32(distFast, i << 2, packed)
+			rawStore32(distFast, (i + 512) << 2, packed)
+		}
+		else if e == 0
+		{
+			rawStore32(distFast, i << 2, 0)
+			rawStore32(distFast, (i + 512) << 2, 0)
+		}
+		else
+		{
+			desc = rawLoad32(distItems, 1024 + (((e >> 4) - 1) << 2))
+			width = desc & 15
+			subMask = (1 << width) - 1
+			subBase = desc >> 4
+			for hi = 0; hi < 2; hi += 1
+			{
+				sub = rawLoad32(distItems, subBase + ((hi & subMask) << 2))
+				sn = sub & 15
+				p:int64 = 0
+				if (sn > 0) and (sn <= 10)
+				{
+					d = (sub >> 4) - 1
+					if d <= 29
+					{
+						db = rawLoad64(dbaseitems, d << 3)
+						de = rawLoad64(dextraitems, d << 3)
+						p = (db << 9) | ((sn + de) << 4) | sn
+					}
+				}
+				rawStore32(distFast, (i + (hi << 9)) << 2, p)
+			}
+		}
+	}
+}
+
+fn buildFastLitFromLengths(lenItems:uint64, nlen:int64, litFast:uint64, scratch:uint64, lbaseitems:uint64, lextraitems:uint64) error
+{
+	countItems = scratch
+	codesItems = scratch + uint(16 * 8)
+	for z = 0; z < 16; z += 1
+	{
+		rawStore64(countItems, z << 3, 0)
+	}
+	used:int64 = 0
+	for i = 0; i < nlen; i += 1
+	{
+		l = rawLoad64(lenItems, i << 3)
+		if (l < 0) or (l > 15)
+		{
+			ret error(dfdeflateMehLiteralStdlibGzipGzipMeh004)
+		}
+		if l > 0
+		{
+			rawStore64(countItems, l << 3, rawLoad64(countItems, l << 3) + 1)
+			used += 1
+		}
+	}
+	if used == 0
+	{
+		ret error(dfdeflateMehLiteralStdlibGzipGzipMeh005)
+	}
+	left:int64 = 1
+	code:int64 = 0
+	for l = 1; l <= 15; l += 1
+	{
+		c = rawLoad64(countItems, l << 3)
+		left = (left << 1) - c
+		if left < 0
+		{
+			ret error(dfdeflateMehLiteralStdlibGzipGzipMeh006)
+		}
+		rawStore64(codesItems, l << 3, code)
+		code = (code + c) << 1
+	}
+	if !((used == 1) and (rawLoad64(countItems, 8) == 1)) and (left != 0)
+	{
+		ret error(dfdeflateMehLiteralStdlibGzipGzipMeh007)
+	}
+	for z = 0; z < (2048 * 4); z += 8
+	{
+		rawStore64(litFast, z, 0)
+	}
+	for i = 0; i < nlen; i += 1
+	{
+		l = rawLoad64(lenItems, i << 3)
+		if l > 0
+		{
+			c = rawLoad64(codesItems, l << 3)
+			rawStore64(codesItems, l << 3, c + 1)
+			if l <= 11
+			{
+				packed = packFastLitEntry(i, l, lbaseitems, lextraitems)
+				prefix = ReverseN(c, l)
+				step = 1 << l
+				for prefix < 2048
+				{
+					rawStore32(litFast, prefix << 2, packed)
+					prefix += step
+				}
+			}
+		}
+	}
+	ret nil
+}
+
+fn buildFastDistFromLengths(lenItems:uint64, nlen:int64, distFast:uint64, scratch:uint64, dbaseitems:uint64, dextraitems:uint64) error
+{
+	countItems = scratch
+	codesItems = scratch + uint(16 * 8)
+	for z = 0; z < 16; z += 1
+	{
+		rawStore64(countItems, z << 3, 0)
+	}
+	used:int64 = 0
+	for i = 0; i < nlen; i += 1
+	{
+		l = rawLoad64(lenItems, i << 3)
+		if (l < 0) or (l > 15)
+		{
+			ret error(dfdeflateMehLiteralStdlibGzipGzipMeh004)
+		}
+		if l > 0
+		{
+			rawStore64(countItems, l << 3, rawLoad64(countItems, l << 3) + 1)
+			used += 1
+		}
+	}
+	for z = 0; z < (1024 * 4); z += 8
+	{
+		rawStore64(distFast, z, 0)
+	}
+	if used == 0
+	{
+		ret nil
+	}
+	left:int64 = 1
+	code:int64 = 0
+	for l = 1; l <= 15; l += 1
+	{
+		c = rawLoad64(countItems, l << 3)
+		left = (left << 1) - c
+		if left < 0
+		{
+			ret error(dfdeflateMehLiteralStdlibGzipGzipMeh006)
+		}
+		rawStore64(codesItems, l << 3, code)
+		code = (code + c) << 1
+	}
+	if !((used == 1) and (rawLoad64(countItems, 8) == 1)) and (left != 0)
+	{
+		ret error(dfdeflateMehLiteralStdlibGzipGzipMeh007)
+	}
+	for d = 0; d < nlen; d += 1
+	{
+		l = rawLoad64(lenItems, d << 3)
+		if l > 0
+		{
+			c = rawLoad64(codesItems, l << 3)
+			rawStore64(codesItems, l << 3, c + 1)
+			if (l <= 10) and (d <= 29)
+			{
+				db = rawLoad64(dbaseitems, d << 3)
+				de = rawLoad64(dextraitems, d << 3)
+				packed = (db << 9) | ((l + de) << 4) | l
+				prefix = ReverseN(c, l)
+				step = 1 << l
+				for prefix < 1024
+				{
+					rawStore32(distFast, prefix << 2, packed)
+					prefix += step
+				}
+			}
+		}
+	}
+	ret nil
+}
+
+// inflateCodesFast runs the call-free hot Huffman literal/match loop using
+// packed 32-bit lookup tables (bits[0..3]=len, bits[4..7]=extra, bits[8..]=val)
+// so all hot pointers and bit-buffer state stay in registers with zero spills.
+// Return values:
+//   0    -> end of block (sym == 256)
+//   1    -> fall back to slow path for next symbol
+//  >= 3  -> long distance code (dn == 0) with already-decoded match length
+//  -3    -> distance beyond output
+//  -4    -> distance beyond window
+fn inflateCodesFastScalar(braddr:uint64, outaddr:uint64, litFast:uint64, distFast:uint64, litItems:uint64, window:int64, limit:int64) int64
+{
+	outlen = rawLoad64(outaddr, 8)
+	outcap = rawLoad64(outaddr, 16)
+	outitems = rawLoadPtr(outaddr, 24)
+	nbits = rawLoad64(braddr, 32)
+	acc = uint(rawLoad64(braddr, 24))
+	pos = rawLoad64(braddr, 16)
+	data = rawLoadPtr(braddr, 8)
+	dataItems = rawLoadPtr(data, 24)
+	fastDataLimit = rawLoad64(data, 8) - 16
+	fastOutLimit = outcap - 266
+	if (limit - 266) < fastOutLimit
+	{
+		fastOutLimit = limit - 266
+	}
+	status:int64 = 1
+	for (pos <= fastDataLimit) and (outlen <= fastOutLimit)
+	{
+		if nbits < 40
+		{
+			acc = acc | (uint(rawLoad64(dataItems, pos)) << uint(nbits))
+			pos += (63 - nbits) >> 3
+			nbits = nbits | 56
+		}
+
+		entry = rawLoad32(litFast, (int(acc) & 0x7FF) << 2)
+		n = entry & 15
+		if n != 0
+		{
+			acc = acc >> uint(n)
+			nbits -= n
+			val = entry >> 9
+			if val < 256
+			{
+				rawStore8(outitems, outlen, val)
+				outlen += 1
+				// Speculatively decode a second literal from the same bit buffer
+				// without returning to the loop header.
+				entry2 = rawLoad32(litFast, (int(acc) & 0x7FF) << 2)
+				n2 = entry2 & 15
+				val2 = entry2 >> 9
+				if (n2 != 0) and (val2 < 256)
+				{
+					acc = acc >> uint(n2)
+					nbits -= n2
+					rawStore8(outitems, outlen, val2)
+					outlen += 1
+				}
+				continue
+			}
+			if val == 256
+			{
+				status = 0
+				break
+			}
+			extraBits = ((entry >> 4) & 31) - n
+			extra = int(acc) & ((1 << extraBits) - 1)
+			acc = acc >> uint(extraBits)
+			nbits -= extraBits
+			length = (val - 257) + extra
+
+			dentry = rawLoad32(distFast, (int(acc) & 0x3FF) << 2)
+			dn = dentry & 15
+			if dn == 0
+			{
+				status = length
+				break
+			}
+			acc = acc >> uint(dn)
+			nbits -= dn
+			dextraBits = ((dentry >> 4) & 31) - dn
+			de = int(acc) & ((1 << dextraBits) - 1)
+			acc = acc >> uint(dextraBits)
+			nbits -= dextraBits
+			distance = (dentry >> 9) + de
+			if (distance > outlen) or (distance > window)
+			{
+				if distance > outlen
+				{
+					status = -3
+				}
+				else
+				{
+					status = -4
+				}
+				break
+			}
+			dst = outitems + uint(outlen)
+			src = dst - uint(distance)
+			if distance >= 8
+			{
+				rawStore64(dst, 0, rawLoad64(src, 0))
+				rawStore64(dst, 8, rawLoad64(src, 8))
+				if length > 16
+				{
+					ci:int64 = 16
+					for ci < length
+					{
+						rawStore64(dst, ci, rawLoad64(src, ci))
+						rawStore64(dst, ci + 8, rawLoad64(src, ci + 8))
+						ci += 16
+					}
+				}
+			}
+			else if distance == 1
+			{
+				pat = rawLoad8(src, 0) * 0x0101010101010101
+				rawStore64(dst, 0, pat)
+				rawStore64(dst, 8, pat)
+				if length > 16
+				{
+					ci:int64 = 16
+					for ci < length
+					{
+						rawStore64(dst, ci, pat)
+						rawStore64(dst, ci + 8, pat)
+						ci += 16
+					}
+				}
+			}
+			else
+			{
+				ci:int64 = 0
+				for ci < length
+				{
+					rawStore8(dst, ci, rawLoad8(src, ci))
+					ci += 1
+				}
+			}
+			outlen += length
+		}
+		else
+		{
+			if litItems == 0
+			{
+				break
+			}
+			root = rawLoad16(litItems, (int(acc) & 0x1FF) << 1)
+			if (root == 0) or ((root & 15) != 0)
+			{
+				break
+			}
+			desc = rawLoad32(litItems, 1024 + (((root >> 4) - 1) << 2))
+			width = desc & 15
+			sub = rawLoad32(litItems, (desc >> 4) + ((int(acc >> uint(9)) & ((1 << width) - 1)) << 2))
+			sn = sub & 15
+			ssym = (sub >> 4) - 1
+			if (sn == 0) or (ssym >= 256)
+			{
+				break
+			}
+			acc = acc >> uint(sn)
+			nbits -= sn
+			rawStore8(outitems, outlen, ssym)
+			outlen += 1
+		}
+	}
+	rawStore64(braddr, 16, pos)
+	rawStore64(braddr, 24, int(acc))
+	rawStore64(braddr, 32, nbits)
+	rawStore64(outaddr, 8, outlen)
+	ret status
+}
+
+// InflateCodes runs the literal/length-distance loop for a Huffman-coded
+// block until the blockEnd-of-block symbol.
+fn InflateCodes(br:BitReader, lit:Huffman, dist:Huffman, out:[]byte, lbase:[]int64, lextra:[]int64, dbase:[]int64, dextra:[]int64, limit:int64) error
+{
+	ret InflateCodesWithScratch(br, lit, dist, out, lbase, lextra, dbase, dextra, limit, nil, nil)
+}
+
+fn InflateCodesWithScratch(br:BitReader, lit:Huffman, dist:Huffman, out:[]byte, lbase:[]int64, lextra:[]int64, dbase:[]int64, dextra:[]int64, limit:int64, litFastBuf:[]byte, distFastBuf:[]byte) error
+{
+	ret inflateCodesCore(br, lit, dist, out, lbase, lextra, dbase, dextra, limit, litFastBuf, distFastBuf, nil, 0, 0)
+}
+
+fn inflateCodesCore(br:BitReader, lit:Huffman, dist:Huffman, out:[]byte, lbase:[]int64, lextra:[]int64, dbase:[]int64, dextra:[]int64, limit:int64, litFastBuf:[]byte, distFastBuf:[]byte, lazyWS:InflateWorkspace, lazyHlit:int64, lazyHdist:int64) error
+{
+	lbaseitems = rawLoadPtr(rawAddr(lbase), 24)
+	lextraitems = rawLoadPtr(rawAddr(lextra), 24)
+	dbaseitems = rawLoadPtr(rawAddr(dbase), 24)
+	// These private RFC tables remain alive and unchanged for this call.
+	// Symbols are range-checked before the corresponding item reads.
+	dextraitems = rawLoadPtr(rawAddr(dextra), 24)
+	braddr = rawAddr(br)
+	litItems:uint64 = 0
+	distItems:uint64 = 0
+	litFast:uint64 = 0
+	distFast:uint64 = 0
+	if lazyWS != nil
+	{
+		litFast = rawLoadPtr(rawAddr(litFastBuf), 24)
+		distFast = rawLoadPtr(rawAddr(distFastBuf), 24)
+	}
+	else
+	{
+		litTable = rawLoadPtr(rawAddr(lit), 24)
+		if litTable != 0
+		{
+			litItems = rawLoadPtr(litTable, 24)
+		}
+		distTable = rawLoadPtr(rawAddr(dist), 24)
+		if distTable != 0
+		{
+			distItems = rawLoadPtr(distTable, 24)
+		}
+		if (litItems != 0) and (distItems != 0)
+		{
+			if litFastBuf == nil
+			{
+				litFastBuf = bytes(2048 * 4)
+			}
+			if (distFastBuf == nil) or (len(distFastBuf) < (1024 * 4))
+			{
+				distFastBuf = bytes(1024 * 4)
+			}
+			litFast = rawLoadPtr(rawAddr(litFastBuf), 24)
+			distFast = rawLoadPtr(rawAddr(distFastBuf), 24)
+			buildFastLitTable(litItems, litFast, lbaseitems, lextraitems)
+			buildFastDistTable(distItems, distFast, dbaseitems, dextraitems)
+		}
+	}
+	outaddr = rawAddr(out)
+	outlen = rawLoad64(outaddr, 8)
+	outcap = rawLoad64(outaddr, 16)
+	outitems = rawLoadPtr(outaddr, 24)
+	acc = uint(rawLoad64(braddr, 24))
+	nbits = rawLoad64(braddr, 32)
+	pos = rawLoad64(braddr, 16)
+	data = rawLoadPtr(braddr, 8)
+	dataItems = rawLoadPtr(data, 24)
+	dataLength = rawLoad64(data, 8)
+	window = br.window
+	for
+	{
+		if (litFast != 0) and (distFast != 0)
+		{
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, int(acc))
+			rawStore64(braddr, 32, nbits)
+			rawStore64(outaddr, 8, outlen)
+			status = inflateCodesFast(braddr, outaddr, litFast, distFast, litItems, window, limit)
+			if status == 0
+			{
+				ret nil
+			}
+			if status == -3
+			{
+				ret error(inflateErrorDistanceBeyondOutput)
+			}
+			if status == -4
+			{
+				ret error(inflateErrorDistanceBeyondWindow)
+			}
+			outlen = rawLoad64(outaddr, 8)
+			acc = uint(rawLoad64(braddr, 24))
+			nbits = rawLoad64(braddr, 32)
+			pos = rawLoad64(braddr, 16)
+			if lit == nil
+			{
+				lenItems = rawLoadPtr(rawAddr(lazyWS.lenBuf), 24)
+				be = lazyWS.lit.buildRaw(lenItems, lazyHlit, false)
+				if be != nil
+				{
+					ret be
+				}
+				be = lazyWS.dist.buildRaw(lenItems + uint(lazyHlit << 3), lazyHdist, true)
+				if be != nil
+				{
+					ret be
+				}
+				lit = lazyWS.lit
+				dist = lazyWS.dist
+				litTable = rawLoadPtr(rawAddr(lit), 24)
+				if litTable != 0
+				{
+					litItems = rawLoadPtr(litTable, 24)
+				}
+				distTable = rawLoadPtr(rawAddr(dist), 24)
+				if distTable != 0
+				{
+					distItems = rawLoadPtr(distTable, 24)
+				}
+			}
+			if status >= 3
+			{
+				length = status
+				d = HuffmanDecodeLong(distItems, braddr)
+				if d == -2
+				{
+					d = dist.decode(br)
+				}
+				if br.err != nil
+				{
+					ret br.err
+				}
+				if d < 0
+				{
+					ret dist.err
+				}
+				acc = uint(rawLoad64(braddr, 24))
+				nbits = rawLoad64(braddr, 32)
+				pos = rawLoad64(braddr, 16)
+				data = rawLoadPtr(braddr, 8)
+				dataItems = rawLoadPtr(data, 24)
+				dataLength = rawLoad64(data, 8)
+				if d > 29
+				{
+					rawStore64(braddr, 16, pos)
+					rawStore64(braddr, 24, int(acc))
+					rawStore64(braddr, 32, nbits)
+					ret error(inflateErrorDistanceCode)
+				}
+				dextraBits = rawLoad64(dextraitems, d << 3)
+				de:int64 = 0
+				if dextraBits > 0
+				{
+					if (nbits < dextraBits) and ((pos + 4) <= dataLength)
+					{
+						acc = acc | (uint(rawLoad32(dataItems, pos)) << uint(nbits))
+						pos += 4
+						nbits += 32
+					}
+					if nbits >= dextraBits
+					{
+						de = int(acc) & ((1 << dextraBits) - 1)
+						acc = acc >> uint(dextraBits)
+						nbits -= dextraBits
+					}
+					else
+					{
+						acc = acc & ((uint(1) << uint(nbits)) - uint(1))
+						rawStore64(braddr, 16, pos)
+						rawStore64(braddr, 24, int(acc))
+						rawStore64(braddr, 32, nbits)
+						de = br.bits(dextraBits)
+						if br.err != nil
+						{
+							ret br.err
+						}
+						acc = uint(rawLoad64(braddr, 24))
+						nbits = rawLoad64(braddr, 32)
+						pos = rawLoad64(braddr, 16)
+						data = rawLoadPtr(braddr, 8)
+						dataItems = rawLoadPtr(data, 24)
+						dataLength = rawLoad64(data, 8)
+					}
+				}
+				distance = rawLoad64(dbaseitems, d << 3) + de
+				if (distance > outlen) or (distance > window)
+				{
+					rawStore64(braddr, 16, pos)
+					rawStore64(braddr, 24, int(acc))
+					rawStore64(braddr, 32, nbits)
+					if distance > outlen
+					{
+						ret error(inflateErrorDistanceBeyondOutput)
+					}
+					ret error(inflateErrorDistanceBeyondWindow)
+				}
+				InflateCopyMatch(outitems, outlen, length, distance)
+				outlen += length
+				continue
+			}
+		}
+		if nbits <= 24 and pos + 4 <= dataLength
+		{
+			acc = acc | (uint(rawLoad32(dataItems, pos)) << uint(nbits))
+			pos += 4
+			nbits += 32
+		}
+		sym:int64 = -2
+		if litItems != 0
+		{
+			entry = rawLoad16(litItems, int(acc & uint(0x1FF)) * 2)
+			n = entry & 15
+			if n != 0 and n <= nbits
+			{
+				acc = acc >> uint(n)
+				nbits -= n
+				sym = (entry >> 4) - 1
+			}
+		}
+		if sym == -2
+		{
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, int(acc))
+			rawStore64(braddr, 32, nbits)
+			if litItems != 0
+			{
+				sym = HuffmanDecodeLong(litItems, braddr)
+			}
+			if sym == -2
+			{
+				sym = lit.decode(br)
+			}
+			if br.err != nil
+			{
+				ret br.err
+			}
+			if sym < 0
+			{
+				ret lit.err
+			}
+			acc = uint(rawLoad64(braddr, 24))
+			nbits = rawLoad64(braddr, 32)
+			pos = rawLoad64(braddr, 16)
+			data = rawLoadPtr(braddr, 8)
+			dataItems = rawLoadPtr(data, 24)
+			dataLength = rawLoad64(data, 8)
+		}
+		if sym < 256
+		{
+			length = outlen
+			if length >= outcap
+			{
+				bytesGrow(outaddr, length)
+				outaddr = rawAddr(out)
+				outcap = rawLoad64(outaddr, 16)
+				outitems = rawLoadPtr(outaddr, 24)
+			}
+			rawStore8(outitems, length, sym)
+			outlen = length + 1
+			if outlen > limit
+			{
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				ret error(inflateErrorOutputLimit)
+			}
+			continue
+		}
+		if sym == 256
+		{
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, int(acc))
+			rawStore64(braddr, 32, nbits)
+			rawStore64(outaddr, 8, outlen)
+			ret nil
+		}
+		if sym > 285
+		{
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, int(acc))
+			rawStore64(braddr, 32, nbits)
+			ret error(inflateErrorLengthCode)
+		}
+		lc = sym - 257
+		extraBits = rawLoad64(lextraitems, lc * 8)
+		extra:int64 = 0
+		if extraBits > 0
+		{
+			if nbits >= extraBits
+			{
+				extra = int(acc) & ((1 << extraBits) - 1)
+				acc = acc >> uint(extraBits)
+				nbits -= extraBits
+			}
+			else
+			{
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				extra = br.bits(extraBits)
+				if br.err != nil
+				{
+					ret br.err
+				}
+				acc = uint(rawLoad64(braddr, 24))
+				nbits = rawLoad64(braddr, 32)
+				pos = rawLoad64(braddr, 16)
+				data = rawLoadPtr(braddr, 8)
+				dataItems = rawLoadPtr(data, 24)
+				dataLength = rawLoad64(data, 8)
+			}
+		}
+		length = rawLoad64(lbaseitems, lc * 8) + extra
+		if nbits <= 24 and pos + 4 <= dataLength
+		{
+			acc = acc | (uint(rawLoad32(dataItems, pos)) << uint(nbits))
+			pos += 4
+			nbits += 32
+		}
+		d:int64 = -2
+		if distItems != 0
+		{
+			entry = rawLoad16(distItems, int(acc & uint(0x1FF)) * 2)
+			n = entry & 15
+			if n != 0 and n <= nbits
+			{
+				acc = acc >> uint(n)
+				nbits -= n
+				d = (entry >> 4) - 1
+			}
+		}
+		if d == -2
+		{
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, int(acc))
+			rawStore64(braddr, 32, nbits)
+			if distItems != 0
+			{
+				d = HuffmanDecodeLong(distItems, braddr)
+			}
+			if d == -2
+			{
+				d = dist.decode(br)
+			}
+			if br.err != nil
+			{
+				ret br.err
+			}
+			if d < 0
+			{
+				ret dist.err
+			}
+			acc = uint(rawLoad64(braddr, 24))
+			nbits = rawLoad64(braddr, 32)
+			pos = rawLoad64(braddr, 16)
+			data = rawLoadPtr(braddr, 8)
+			dataItems = rawLoadPtr(data, 24)
+			dataLength = rawLoad64(data, 8)
+		}
+		if d > 29
+		{
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, int(acc))
+			rawStore64(braddr, 32, nbits)
+			ret error(inflateErrorDistanceCode)
+		}
+		extraBits = rawLoad64(dextraitems, d * 8)
+		de:int64 = 0
+		if extraBits > 0
+		{
+			if nbits >= extraBits
+			{
+				de = int(acc) & ((1 << extraBits) - 1)
+				acc = acc >> uint(extraBits)
+				nbits -= extraBits
+			}
+			else
+			{
+				rawStore64(braddr, 16, pos)
+				rawStore64(braddr, 24, int(acc))
+				rawStore64(braddr, 32, nbits)
+				de = br.bits(extraBits)
+				if br.err != nil
+				{
+					ret br.err
+				}
+				acc = uint(rawLoad64(braddr, 24))
+				nbits = rawLoad64(braddr, 32)
+				pos = rawLoad64(braddr, 16)
+				data = rawLoadPtr(braddr, 8)
+				dataItems = rawLoadPtr(data, 24)
+				dataLength = rawLoad64(data, 8)
+			}
+		}
+		distance = rawLoad64(dbaseitems, d * 8) + de
+		start = outlen
+		if distance > start or distance > window
+		{
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, int(acc))
+			rawStore64(braddr, 32, nbits)
+			if distance > start
+			{
+				ret error(inflateErrorDistanceBeyondOutput)
+			}
+			ret error(inflateErrorDistanceBeyondWindow)
+		}
+		if outlen > limit - length
+		{
+			rawStore64(braddr, 16, pos)
+			rawStore64(braddr, 24, int(acc))
+			rawStore64(braddr, 32, nbits)
+			ret error(inflateErrorOutputLimit)
+		}
+		newLength = start + length
+		if newLength > outcap
+		{
+			bytesGrow(outaddr, newLength - 1)
+			outaddr = rawAddr(out)
+			outcap = rawLoad64(outaddr, 16)
+			outitems = rawLoadPtr(outaddr, 24)
+		}
+		InflateCopyMatch(outitems, start, length, distance)
+		outlen = newLength
+	}
+	ret nil
+}
+
+// InflateDynamic reads the code-length trees and the literal/length and
+// distance code lengths, then runs the block.
+fn InflateDynamic(br:BitReader, out:[]byte, limit:int64) error
+{
+	lit, dist, e = ReadDynamicTrees(br)
+	if e != nil
+	{
+		ret e
+	}
+	ret InflateCodes(br, lit, dist, out, LengthBase(), LengthExtra(), DistBase(), DistExtra(), limit)
+}
+
+fn InflateDynamicWithWorkspace(br:BitReader, out:[]byte, lbase:[]int64, lextra:[]int64, dbase:[]int64, dextra:[]int64, limit:int64, ws:InflateWorkspace) error
+{
+	hlit, hdist, e = readDynamicLengthsInto(br, ws)
+	if e != nil
+	{
+		ret e
+	}
+	lenItems = rawLoadPtr(rawAddr(ws.lenBuf), 24)
+	litFast = rawLoadPtr(rawAddr(ws.litFastBuf), 24)
+	distFast = rawLoadPtr(rawAddr(ws.distFastBuf), 24)
+	scratch = rawLoadPtr(rawAddr(ws.treeScratch), 24)
+	lbaseitems = rawLoadPtr(rawAddr(lbase), 24)
+	lextraitems = rawLoadPtr(rawAddr(lextra), 24)
+	dbaseitems = rawLoadPtr(rawAddr(dbase), 24)
+	dextraitems = rawLoadPtr(rawAddr(dextra), 24)
+	e = buildFastLitFromLengths(lenItems, hlit, litFast, scratch, lbaseitems, lextraitems)
+	if e != nil
+	{
+		ret e
+	}
+	e = buildFastDistFromLengths(lenItems + uint(hlit << 3), hdist, distFast, scratch, dbaseitems, dextraitems)
+	if e != nil
+	{
+		ret e
+	}
+	ret inflateCodesCore(br, nil, nil, out, lbase, lextra, dbase, dextra, limit, ws.litFastBuf, ws.distFastBuf, ws, hlit, hdist)
+}
+
+// Inflate decodes a raw DEFLATE stream beginning at byte offset start of
+// data, returning the uncompressed bytes and the byte offset just past the
+// stream (the reader always stops on a byte boundary after the final block).
+fn dfdeflateInflate(data:[]byte, start:int64, out:[]byte, limit:int64, window:int64, FixedLit:Huffman, fixedDist:Huffman) int64, error
+{
+	ws = newInflateWorkspace()
+	ret dfdeflateInflateWithWorkspace(data, start, out, limit, window, FixedLit, fixedDist, ws)
+}
+
+fn dfdeflateInflateWithWorkspace(data:[]byte, start:int64, out:[]byte, limit:int64, window:int64, FixedLit:Huffman, fixedDist:Huffman, ws:InflateWorkspace) int64, error
+{
+	br = new BitReader(data, start)
+	br.window = window
+	e:error = nil
+	lbase = ws.lbase
+	lextra = ws.lextra
+	dbase = ws.dbase
+	dextra = ws.dextra
+	if FixedLit == nil
+	{
+		FixedLit = ws.fixedLit
+		fixedDist = ws.fixedDist
+	}
+	for
+	{
+		bfinal = br.bits(1)
+		if br.err != nil
+		{
+			ret br.pos, br.err
+		}
+		btype = br.bits(2)
+		if br.err != nil
+		{
+			ret br.pos, br.err
+		}
+		match btype
+		{
+			case 0: e = InflateStored(br, out, limit)
+			case 1:
+			{
+				if FixedLit == nil
+				{
+					FixedLit = new Huffman
+					e = FixedLit.build(FixedLitLengths(), false)
+					if e != nil
+					{
+						ret br.pos, e
+					}
+					fixedDist = new Huffman
+					e = fixedDist.build(FixedDistLengths(), true)
+					if e != nil
+					{
+						ret br.pos, e
+					}
+					ws.fixedLit = FixedLit
+					ws.fixedDist = fixedDist
+				}
+				e = InflateCodesWithScratch(br, FixedLit, fixedDist, out, lbase, lextra, dbase, dextra, limit, ws.litFastBuf, ws.distFastBuf)
+			}
+			case 2: e = InflateDynamicWithWorkspace(br, out, lbase, lextra, dbase, dextra, limit, ws)
+			default: ret br.pos, error(inflateErrorReservedBlockType)
+		}
+		if e != nil
+		{
+			ret br.pos, e
+		}
+		if bfinal != 0
+		{
+			break
+		}
+	}
+	br.align()
+	ret br.pos, nil
+}

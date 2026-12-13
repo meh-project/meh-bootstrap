@@ -1,0 +1,295 @@
+@mod mehc
+@inc asm/arm64
+@inc asm/arm64obj
+
+// Reuse the local CFG and liveness solver with physical GPR bits. Only normal
+// ABI caller registers x0..x17 may lose a dead copy/constant. Unknown calls
+// observe every register; stack/memory/flag operations remain.
+fn arm64CopyLivenessOperation(op:Arm64VirtualOperation, calls:map[string]bool)
+{
+	all = uint64(2147483647)
+	effect = op.instruction
+	item = effect.item
+	if item == nil
+	{
+		op.uses = all
+		ret
+	}
+	if item.kind == arm64obj.ItemLabel or item.kind == arm64obj.ItemAlign or item.kind == arm64obj.ItemAddress
+	{
+		ret
+	}
+	i = item.instruction
+	if i == nil
+	{
+		op.uses = all
+		ret
+	}
+	if i.opcode == arm64.BL and item.expression != nil
+	{
+		e = item.expression
+		if e.flavour == arm64obj.Direct and e.addend == 0 and e.subtract == ""
+		{
+			if calls[e.symbol]
+			{
+				// A call need not read scratch registers, but it need not overwrite
+				// them either. Explicit uses after it must still propagate backwards.
+				op.uses = all & ~(uint64(511) << 9)
+				ret
+			}
+			// Under AAPCS64, direct calls never pass arguments in x9..x15.
+			op.uses = all & ~(uint64(127) << 9)
+			ret
+		}
+	}
+	if op.control == 1 or op.control == 2
+	{
+		if op.control == 2 and i.opcode != arm64.BCond
+		{
+			op.uses = arm64RegisterCopyBit(i.rd)
+		}
+		ret
+	}
+	if op.control == 3 and item.expression == nil and i.rn != nil and i.rn.kind == arm64.RegisterGPR and i.rn.number == 30 and i.rn.width == 64
+	{
+		// Keep all result/hidden-result and preserved registers observable.
+		op.uses = all & ~(uint64(511) << 9)
+		ret
+	}
+	if item.expression != nil
+	{
+		if i.opcode == arm64.ADRP and i.rd != nil and i.rd.kind == arm64.RegisterGPR
+		{
+			op.definitions = arm64RegisterCopyBit(i.rd)
+			ret
+		}
+		if i.opcode == arm64.ADDImm and i.rd != nil and i.rd.kind == arm64.RegisterGPR and i.rn != nil and i.rn.kind == arm64.RegisterGPR
+		{
+			op.definitions = arm64RegisterCopyBit(i.rd)
+			op.uses = arm64RegisterCopyBit(i.rn)
+			ret
+		}
+		op.uses = all
+		ret
+	}
+	flagsOnly = i.rd != nil and i.rd.kind == arm64.RegisterZero and (i.opcode == arm64.SUBSImm or i.opcode == arm64.SUBSReg or i.opcode == arm64.ADDSImm or i.opcode == arm64.ADDSReg or i.opcode == arm64.ANDSImm or i.opcode == arm64.ANDSReg)
+	if (i.opcode == arm64.LDP or i.opcode == arm64.STP) and i.memory != nil
+	{
+		if i.opcode == arm64.LDP
+		{
+			op.definitions = arm64RegisterCopyBit(i.rd) | arm64RegisterCopyBit(i.rt2)
+			op.uses = arm64RegisterCopyBit(i.memory.base)
+		}
+		else
+		{
+			op.uses = arm64RegisterCopyBit(i.rd) | arm64RegisterCopyBit(i.rt2) | arm64RegisterCopyBit(i.memory.base)
+		}
+		ret
+	}
+	if (i.opcode == arm64.ADDImm or i.opcode == arm64.SUBImm) and i.rd != nil and i.rn != nil and (i.rd.kind == arm64.RegisterSP or i.rn.kind == arm64.RegisterSP)
+	{
+		op.definitions = arm64RegisterCopyBit(i.rd)
+		op.uses = arm64RegisterCopyBit(i.rn)
+		ret
+	}
+	if effect.kind == Arm64MachineKind.Boundary and !flagsOnly
+	{
+		op.uses = all
+		ret
+	}
+	op.definitions = arm64RegisterCopyBit(effect.destination)
+	for source = [i.rn, i.rm, i.ra, i.rs]
+	{
+		op.uses |= arm64RegisterCopyBit(source)
+	}
+	if effect.kind == Arm64MachineKind.Store or i.opcode == arm64.MOVK
+	{
+		op.uses |= arm64RegisterCopyBit(i.rd)
+	}
+	if i.memory != nil
+	{
+		op.uses |= arm64RegisterCopyBit(i.memory.base) | arm64RegisterCopyBit(i.memory.index)
+	}
+}
+
+fn arm64DeadRegisterCopiesCFG(code:Arm64Code, frameSize:int64) Arm64Code, error
+{
+	ret arm64DeadRegisterCopiesCFGCalls(code, frameSize, new(map[string]bool))
+}
+
+fn arm64DeadRegisterCopiesCFGCalls(code:Arm64Code, frameSize:int64, calls:map[string]bool) Arm64Code, error
+{
+	decoded, err = arm64DecodeLocalCode(code, frameSize)
+	if err != nil
+	{
+		ret code, nil
+	}
+	labels = new(map[string]bool)
+	for effect = decoded
+	{
+		if effect.frameExit != nil
+		{
+			ret code, nil
+		}
+		if effect.label != ""
+		{
+			if labels[effect.label]
+			{
+				ret code, nil
+			}
+			labels[effect.label] = true
+		}
+	}
+	f = arm64BuildDecodedLocalCFG(decoded, frameSize, new([]int64), new([]int64))
+	if f.error != ""
+	{
+		ret code, nil
+	}
+	for op = f.operations
+	{
+		item = op.instruction.item
+		if item != nil
+		{
+			effect = arm64RegisterCopyEffect(item, frameSize)
+			effect.label = op.instruction.label
+			effect.control = op.control
+			effect.target = op.target
+			op.instruction = effect
+		}
+		arm64CopyLivenessOperation(op, calls)
+	}
+	for block = f.blocks
+	{
+		block.uses = 0
+		block.definitions = 0
+		for index = block.first; index < block.end; index += 1
+		{
+			op = f.operations[index]
+			block.uses |= op.uses & ~block.definitions
+			block.definitions |= op.definitions
+		}
+	}
+	if !arm64LocalLiveness(f)
+	{
+		ret code, nil
+	}
+	keep = new([]bool)
+	for _ = f.operations
+	{
+		append(keep, true)
+	}
+	for block = f.blocks
+	{
+		live = block.liveOut
+		for index = block.end - 1; index >= block.first; index -= 1
+		{
+			op = f.operations[index]
+			effect = op.instruction
+			item = effect.item
+			if item != nil and item.instruction != nil
+			{
+				i = item.instruction
+				destination = i.rd
+				removable = (effect.kind == Arm64MachineKind.Copy and i.opcode == arm64.ORRReg) or i.opcode == arm64.MOVZ or i.opcode == arm64.MOVN or i.opcode == arm64.MOVK
+				if removable and destination != nil and destination.kind == arm64.RegisterGPR and destination.number >= 0 and destination.number <= 17 and op.definitions != 0 and (live & op.definitions) == 0
+				{
+					keep[index] = false
+					continue
+				}
+			}
+			live = op.uses | (live & ~op.definitions)
+		}
+	}
+	for block = f.blocks
+	{
+		live = block.liveOut
+		for index = block.end - 1; index >= block.first; index -= 1
+		{
+			if !keep[index]
+			{
+				continue
+			}
+			op = f.operations[index]
+			effect = op.instruction
+			item = effect.item
+			if item != nil and item.instruction != nil
+			{
+				i = item.instruction
+				destination = i.rd
+				prevIndex = index - 1
+				for prevIndex >= block.first and !keep[prevIndex]
+				{
+					prevIndex -= 1
+				}
+				// Fold lsl xS, xN, #k (k in 1..3) + add xD, xBase, xS -> add xD, xBase, xN, lsl #k
+				// when xS is dead after the add.
+				if prevIndex >= block.first and i.opcode == arm64.ADDReg and item.expression == nil and i.shift == 0 and i.shiftKind == arm64.LSL and i.rd != nil and i.rd.kind == arm64.RegisterGPR and i.rd.width == 64 and i.rn != nil and i.rn.kind == arm64.RegisterGPR and i.rn.width == 64 and i.rm != nil and i.rm.kind == arm64.RegisterGPR and i.rm.width == 64 and i.rm.number >= 0 and i.rm.number <= 17 and i.rn.number != i.rm.number and (i.rd.number == i.rm.number or (live & (uint64(1) << i.rm.number)) == 0)
+				{
+					prev = f.operations[prevIndex]
+					prevItem = prev.instruction.item
+					if prevItem != nil and prevItem.kind == arm64obj.ItemInstruction and prevItem.expression == nil and prevItem.instruction != nil
+					{
+						prevInst = prevItem.instruction
+						if prevInst.opcode == arm64.UBFM and prevInst.rd != nil and prevInst.rd.kind == arm64.RegisterGPR and prevInst.rd.width == 64 and prevInst.rd.number == i.rm.number and prevInst.rn != nil and prevInst.rn.kind == arm64.RegisterGPR and prevInst.rn.width == 64 and prevInst.shift >= 61 and prevInst.shift <= 63 and prevInst.bit == (prevInst.shift - 1)
+						{
+							folded = new arm64.Instruction
+							folded.opcode = arm64.ADDReg
+							folded.rd = i.rd
+							folded.rn = i.rn
+							folded.rm = prevInst.rn
+							folded.shiftKind = arm64.LSL
+							folded.shift = 64 - prevInst.shift
+							_, encErr = arm64.Encode(folded)
+							if encErr == nil
+							{
+								effect.item = arm64obj.Instruction(folded, nil)
+								op.uses = arm64RegisterCopyBit(folded.rn) | arm64RegisterCopyBit(folded.rm)
+								keep[prevIndex] = false
+							}
+						}
+					}
+				}
+				// Result-destination copy folding: when op writes scratch xS/wS and
+				// the immediately following instruction is mov xD, xS with xS dead
+				// afterwards, retarget op directly to xD/wD and drop the mov.
+				if prevIndex >= block.first and effect.kind == Arm64MachineKind.Copy and i.opcode == arm64.ORRReg and destination != nil and destination.kind == arm64.RegisterGPR and destination.width == 64 and destination.number >= 0 and destination.number <= 27 and destination.number != 18 and effect.source != nil and effect.source.kind == arm64.RegisterGPR and effect.source.width == 64 and effect.source.number >= 0 and effect.source.number <= 17 and effect.source.number != destination.number and (live & (uint64(1) << effect.source.number)) == 0
+				{
+					prev = f.operations[prevIndex]
+					prevEffect = prev.instruction
+					prevItem = prevEffect.item
+					if prevItem != nil and prevItem.kind == arm64obj.ItemInstruction and prevItem.expression == nil and prevItem.instruction != nil and (prevEffect.kind == Arm64MachineKind.Pure or prevEffect.kind == Arm64MachineKind.Load)
+					{
+						prevInst = prevItem.instruction
+						if prevInst.opcode != arm64.MOVK and prevInst.rd != nil and prevInst.rd.kind == arm64.RegisterGPR and prevInst.rd.number == effect.source.number and (prevInst.rd.width == 64 or prevInst.rd.width == 32)
+						{
+							cloned, cloneErr = arm64CopyRegisterInstruction(prevItem)
+							if cloneErr == nil
+							{
+								cloned.instruction.rd = arm64.GPR(destination.number, prevInst.rd.width)
+								_, encErr = arm64.Encode(cloned.instruction)
+								if encErr == nil
+								{
+									prevEffect.item = cloned
+									prevEffect.destination = cloned.instruction.rd
+									prev.definitions = uint64(1) << destination.number
+									keep[index] = false
+									continue
+								}
+							}
+						}
+					}
+				}
+			}
+			live = op.uses | (live & ~op.definitions)
+		}
+	}
+	output = new([]arm64obj.Item)
+	for index, op = f.operations
+	{
+		if keep[index] and op.instruction.item != nil
+		{
+			append(output, op.instruction.item)
+		}
+	}
+	ret arm64CodeItems(output), nil
+}

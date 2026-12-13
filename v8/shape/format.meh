@@ -1,0 +1,123 @@
+@mod shape
+// mehc shape: format Meh source the one true way. By default each file is
+// rewritten in place, -d prints a diff, -l lists files that need formatting
+// (and exits 1 when any do), -p prints to stdout, and -h prints this summary.
+// -P rewrites bare calls that discard a return into `_ = call()` and -r
+// processes whole directories. Files that do not parse are reported on stderr
+// and make the exit code 1, but never crash.
+//
+// The @inc fixer: names used but not declared locally and not exported by an
+// imported module are looked up in the stdlib
+// symbol table (index.meh); missing stdlib imports are reported and, when
+// rewriting, inserted with the other directives at the top of the file.
+@inc args
+@inc os
+@inc sort
+@inc strings
+
+enum ShapeMode
+{
+	Write
+	List
+	Diff
+	Print
+}
+
+class ShapeRun
+{
+	mode:ShapeMode
+	fixImports:bool
+	fixCase:bool
+	paranoid:bool
+	dirCache:map[string][]ParsedDirFile
+
+	fn init()
+	{
+		self.dirCache = new(map[string][]ParsedDirFile)
+	}
+}
+
+fn AddFormatFlags(opt:args.Command)
+{
+	opt.addFlag("d", "", "print a diff instead of rewriting")
+	opt.addFlag("l", "", "list files that need formatting, exit 1 if any")
+	opt.addFlag("p", "", "print the formatted text to stdout")
+	opt.addFlag("F", "", "format only: skip fixing missing imports")
+	opt.addFlag("c", "", "correct case typos in calls: rewrite a bare call to the case-flipped name when that is the only matching declaration")
+	opt.addFlag("P", "paranoid", "rewrite bare calls that discard a return to _ = call(), leaving co spawns and void calls alone")
+	opt.addFlag("r", "recursive", "process directories recursively, formatting every .meh file under them")
+	opt.addFlag("V", "version", "print the version and exit")
+	opt.addPosList("files", "files to format")
+}
+
+fn Format(opt:args.ArgParser) int64
+{
+	run = new ShapeRun
+	run.mode = ShapeMode.Write
+	if opt.getBool("l")
+	{
+		run.mode = ShapeMode.List
+	}
+	else if opt.getBool("d")
+	{
+		run.mode = ShapeMode.Diff
+	}
+	else if opt.getBool("p")
+	{
+		run.mode = ShapeMode.Print
+	}
+	run.fixImports = !opt.getBool("F")
+	run.fixCase = opt.getBool("c")
+	run.paranoid = opt.getBool("P")
+	workerList, isWorker = os.Getenv("MEH_SHAPE_WORKER")
+	if isWorker and len(workerList) > 0
+	{
+		data, re = os.Readfile(workerList)
+		if re != nil
+		{
+			eprintln("mehc shape: {}: {}", workerList, re)
+			ret 1
+		}
+		shard = new([]string)
+		for line = strings.Split(data, "\n")
+		{
+			if len(line) > 0
+			{
+				append(shard, line)
+			}
+		}
+		if run.formatFilesSequential(shard) > 0
+		{
+			ret 1
+		}
+		ret 0
+	}
+	recursive = opt.getBool("r")
+	files = opt.getPosStrList("files")
+	if len(files) == 0
+	{
+		println(opt.help())
+		ret 1
+	}
+	expanded = new([]string)
+	for path = files
+	{
+		if path == "-"
+		{
+			append(expanded, path)
+		}
+		else if recursive
+		{
+			collectFiles(path, expanded)
+		}
+		else
+		{
+			append(expanded, path)
+		}
+	}
+	if recursive
+	{
+		sort.Sort(expanded)
+	}
+	ret run.formatFiles(expanded)
+}

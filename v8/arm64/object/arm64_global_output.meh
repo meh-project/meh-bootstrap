@@ -1,0 +1,62 @@
+@mod mehc
+@inc object/macho
+@inc check
+
+fn arm64GlobalOutput(s:Arm64State, o:BuildOptions) error
+{
+	included = new(map[string]bool)
+	keys = new([]string)
+	for key, _ = s.usedGlobals
+	{
+		included[key] = true
+		append(keys, key)
+	}
+	// ENCL v1/v2 forbids code-to-data relocations, so module globals read via
+	// the startup data base are unreferenced from code and must be retained.
+	if s.pookaObject and o.outputFormat == "encl"
+	{
+		for key, _ = s.globalNodes
+		{
+			if !included[key] and !s.importedGlobals[key] and s.globalModules[key] != "runtime"
+			{
+				included[key] = true
+				append(keys, key)
+			}
+		}
+	}
+	if s.pookaObject
+	{
+		keys = check.SortStrings(keys)
+	}
+	for key = keys
+	{
+		declaration = s.globalNodes[key]
+		if s.importedGlobals[key]
+		{
+			continue
+		}
+		t = s.globalTypes[key]
+		if declaration == nil or !arm64GlobalValueType(t, s)
+		{
+			if declaration != nil
+			{
+				s.sourcePath = declaration.source
+				s.sourceLine = declaration.line
+			}
+			ret error(arm64GlobalDiagnostic(key, s))
+		}
+		data, err = arm64GlobalStorage(key, declaration, t, s)
+		if err != nil
+		{
+			ret err
+		}
+		runtimeArchive = arm64RuntimeArchive(o)
+		symbol = new macho.Symbol
+		symbol.name = "_var." + key
+		symbol.kind = macho.SymbolSection
+		symbol.external = !s.libraryMode or (o.libraryWholeObject and (!runtimeArchive or s.globalModules[key] == "runtime"))
+		append(s.dataSymbols, symbol)
+		append(s.dataSections, data)
+	}
+	ret nil
+}

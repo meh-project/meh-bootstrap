@@ -1,0 +1,107 @@
+@mod crypto
+@inc runtime
+
+// SHA-2 primitives.  The implementation deliberately keeps all state in
+// fixed-width unsigned values: overflow is the word-size reduction required
+// by FIPS 180-4, not an error condition.
+
+// SHA224 returns the SHA-224 digest of data.
+fn SHA224(data:[]byte) []byte
+{
+	ret sha2(data, 224)
+}
+// SHA256 returns the SHA-256 digest of data.
+fn SHA256(data:[]byte) []byte
+{
+	ret sha256Digest(data, 0, len(data), nil, 0)
+}
+
+// SHA256RangeInto writes the digest of count bytes at start into 32 bytes at
+// offset. Invalid extents return false before any bytes are written.
+fn SHA256RangeInto(data:[]byte, start:int64, count:int64, output:[]byte, offset:int64) bool
+{
+	if start < 0 or count < 0 or start > len(data) or count > len(data) - start or offset < 0 or offset > len(output) or 32 > len(output) - offset { ret false }
+	_ = sha256Digest(data, start, count, output, offset)
+	ret true
+}
+
+fn sha256PortableDigest(data:[]byte, start:int64, count:int64, output:[]byte, offset:int64) []byte
+{
+	if start != 0 or count != len(data) { data = data[start:start + count] }
+	digest = sha2(data, 256)
+	if output == nil { ret digest }
+	_ = runtime.CopyBytes(output, offset, digest, 0, 32)
+	ret output
+}
+
+// SHA384 returns the SHA-384 digest of data.
+fn SHA384(data:[]byte) []byte
+{
+	ret sha2(data, 384)
+}
+// SHA512 returns the SHA-512 digest of data.
+fn SHA512(data:[]byte) []byte
+{
+	ret sha2(data, 512)
+}
+
+// Sha256 and Sha512 provide an incremental interface.  The retained input is
+// intentionally private; it keeps the API useful immediately while the
+// block-wise implementation remains a pure, easy-to-audit function.
+// Sha256 provides incremental SHA-256 hashing.
+class Sha256
+{
+	data:[]byte
+
+	fn init()
+	{
+		self.data = new([]byte)
+	}
+
+	fn write(data:[]byte)
+	{
+		for i = 0; i < len(data); i += 1
+		{
+			append(self.data, data[i])
+		}
+	}
+
+	fn sum() []byte
+	{
+		ret SHA256(self.data)
+	}
+
+	fn reset()
+	{
+		self.data = new([]byte)
+	}
+}
+
+// Sha512 provides incremental SHA-512 hashing.
+class Sha512
+{
+	data:[]byte
+
+	fn init()
+	{
+		self.data = new([]byte)
+	}
+
+	fn write(data:[]byte)
+	{
+		for i = 0; i < len(data); i += 1
+		{
+			append(self.data, data[i])
+		}
+	}
+
+	fn sum() []byte
+	{
+		ret SHA512(self.data)
+	}
+
+	fn reset()
+	{
+		self.data = new([]byte)
+	}
+}

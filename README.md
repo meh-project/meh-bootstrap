@@ -14,12 +14,13 @@ cd meh
 ```
 
 `start.sh` takes no arguments and never installs anything. It builds v0 (C++),
-then the contiguous frozen v1 through v4 sources. Only completed executables are
+then the contiguous frozen v1 through v8 sources. Only completed executables are
 promoted to `mehc`; intermediates and fresh caches stay under ignored `build/`.
 Old build artefacts are retained; the relocated CMake build uses
 `build/standalone-v0`. Each self-hosted executable embeds its runtime and stdlib.
-The v3 build alone selects LLVM, profile symbols and no optimisation; Darwin
-also requires macOS 15.0. Other generations use the builder's host default.
+The v3 build selects LLVM, profile symbols and no optimisation (and macOS 15.0 on
+Darwin); v5 enables `--runtime=full`; v7 uses v6's runtime; v8 runs single-process
+(`MEHPROCS=1`). Other generations use the builder's host default.
 
 The final compiler builds the current checkout.
 Use `MEH_PREFIX` or `mehc install --prefix PATH` for an isolated installation.
@@ -29,7 +30,7 @@ when the two checkouts are elsewhere. Explicit compiler overrides still apply.
 Frozen sources must not track live development. Preserve the next verified
 source/stdlib pair before compatibility breaks, including manifests and platform
 assets. See [SNAPSHOT.md](SNAPSHOT.md) for source commits and acceptance evidence.
-The v4 snapshot comes from compiler release **v0.78.0**.
+The v8 snapshot comes from compiler release **v0.88.0**.
 
 Run standalone regressions after `start.sh`:
 

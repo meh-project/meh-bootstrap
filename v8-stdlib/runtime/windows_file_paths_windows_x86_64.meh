@@ -1,0 +1,184 @@
+@mod runtime
+
+extern fn GetFullPathNameW(path:uint64, capacity:uint32, buffer:uint64, filePart:uint64) uint32
+extern fn GetFinalPathNameByHandleW(handle:uint64, buffer:uint64, capacity:uint32, flags:uint32) uint32
+
+fn windowsPathSeparator(character:byte) bool
+{
+	ret character == 47 or character == 92
+}
+
+fn windowsPathFrom(directory:string, name:string) string
+{
+	if directory == "" or name == "" or (len(name) >= 2 and name[1] == 58)
+	{
+		ret name
+	}
+	if windowsPathSeparator(name[0])
+	{
+		if len(name) >= 2 and windowsPathSeparator(name[1])
+		{
+			ret name
+		}
+		if len(directory) >= 2 and directory[1] == 58
+		{
+			ret str(strbytes(directory), 0, 2) + name
+		}
+		ret name
+	}
+	if windowsPathSeparator(directory[len(directory) - 1])
+	{
+		ret directory + name
+	}
+	ret directory + "\\" + name
+}
+
+fn windowsFilePath(path:string) uint64
+{
+	if rawAddr(path) == uint64(0)
+	{
+		ret 0
+	}
+	// The Win32 normaliser accepts either separator on ordinary paths.
+	// Verbatim paths bypass it and require native separators.
+	if len(path) >= 4 and windowsPathSeparator(path[0]) and windowsPathSeparator(path[1]) and path[2] == 63 and windowsPathSeparator(path[3])
+	{
+		native = bytes(len(path))
+		for i, character = strbytes(path)
+		{
+			if character == 47
+			{
+				character = 92
+			}
+			native[i] = character
+		}
+		path = str(native, 0, len(native))
+	}
+	source = syscallStringData(path)
+	length = len(path)
+	size = windowsFileWidePath(source, length, 0, 0)
+	if size == 0
+	{
+		ret 0
+	}
+	wide = rawAlloc(uint64(size) * 2)
+	if windowsFileWidePath(source, length, wide, size) != size
+	{
+		rawFree(wide)
+		ret 0
+	}
+	ret wide
+}
+
+fn windowsFileError(operation:string, code:uint32) error
+{
+	ret error("Windows " + operation + " failed, error " + int64(code).str())
+}
+
+fn windowsFileHandleForMetadata(path:string, follow:bool) uint64, uint32
+{
+	wide = windowsFilePath(path)
+	if wide == uint64(0)
+	{
+		ret WindowsInvalidFileHandle, WindowsInvalidName
+	}
+	handle = windowsFileOpenAttributes(wide, follow)
+	code:uint32 = 0
+	if handle == WindowsInvalidFileHandle
+	{
+		code = GetLastError()
+	}
+	rawFree(wide)
+	ret handle, code
+}
+
+fn windowsFullPath(path:string) string, error
+{
+	if path == ""
+	{
+		path = "."
+	}
+	input = windowsFilePath(path)
+	if input == uint64(0)
+	{
+		ret "", syscallError(-22)
+	}
+	for capacity:int64 = 256; capacity <= 32768; capacity *= 2
+	{
+		output = rawAlloc(uint64(capacity) * 2)
+		count = GetFullPathNameW(input, uint32(capacity), output, 0)
+		if count == 0
+		{
+			code = GetLastError()
+			rawFree(output)
+			rawFree(input)
+			ret "", windowsFileError("absolute path", code)
+		}
+		if int64(count) >= capacity
+		{
+			rawFree(output)
+			continue
+		}
+		rawFree(input)
+		length = windowsPathUTF8(output, int32(count), 0, 0)
+		if length <= 0
+		{
+			rawFree(output)
+			ret "", error("Windows absolute path cannot be encoded as UTF-8")
+		}
+		bytesOut = bytes(int64(length))
+		written = windowsPathUTF8(output, int32(count), syscallListData(bytesOut), length)
+		rawFree(output)
+		if written != length
+		{
+			ret "", error("Windows absolute path cannot be encoded as UTF-8")
+		}
+		ret str(bytesOut, 0, int64(length)), nil
+	}
+	rawFree(input)
+	ret "", syscallError(-36)
+}
+
+fn WindowsRealpath(path:string) string, error
+{
+	handle, code = windowsFileHandleForMetadata(path, true)
+	if handle == WindowsInvalidFileHandle
+	{
+		ret "", windowsFileError("real path", code)
+	}
+	defer
+	{
+		_ = CloseHandle(handle)
+	}
+	for capacity:int64 = 256; capacity <= 32768; capacity *= 2
+	{
+		output = rawAlloc(uint64(capacity) * 2)
+		count = GetFinalPathNameByHandleW(handle, output, uint32(capacity), 0)
+		if count == 0
+		{
+			code = GetLastError()
+			rawFree(output)
+			ret "", windowsFileError("real path", code)
+		}
+		if int64(count) >= capacity
+		{
+			rawFree(output)
+			continue
+		}
+		length = windowsPathUTF8(output, int32(count), 0, 0)
+		if length <= 0
+		{
+			rawFree(output)
+			ret "", error("Windows real path cannot be encoded as UTF-8")
+		}
+		encoded = bytes(int64(length))
+		written = windowsPathUTF8(output, int32(count), syscallListData(encoded), length)
+		rawFree(output)
+		if written != length
+		{
+			ret "", error("Windows real path cannot be encoded as UTF-8")
+		}
+		ret str(encoded, 0, int64(length)), nil
+	}
+	ret "", syscallError(-36)
+}

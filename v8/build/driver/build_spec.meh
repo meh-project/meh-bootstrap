@@ -1,0 +1,509 @@
+@inc os
+@mod mehc
+@inc check
+@inc script_mehk
+@inc link/macholink
+@inc strings
+@inc syntax
+
+const mehPathSlash:uint64 = 47
+const mehPathBackslash:uint64 = 92
+const mehPathColon:uint64 = 58
+
+class BuildOptions
+{
+	command:string
+	overrideDeclarations:bool
+	freestanding:bool
+	modulePath:string
+	modulePathExplicit:bool
+	output:string
+	outputSuffix:string
+	compilerLibraryPaths:[]string
+	outputDir:string
+	outputFormat:string
+	entry:string
+	linkerScript:string
+	pookaScript:[]byte
+	force:bool
+	replaceProviderCompanions:bool
+	cacheOutputOwned:bool
+	cacheRecordLimit:int64
+	cacheCompilerEpoch:string
+	packRelativeRelocs:bool
+	cacheOutput:BuildCacheRecord
+	closedLinuxCacheDir:string
+	buildOutputPath:string
+	trackOutputOwner:bool
+	runBinary:string
+	runLegacyTarget:bool
+	cleanPreview:bool
+	stdlibLink:string
+	systemLink:string
+	extraOutputPath:string
+	extraOutputContent:string
+	providerCompanions:bool
+	recordPath:string
+	outputOwnerExpected:string
+	outputAssembly:[]byte
+	toolInputs:BuildToolInputs
+	cacheLogicalOutput:string
+	linkInputs:macholink.DarwinInputFiles
+	amd64DarwinAssembly:[]check.AssemblyDirective
+	amd64DarwinConfig:DarwinLinkConfig
+	amd64DarwinStaticRuntime:string
+	windowsProviderInputs:WindowsProviderInputs
+	darwinDebugImage:[]byte
+	linuxHostedRecipe:LinuxHostedRecipe
+	nativeDefaultLink:bool
+	darwinConfig:DarwinLinkConfig
+	darwinDriverPlan:DarwinDriverPlan
+	validatedLibraries:[]check.DynLib
+	darwinObjectInputs:[]DarwinObjectInput
+	darwinOsoPrefix:string
+	darwinObjectSigner:string
+	darwinSearchInputs:DarwinSearchInputs
+	temporaryLibraries:[]string
+	planInputs:check.SourceInputs
+	planContext:scriptmehk.MehkPlan
+	planIdentity:string
+	installProviderPairs:InstallProviderPairs
+	sanitizers:[]string
+	asmDefines:[]string
+	leakcheck:bool
+	optimisation:string
+	debugInfo:bool
+	emitAsm:bool
+	stripMode:string
+	profileFunctions:bool
+	lockedModules:bool
+	offlineModules:bool
+	verifiedSources:map[string]string
+	profileSymbols:bool
+	profile:string
+	extraArgs:[]string
+	linkArgs:[]string
+	frameworks:[]string
+	prefix:string
+	target:string
+	cpu:string
+	cpuExplicit:bool
+	macosVersion:string
+	sysroot:string
+	linker:string
+	cc:string
+	cxx:string
+	nativeC:bool
+	nativeCpp:bool
+	nativeAsm:bool
+	hostBuildBlock:bool
+	buildMetadataTarget:string
+	arm64Producer:string
+	darwinImageOutput:bool
+	darwinPreparedC:bool
+	stdlib:string
+	runtimeDir:string
+	runtimeMode:string
+	sharedRuntime:string
+	sharedCompilerVersion:string
+	externalStdlibPath:string
+	staticRuntime:bool
+	staticStdlib:bool
+	staticNative:bool
+	sharedLibrary:bool
+	externalRuntimePath:string
+	staticLink:bool
+	autoStatic:bool
+	toolchainError:string
+	missingToolchainID:string
+	optExplicit:bool
+	freestandingExplicit:bool
+	formatExplicit:bool
+	entryExplicit:bool
+	linkerScriptExplicit:bool
+	targetExplicit:bool
+	macosVersionExplicit:bool
+	sysrootExplicit:bool
+	linkerExplicit:bool
+	runtimeExplicit:bool
+	sharedRuntimeExplicit:bool
+	nativeObjectiveC:bool
+	staticExplicit:bool
+	packageFormatExplicit:bool
+	positional:[]string
+	verbose:bool
+	quiet:bool
+	nilCheck:bool
+	testMode:bool
+	packageFormat:string
+	caseSeed:int64
+	caseReplay:bool
+	coverage:HarnessCoverage
+	benchSamples:string
+	runFilter:string
+	count:int64
+	timeoutMs:int64
+	fixedWorkers:int64
+	sourceDirectory:bool
+	libraryNativeSources:[]string
+	declaredNativeSources:[]string
+	libraryNameOverride:string
+	libraryWholeObject:bool
+
+	// Explicit CLI settings win over mehkfile declarations only with --override.
+	// modulePath is the project's module path (for example
+	// "example.com/acme/maths"). It gives exported shared-library types and
+	// functions their stable identity, and is empty for a direct build that
+	// does not declare one.
+	// outputDir is the project-relative directory a plan declared through
+	// mehk.OutputDir for the Meh runtime and standard-library images it
+	// generates. It is empty for a plan without that declaration, which keeps
+	// those images beside the project's declared outputs.
+	// Compiler distribution targets prefer their generated provider layout.
+	// Forced builds may replace generated provider companions without bypassing the provider cache.
+	// Only an internal producer holding its cache-directory lock may replace
+	// this output after cache eviction. This is operation state, not policy.
+	// Cache policy is cloned; it does not change generated programme bytes.
+	// One invocation's frozen identity and privately completed output bytes.
+	// This operation state is deliberately absent from cloneBuildOptions.
+	// Held providers belong to one invocation, never to a policy clone.
+	// Optional runtime-cache fallbacks live until this build has consumed them.
+	// The root plan's held sources also back its post-build hook pass.
+	// Host helpers execute even when the parent requests an object only.
+	// Only the helper module overrides build.OS/Arch; its ABI stays native.
+	// arm64Producer belongs to one analysed module, rather than a cloned build
+	// policy. Empty options have not selected an object producer yet.
+	// Derived per analysed module; project policy and static archives do not
+	// require a signing tool. Like arm64Producer, this is not cloned.
+	// The current build owns every C object and has accounted for its link inputs.
+	// freestandingExplicit, formatExplicit, entryExplicit and
+	// linkerScriptExplicit separate an explicit command-line kernel choice from
+	// the defaults so a declared Kernel policy can still apply.
+	// testMode is set internally by `mehc test`; it is not a user-facing build
+	// option and permits @testinc imports during that harness build only.
+	// fixedWorkers is the build-time scheduler worker count. Zero retains the
+	// adaptive MEHPROCS policy; positive values are embedded by the compiler.
+	// sourceDirectory marks an explicitly preloaded plain source directory.
+	// Its files are already supplied to the analyser, so sibling discovery must
+	// not load them a second time.
+	// libraryNativeSources are command-owned C sources added to a static
+	// archive. Ordinary Meh libraries leave this empty.
+	// Nil allows ordinary sibling discovery. Declarative targets supply a
+	// native source list, which can be empty.
+	// libraryNameOverride and libraryWholeObject are private support for
+	// archives with a stable C ABI whose output filename may be chosen by the
+	// caller.
+	fn init()
+	{
+		self.command = ""
+		self.freestanding = false
+		self.modulePath = ""
+		self.modulePathExplicit = false
+		self.output = ""
+		self.outputSuffix = ""
+		self.outputDir = ""
+		self.outputFormat = "elf"
+		self.entry = "_start"
+		self.linkerScript = ""
+		self.force = false
+		self.cacheRecordLimit = buildCacheRecordDefaultLimit
+		self.sanitizers = new([]string)
+		self.asmDefines = new([]string)
+		self.leakcheck = false
+		self.optimisation = "balanced"
+		self.debugInfo = false
+		self.emitAsm = false
+		self.stripMode = "auto"
+		self.profileSymbols = false
+		self.profile = "release"
+		self.extraArgs = new([]string)
+		self.linkArgs = new([]string)
+		self.frameworks = new([]string)
+		self.prefix = ""
+		self.target = ""
+		self.cpu = "generic"
+		self.macosVersion = ""
+		self.sysroot = ""
+		self.linker = ""
+		self.cc = ""
+		self.cxx = ""
+		self.nativeC = false
+		self.nativeCpp = false
+		self.nativeAsm = false
+		self.hostBuildBlock = false
+		self.buildMetadataTarget = ""
+		self.stdlib = ""
+		self.runtimeDir = ""
+		self.runtimeMode = "auto"
+		self.sharedRuntime = "external"
+		self.sharedCompilerVersion = ""
+		self.externalStdlibPath = ""
+		self.staticRuntime = false
+		self.staticStdlib = false
+		self.staticNative = false
+		self.sharedLibrary = false
+		self.externalRuntimePath = ""
+		self.staticLink = false
+		self.autoStatic = false
+		self.toolchainError = ""
+		self.missingToolchainID = ""
+		self.optExplicit = false
+		self.freestandingExplicit = false
+		self.formatExplicit = false
+		self.entryExplicit = false
+		self.linkerScriptExplicit = false
+		self.targetExplicit = false
+		self.macosVersionExplicit = false
+		self.sysrootExplicit = false
+		self.linkerExplicit = false
+		self.runtimeExplicit = false
+		self.sharedRuntimeExplicit = false
+		self.nativeObjectiveC = false
+		self.staticExplicit = false
+		self.packageFormatExplicit = false
+		self.positional = new([]string)
+		self.verbose = false
+		self.quiet = false
+		self.nilCheck = false
+		self.testMode = false
+		self.packageFormat = "tgz"
+		self.runFilter = ""
+		self.count = 1
+		self.timeoutMs = 0
+		self.fixedWorkers = 0
+		self.sourceDirectory = false
+		self.cacheOutputOwned = false
+		self.libraryNativeSources = new([]string)
+		self.libraryNameOverride = ""
+		self.libraryWholeObject = false
+	}
+}
+
+// Project is the source-directory view of a mehkfile target. Target names and
+// actions live in the mehkfile graph; this value supplies source loading.
+class ProjectRequire
+{
+	name:string
+	version:string
+}
+
+class Project
+{
+	directory:string
+	moduleName:string
+	mehVersion:string
+	binaryName:string
+	libraryName:string
+	isRoot:bool
+	members:[]string
+	requires:[]ProjectRequire
+
+	fn init()
+	{
+		self.directory = ""
+		self.moduleName = ""
+		self.mehVersion = ""
+		self.binaryName = ""
+		self.libraryName = ""
+		self.isRoot = false
+		self.members = new([]string)
+		self.requires = new([]ProjectRequire)
+	}
+}
+
+// sourceProject is the internal source-loader constructor.
+fn sourceProject(dir:string) Project, string
+{
+	p = new Project
+	p.directory = dir
+	if !os.Exists(dir + "/mehkfile") and !os.Exists(dir + "/meh.mod")
+	{
+		ret p, "no mehkfile or meh.mod found in '" + dir + "'"
+	}
+	p.moduleName = dirName(dir)
+	if os.Exists(dir + "/meh.mod")
+	{
+		manifest, err = readModuleManifest(dir, true)
+		if len(err) > 0
+		{
+			ret p, err
+		}
+		p.moduleName = manifest.name
+		p.mehVersion = manifest.meh
+		p.requires = manifest.requires
+	}
+	ret p, ""
+}
+
+// dirName returns the last path component of dir.
+fn dirName(dir:string) string
+{
+	ret os.Base(dir)
+}
+
+// trimTrailingSlash strips a single trailing separator from a directory path.
+fn trimTrailingSlash(dir:string) string
+{
+	bs = strbytes(dir)
+	if len(bs) > 1 and (bs[len(bs) - 1] == mehPathSlash or (os.Separator == "\\" and bs[len(bs) - 1] == mehPathBackslash and !(len(bs) == 3 and bs[1] == mehPathColon)))
+	{
+		ret str(bs, 0, len(bs) - 1)
+	}
+	ret dir
+}
+
+// projectFiles returns the .meh files in a project directory, sorted.
+
+fn projectFiles(dir:string, target:string) []string, string
+{
+	entries, derr = os.Readdir(dir)
+	if derr != nil
+	{
+		ret new([]string), derr.str()
+	}
+	paths = new([]string)
+	for name = entries
+	{
+		path = os.PathJoin(dir, name)
+		if strings.HasSuffix(name, ".meh") and !os.Isdir(path)
+		{
+			append(paths, path)
+		}
+	}
+	ret check.SelectSourceVariants(paths, target), ""
+}
+
+// projectItems parses every .meh file in the project directory, verifying they
+// declare a consistent @mod, and returns the merged item list plus any errors.
+fn projectItems(project:Project, target:string) []syntax.Node, []string
+{
+	ret capturedProjectItems(project, target, new check.SourceInputs)
+}
+
+fn capturedProjectItems(project:Project, target:string, inputs:check.SourceInputs) []syntax.Node, []string
+{
+	profileStart = check.TracePhaseBegin(project.directory, "source-load")
+	errors = new([]string)
+	items = new([]syntax.Node)
+	files, ferr = projectFiles(project.directory, target)
+	if len(ferr) > 0
+	{
+		append(errors, "could not read project directory: " + ferr)
+		check.TracePhaseEnd(project.directory, "source-load", profileStart, false)
+		ret items, errors
+	}
+	if len(files) == 0
+	{
+		append(errors, "no .meh files in project '" + project.directory + "'")
+		check.TracePhaseEnd(project.directory, "source-load", profileStart, false)
+		ret items, errors
+	}
+	items, errors = capturedSourceFileItems(files, inputs)
+	check.TracePhaseEnd(project.directory, "source-load", profileStart, len(errors) == 0)
+	ret items, errors
+}
+
+// sourceFileItems parses selected files as one consistently named module.
+fn sourceFileItems(files:[]string) []syntax.Node, []string
+{
+	ret capturedSourceFileItems(files, new check.SourceInputs)
+}
+
+fn capturedSourceFileItems(files:[]string, inputs:check.SourceInputs) []syntax.Node, []string
+{
+	items = new([]syntax.Node)
+	errors = new([]string)
+	for file = files
+	{
+		diagnosticFile(file)
+	}
+	expectedModule = ""
+	for i = 0; i < len(files); i += 1
+	{
+		content, rerr = inputs.read(files[i])
+		if rerr != nil
+		{
+			append(errors, rerr.str())
+			continue
+		}
+		parsed, ok = parseBuildSource(inputs, content, files[i])
+		if !ok
+		{
+			append(errors, "error parsing " + files[i])
+			continue
+		}
+		inputs.markRoot(files[i])
+		for j = 0; j < len(parsed); j += 1
+		{
+			parsed[j].source = files[i]
+		}
+		declared = ""
+		for j = 0; j < len(parsed); j += 1
+		{
+			if parsed[j].kind == syntax.N.Directive and parsed[j].text == "mod"
+			{
+				declared = parsed[j].text2
+			}
+		}
+		if len(declared) == 0
+		{
+			declared = "main"
+		}
+		if len(expectedModule) == 0
+		{
+			expectedModule = declared
+		}
+		else if declared != expectedModule
+		{
+			append(errors, files[i] + ": file declares @mod '" + declared + "' but the module directory expects '" + expectedModule + "'")
+		}
+		for j = 0; j < len(parsed); j += 1
+		{
+			append(items, parsed[j])
+		}
+	}
+	ret items, errors
+}
+
+// hasEntryPoint reports whether an item list contains a main function or
+// top-level statements (and so builds an executable rather than a library).
+fn hasEntryPoint(items:[]syntax.Node) bool
+{
+	for n = items
+	{
+		if n.kind == syntax.N.Function and n.text == "main"
+		{
+			ret true
+		}
+	}
+	ret hasTopLevelStatements(items)
+}
+
+fn hasTopLevelStatements(items:[]syntax.Node) bool
+{
+	for i = 0; i < len(items); i += 1
+	{
+		n = items[i]
+		if n.kind == syntax.N.Directive
+		{
+			continue
+		}
+		if n.kind == syntax.N.CommentLine
+		{
+			continue
+		}
+		if check.IsModuleVariableDeclaration(n)
+		{
+			continue
+		}
+		if n.kind == syntax.N.Function or n.kind == syntax.N.ExternFn or n.kind == syntax.N.Struct or n.kind == syntax.N.Class or n.kind == syntax.N.Union or n.kind == syntax.N.Variant or n.kind == syntax.N.Interface or n.kind == syntax.N.Capability or n.kind == syntax.N.Enum or n.kind == syntax.N.Extension
+		{
+			continue
+		}
+		ret true
+	}
+	ret false
+}
+
+// buildFlags returns a canonical string of the build options that change the
+// artifact, so a cache record keys on them.

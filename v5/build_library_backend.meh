@@ -1,0 +1,30 @@
+@mod mehc
+// Shared providers follow the target's backend.
+fn supportsSharedMehBackend(o:BuildOptions) bool
+{
+	selected = resolvedBackend(o)
+	if selected == ""
+	{
+		diagnosticMessage(unavailableNativeBackend(o))
+		ret false
+	}
+	if selected == "wasi" or selected == "darwin-arm64" or (selected=="amd64-native" and (amd64RuntimeLibrary(o) or amd64StdlibLibrary(o))) or
+		arm64ELFRuntimeArchive(o) or arm64ELFSharedProvider(o) { ret true }
+	if selected == "arm64-elf"
+	{
+		diagnosticMessage("error: unsupported native ARM64 ELF provider configuration")
+		ret false
+	}
+	if selected=="amd64-native"
+	{
+		diagnosticMessage("error: amd64-native library packaging requires a checked Linux, FreeBSD or macOS runtime archive in auto or full mode")
+		ret false
+	}
+	ret false
+}
+
+fn sharedMehBuildFlags(o:BuildOptions) string, int64
+{
+	if !supportsSharedMehBackend(o) { ret "", 1 }
+	ret buildFlags(o), 0
+}

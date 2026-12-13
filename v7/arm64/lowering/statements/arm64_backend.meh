@@ -1,0 +1,356 @@
+@inc os
+@mod mehc
+@inc compiler
+@inc strings
+@inc asm/arm64obj
+@inc object/macho
+@inc syntax
+
+// resolvedBackend selects code generation from the effective target.
+fn resolvedBackend(o:BuildOptions) string
+{
+	target = selectedTarget(o)
+	if amd64WindowsTarget(target)
+	{
+		ret "amd64-native"
+	}
+	if isDarwinArm64Target(target)
+	{
+		ret "darwin-arm64"
+	}
+	if arm64ELFProcessTarget(target) or isEnnuiTarget(o.target)
+	{
+		ret "arm64-elf"
+	}
+	if o.freestanding and isFreestandingArm64Target(target)
+	{
+		ret "arm64-elf"
+	}
+	if o.freestanding and target == "x86_64-none-elf"
+	{
+		ret "amd64-native"
+	}
+	if amd64SharedStdlibTarget(target)
+	{
+		ret "amd64-native"
+	}
+	if targetOsName(target) == "wasi"
+	{
+		ret "wasi"
+	}
+	ret ""
+}
+
+fn isDarwinArm64Backend(o:BuildOptions) bool
+{
+	ret resolvedBackend(o) == "darwin-arm64"
+}
+
+fn isARM64ELFBackend(o:BuildOptions) bool
+{
+	ret resolvedBackend(o) == "arm64-elf"
+}
+
+fn unavailableNativeBackend(o:BuildOptions) string
+{
+	ret "error: native code generation is unavailable for '" + selectedTarget(o) + "'"
+}
+
+fn isDarwinArm64ObjectOnly(o:BuildOptions) bool
+{
+	value, present = os.Getenv("MEH_BACKEND_OBJECT_ONLY")
+	ret !o.hostBuildBlock and isDarwinArm64Backend(o) and present and value == "1"
+}
+
+fn isDarwinArm64Target(target:string) bool
+{
+	ret (strings.HasPrefix(target, "arm64-") or strings.HasPrefix(target, "aarch64-")) and strings.Contains(target, "apple") and (strings.Contains(target, "darwin") or strings.Contains(target, "macos"))
+}
+
+class Arm64PreparedFunctionSummary
+{
+	maxArity:int64
+	tupleFrame:Arm64TupleFrame
+	outgoingSlots:int64
+	locals:map[string]int64
+	localTypes:map[string]compiler.SType
+	localCount:int64
+	poolSlots:map[int64]bool
+	activePools:[]syntax.Node
+	statementBindings:bool
+	bufferCancellation:Arm64BufferCancellation
+}
+
+class Arm64State
+{
+	basicRuntime:bool
+	basicFrameEnd:int64
+	basicResultTable:int64
+	basicLocalRecords:map[int64]int64
+	basicRecordLayouts:map[string]Arm64BasicRecordLayout
+	analysedScalarTypes:compiler.ScalarExpressionTypes
+	scalarELF:bool
+	scalarELFExterns:bool
+	elfOutput:bool
+	elfKernelEntry:bool
+	pookaObject:bool
+	minimalRuntime:bool
+	elfAssets:map[string]Arm64ELFAsset
+	emitAssembly:bool
+	libraryMode:bool
+	libraryName:string
+	runtimeSourcePath:string
+	libraryExports:map[string]bool
+	locals:map[string]int64
+	localTypes:map[string]compiler.SType
+	tupleCallFrames:map[uint64]Arm64TupleCallFrame
+	scalarRegisters:map[string]string
+	floatRegisters:map[string]string
+	statementBindings:bool
+	statementBindingFunctions:map[uint64]bool
+	statementScopes:map[uint64]Arm64LocalScope
+	preparedFunctions:map[uint64]Arm64PreparedFunctionSummary
+	localDeclarations:map[uint64]Arm64LocalDeclaration
+	rawLoadTypes:map[uint64]compiler.SType
+	privateStrings:map[string]bool
+	stringSlots:map[int64]bool
+	manualOwnedTupleLocals:map[string]bool
+	manualBorrowedTupleLanes:map[string]bool
+	manualInterfaceSlots:map[int64]compiler.SType
+	referenceSlots:map[int64]compiler.SType
+	borrowedReferenceSlots:map[int64]int64
+	cancellationFrameSlot:int64
+	cancellationSlots:[]int64
+	bufferCancellation:Arm64BufferCancellation
+	cancellationTemporaryBase:int64
+	cancellationTemporaryStride:int64
+	fieldCancellationSlot:int64
+	borrowCollectionParameters:map[uint64]compiler.FnSig
+	collectionCallbacks:[]compiler.SType
+	mapLoops:map[string]Arm64LocalScope
+	blockScopes:map[string]Arm64LocalScope
+	iterationDeferScopes:map[string]Arm64LocalScope
+	matchClasses:map[string]string
+	variantMatchCases:map[string]int64
+	matchExpressions:map[string]syntax.Node
+	interfaceMatches:map[string]syntax.Node
+	usesInterfaceChannels:bool
+	ownedInterfaceTypes:map[string]bool
+	scopeCleanup:Arm64ScopeCleanup
+	functions:map[string]syntax.Node
+	signatures:map[string]compiler.FnSig
+	scalarHomeCalls:map[string]bool
+	noopCalls:map[string]bool
+	noopCallsReady:bool
+	localCallsBeforeOptimisation:bool
+	globalTypes:map[string]compiler.SType
+	globalNodes:map[string]syntax.Node
+	globalModules:map[string]string
+	constantNodes:map[string]syntax.Node
+	constantModules:map[string]string
+	enumValues:map[string]int64
+	enumTypes:map[string]bool
+	classTypes:map[string]bool
+	structInfos:map[string]compiler.StructInfo
+	classFallbacks:map[string]compiler.StructInfo
+	classFallbacksEnabled:bool
+	classSuffixes:Arm64NameLookup
+	structNames:Arm64NameLookup
+	declaredNames:map[string]Arm64DeclaredName
+	declaredNamesEnabled:bool
+	classReleasable:map[string]bool
+	structReleasable:map[string]bool
+	collectionReleasable:map[string]bool
+	reachableDeinitTypes:map[string]bool
+	reachabilityUsesTables:bool
+	interfaces:map[string]compiler.InterfaceInfo
+	conformanceIds:map[string]string
+	conformanceClasses:map[string]bool
+	typeIdentity:compiler.AbiIdentity
+	importedTypeIds:map[string]string
+	methodKeys:map[string]string
+	usedGlobals:map[string]bool
+	importedGlobals:map[string]bool
+	globalDeclarations:[]syntax.Node
+	globalInitialiser:syntax.Node
+	initFunctions:[]string
+	usedItabs:map[string]bool
+	usedDeallocs:map[string]bool
+	importedHandleDeallocators:map[string]string
+	exportedHandleDeallocators:map[string]string
+	usedStructCopies:map[string]bool
+	usedStructZeros:map[string]bool
+	usedStructEquals:map[string]bool
+	anyTables:map[string]string
+	anyRuntime:bool
+	primaryModule:string
+	resultType:compiler.SType
+	resultTypes:[]compiler.SType
+	defers:[]Arm64FunctionDefer
+	deferHolds:map[int64]int64
+	deferReturnBase:int64
+	pendingReturnCancellationSlot:int64
+	pendingReturnFlags:[]int64
+	returnCleanupLabels:map[string]string
+	resultBufferSlot:int64
+	deferScope:Arm64LocalScope
+	emitDepth:int64
+	emittingDefers:bool
+	localCount:int64
+	scratchBase:int64
+	tupleTemporaryOffset:int64
+	scratchStride:int64
+	outgoingSlots:int64
+	frameSize:int64
+	functionFrame:Arm64FunctionFrame
+	nextLabel:int64
+	generatedSymbols:[]macho.Symbol
+	generatedSections:[]arm64obj.OutputSection
+	primaryItems:[]arm64obj.Item
+	primarySymbols:[]macho.Symbol
+	dataSections:[]arm64obj.OutputSection
+	dataSymbols:[]macho.Symbol
+	stringLabels:map[string]string
+	fragmentEffects:Arm64FragmentEffects
+	trapFileLabels:map[string]string
+	sourceVersion:string
+	buildValues:map[string]string
+	buildMetadataTarget:string
+	checkedDivision:bool
+	ubsan:bool
+	tsan:bool
+	asan:bool
+	profileSymbols:bool
+	optimiseMachine:bool
+	unrollMode:string
+	compareLoopSize:bool
+	sizeLoop:Arm64SizeLoop
+	allocateLocals:bool
+	vectorLoops:bool
+	tsanUserFunction:bool
+	tsanValueSlot:int64
+	sourcePath:string
+	sourceLine:int64
+	debugInfo:bool
+	debugPath:string
+	debugFiles:map[string]int64
+	debugEntries:[]Arm64DebugEntry
+	debugLineRows:[]Arm64DebugLineRow
+	debugLineSequences:[]Arm64DebugLineSequence
+	unwindEntries:[]Arm64UnwindEntry
+	debugFile:int64
+	debugLine:int64
+	inlineScalarBudget:int64
+	currentFunction:syntax.Node
+	currentSignature:compiler.FnSig
+	coroutineScopeSlot:int64
+	coroutineSections:[]arm64obj.OutputSection
+	usesCoroutines:bool
+	poolSlots:map[int64]bool
+	activePools:[]syntax.Node
+	burstFunction:bool
+	activeBurstLoops:int64
+	error:string
+	out:Arm64Code
+
+	fn init()
+	{
+		self.locals = new(map[string]int64)
+		self.localTypes = new(map[string]compiler.SType)
+		self.manualOwnedTupleLocals = new(map[string]bool)
+		self.manualBorrowedTupleLanes = new(map[string]bool)
+		self.tupleCallFrames = new(map[uint64]Arm64TupleCallFrame)
+		self.scalarRegisters = new(map[string]string)
+		self.floatRegisters = new(map[string]string)
+		self.statementBindingFunctions = new(map[uint64]bool)
+		self.statementScopes = new(map[uint64]Arm64LocalScope)
+		self.preparedFunctions = new(map[uint64]Arm64PreparedFunctionSummary)
+		self.localDeclarations = new(map[uint64]Arm64LocalDeclaration)
+		self.rawLoadTypes = new(map[uint64]compiler.SType)
+		self.debugFiles = new(map[string]int64)
+		self.debugEntries = new([]Arm64DebugEntry)
+		self.debugLineRows = new([]Arm64DebugLineRow)
+		self.debugLineSequences = new([]Arm64DebugLineSequence)
+		self.unwindEntries = new([]Arm64UnwindEntry)
+		self.mapLoops = new(map[string]Arm64LocalScope)
+		self.blockScopes = new(map[string]Arm64LocalScope)
+		self.scalarHomeCalls = new(map[string]bool)
+		self.noopCalls = new(map[string]bool)
+		self.iterationDeferScopes = new(map[string]Arm64LocalScope)
+		self.matchClasses = new(map[string]string)
+		self.variantMatchCases = new(map[string]int64)
+		self.matchExpressions = new(map[string]syntax.Node)
+		self.interfaceMatches = new(map[string]syntax.Node)
+		self.ownedInterfaceTypes = new(map[string]bool)
+		self.functions = new(map[string]syntax.Node)
+		self.libraryExports = new(map[string]bool)
+		self.signatures = new(map[string]compiler.FnSig)
+		self.globalTypes = new(map[string]compiler.SType)
+		self.globalNodes = new(map[string]syntax.Node)
+		self.globalModules = new(map[string]string)
+		self.constantNodes = new(map[string]syntax.Node)
+		self.constantModules = new(map[string]string)
+		self.enumValues = new(map[string]int64)
+		self.enumTypes = new(map[string]bool)
+		self.classTypes = new(map[string]bool)
+		self.structInfos = new(map[string]compiler.StructInfo)
+		self.classReleasable = new(map[string]bool)
+		self.structReleasable = new(map[string]bool)
+		self.collectionReleasable = new(map[string]bool)
+		self.reachableDeinitTypes = new(map[string]bool)
+		self.interfaces = new(map[string]compiler.InterfaceInfo)
+		self.methodKeys = new(map[string]string)
+		self.usedGlobals = new(map[string]bool)
+		self.importedGlobals = new(map[string]bool)
+		self.globalDeclarations = new([]syntax.Node)
+		self.initFunctions = new([]string)
+		self.usedItabs = new(map[string]bool)
+		self.usedDeallocs = new(map[string]bool)
+		self.importedHandleDeallocators = new(map[string]string)
+		self.exportedHandleDeallocators = new(map[string]string)
+		self.usedStructCopies = new(map[string]bool)
+		self.usedStructZeros = new(map[string]bool)
+		self.usedStructEquals = new(map[string]bool)
+		self.anyTables = new(map[string]string)
+		self.conformanceIds = new(map[string]string)
+		self.conformanceClasses = new(map[string]bool)
+		self.importedTypeIds = new(map[string]string)
+		self.typeIdentity = new compiler.AbiIdentity
+		self.borrowCollectionParameters = new(map[uint64]compiler.FnSig)
+		self.collectionCallbacks = new([]compiler.SType)
+		self.primaryModule = ""
+		self.resultTypes = new([]compiler.SType)
+		self.defers = new([]Arm64FunctionDefer)
+		self.deferHolds = new(map[int64]int64)
+		self.localCount = 0
+		self.scratchBase = 0
+		self.tupleTemporaryOffset = 0
+		self.scratchStride = 9
+		self.outgoingSlots = 0
+		self.frameSize = 0
+		self.nextLabel = 0
+		self.generatedSymbols = new([]macho.Symbol)
+		self.generatedSections = new([]arm64obj.OutputSection)
+		self.primaryItems = new([]arm64obj.Item)
+		self.primarySymbols = new([]macho.Symbol)
+		self.dataSections = new([]arm64obj.OutputSection)
+		self.dataSymbols = new([]macho.Symbol)
+		self.stringLabels = new(map[string]string)
+		self.trapFileLabels = new(map[string]string)
+		self.coroutineSections = new([]arm64obj.OutputSection)
+		self.coroutineScopeSlot = -1
+		self.usesCoroutines = false
+		self.poolSlots = new(map[int64]bool)
+		self.activePools = new([]syntax.Node)
+		self.sourceVersion = ""
+		self.buildValues = new(map[string]string)
+		self.buildMetadataTarget = "aarch64-apple-darwin"
+		self.checkedDivision = true
+		self.tsanValueSlot = -1
+		self.profileSymbols = false
+		self.sourcePath = ""
+		self.sourceLine = 0
+		self.error = ""
+		self.out = new Arm64Code
+	}
+}

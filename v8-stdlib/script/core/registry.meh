@@ -1,0 +1,469 @@
+@mod scriptcore
+@inc runtime
+@inc strings
+@inc syntax
+
+class HostCall
+{
+	handled:bool
+	value:Value
+
+	fn init()
+	{
+		self.value = new Value
+	}
+}
+
+class DefaultModuleEntry
+{
+	name:string
+	handler:fn (Engine, string, []Value, syntax.Node) Value
+
+	fn init(name:string, handler:fn (Engine, string, []Value, syntax.Node) Value)
+	{
+		self.name = name
+		self.handler = handler
+	}
+}
+
+class DefaultKindEntry
+{
+	kind:string
+	handler:fn (Engine, syntax.Node, Value, []Value) Value
+
+	fn init(kind:string, handler:fn (Engine, syntax.Node, Value, []Value) Value)
+	{
+		self.kind = kind
+		self.handler = handler
+	}
+}
+
+class DefaultHostRegistry
+{
+	modules:[]DefaultModuleEntry
+	kindMethods:[]DefaultKindEntry
+	closers:[]fn (Engine) bool
+	facadeModules:map[string]bool
+
+	fn init()
+	{
+		self.modules = new([]DefaultModuleEntry)
+		self.kindMethods = new([]DefaultKindEntry)
+		self.closers = new([]fn (Engine) bool)
+		self.facadeModules = new(map[string]bool)
+	}
+}
+
+mut defaultRegistry:DefaultHostRegistry = new DefaultHostRegistry
+
+// RegisterDefaultModule registers a host module handler that every newly
+// created Engine inherits automatically. Extension packages call this from
+// an @init hook.
+fn RegisterDefaultModule(name:string, handler:fn (Engine, string, []Value, syntax.Node) Value)
+{
+	defaultRegistry.facadeModules[name] = true
+	for i = 0; i < len(defaultRegistry.modules); i += 1
+	{
+		if defaultRegistry.modules[i].name == name
+		{
+			defaultRegistry.modules[i].handler = handler
+			ret
+		}
+	}
+	append(defaultRegistry.modules, new DefaultModuleEntry(name, handler))
+}
+
+// RegisterDefaultKindMethod registers a method dispatcher for host-defined
+// Value kinds (such as "file", "netconn", "tlsconn", "json", "uuid").
+fn RegisterDefaultKindMethod(kind:string, handler:fn (Engine, syntax.Node, Value, []Value) Value)
+{
+	for i = 0; i < len(defaultRegistry.kindMethods); i += 1
+	{
+		if defaultRegistry.kindMethods[i].kind == kind
+		{
+			defaultRegistry.kindMethods[i].handler = handler
+			ret
+		}
+	}
+	append(defaultRegistry.kindMethods, new DefaultKindEntry(kind, handler))
+}
+
+// RegisterDefaultCloser registers a cleanup callback invoked when an Engine
+// finishes executing a script.
+fn RegisterDefaultCloser(closer:fn (Engine) bool)
+{
+	append(defaultRegistry.closers, closer)
+}
+
+// RegisterDefaultFacadeModule marks a stdlib module as host-backed (or an
+// internal native dependency of a host-backed module) so script validation
+// does not reject native/unsafe bodies inside it.
+fn RegisterDefaultFacadeModule(name:string)
+{
+	defaultRegistry.facadeModules[name] = true
+}
+
+// RegisteredDefaultModules returns the names of all host modules registered
+// in the process.
+fn RegisteredDefaultModules() []string
+{
+	out = new([]string)
+	for entry = defaultRegistry.modules
+	{
+		append(out, entry.name)
+	}
+	ret out
+}
+
+// IsDefaultFacadeModule reports whether name is registered as a facade module.
+fn IsDefaultFacadeModule(name:string) bool
+{
+	if name == "runtime"
+	{
+		ret true
+	}
+	ret defaultRegistry.facadeModules[name]
+}
+
+// StripShebang replaces a leading #! line with an empty line so line numbers
+// in parser and analyser diagnostics remain exact.
+fn StripShebang(content:string) string
+{
+	if !strings.HasPrefix(content, "#!")
+	{
+		ret content
+	}
+	nl = strings.IndexOf(content, "\n")
+	if nl < 0
+	{
+		ret ""
+	}
+	ret strings.Substring(content, nl, len(content) - nl)
+}
+
+extend class Engine
+{
+	fn installDefaultHosts()
+	{
+		for entry = defaultRegistry.modules
+		{
+			self.hostModules[entry.name] = entry
+		}
+		for entry = defaultRegistry.kindMethods
+		{
+			self.hostKindMethods[entry.kind] = entry
+		}
+		for closer = defaultRegistry.closers
+		{
+			append(self.hostClosers, closer)
+		}
+		for mod, flag = defaultRegistry.facadeModules
+		{
+			if flag
+			{
+				self.facadeModules[mod] = true
+			}
+		}
+	}
+
+	fn registerModule(name:string, handler:fn (Engine, string, []Value, syntax.Node) Value)
+	{
+		self.hostModules[name] = new DefaultModuleEntry(name, handler)
+		self.facadeModules[name] = true
+	}
+
+	fn registerKindMethod(kind:string, handler:fn (Engine, syntax.Node, Value, []Value) Value)
+	{
+		self.hostKindMethods[kind] = new DefaultKindEntry(kind, handler)
+	}
+
+	fn registerCloser(closer:fn (Engine) bool)
+	{
+		append(self.hostClosers, closer)
+	}
+
+	fn registerFacadeModule(name:string)
+	{
+		self.facadeModules[name] = true
+	}
+
+	fn isFacade(module:string) bool
+	{
+		ret module == "runtime" or self.facadeModules[module]
+	}
+
+	fn setExtension(key:string, state:any)
+	{
+		self.extensions[key] = state
+	}
+
+	fn getExtension(key:string) any, bool
+	{
+		val, ok = self.extensions[key]
+		ret val, ok
+	}
+
+	fn closeHostResources()
+	{
+		for closer = self.hostClosers
+		{
+			_ = closer(self)
+		}
+		// Break any extension -> Engine reference cycles under ARC.
+		self.extensions = new(map[string]any)
+	}
+
+	fn hostCall(module:string, member:string, args:[]Value, site:syntax.Node) HostCall
+	{
+		out = new HostCall
+		if module == "runtime" and member == "CopyBytes"
+		{
+			out.handled = true
+			out.value = self.copyBytesHost(args, site)
+			ret out
+		}
+		entry, found = self.hostModules[module]
+		if found and entry != nil
+		{
+			out.handled = true
+			out.value = entry.handler(self, member, args, site)
+			ret out
+		}
+		ret out
+	}
+
+	// Materialise interpreted byte values for the checked native copy boundary.
+	// Literals remain lists in the interpreter, while bytes() uses opaque bytes.
+	fn copyBytesData(value:Value, site:syntax.Node) []byte
+	{
+		if value.kind == "nil"
+		{
+			ret nil
+		}
+		if value.kind == "bytes"
+		{
+			ret strbytes(value.text)
+		}
+		if value.kind == "list"
+		{
+			data = bytes(len(value.list))
+			for index, item = value.list
+			{
+				data[index] = byte(item.integer)
+			}
+			ret data
+		}
+		self.fail(site, "host function requires bytes")
+		ret nil
+	}
+
+	fn copyBytesHost(args:[]Value, site:syntax.Node) Value
+	{
+		if !self.hostArgs(site, args, 5)
+		{
+			ret new Value
+		}
+		for index = [int64(1), 3, 4]
+		{
+			if !self.hostKind(site, args[index], "int")
+			{
+				ret new Value
+			}
+		}
+		destination = self.copyBytesData(args[0], site)
+		source = self.copyBytesData(args[2], site)
+		ok = runtime.CopyBytes(destination, args[1].integer, source, args[3].integer, args[4].integer)
+		if ok and args[4].integer > 0
+		{
+			if args[0].kind == "bytes"
+			{
+				self.storeHostBytes(args[0], destination, len(destination))
+			}
+			if args[0].kind == "list"
+			{
+				for index = 0; index < args[4].integer; index += 1
+				{
+					position = args[1].integer + index
+					args[0].list[position] = self.intValue(int64(destination[position]))
+				}
+			}
+		}
+		ret self.boolValue(ok)
+	}
+
+	fn hostArgs(site:syntax.Node, args:[]Value, count:int64) bool
+	{
+		if len(args) == count
+		{
+			ret true
+		}
+		self.fail(site, "wrong number of arguments to host function")
+		ret false
+	}
+
+	fn hostKind(site:syntax.Node, value:Value, kind:string) bool
+	{
+		if value.kind == kind
+		{
+			ret true
+		}
+		self.fail(site, "host function requires " + kind + ", got " + value.kind)
+		ret false
+	}
+
+	fn unknownHost(module:string, member:string, site:syntax.Node) Value
+	{
+		self.fail(site, "unregistered " + module + " host function '" + member + "'")
+		ret new Value
+	}
+
+	// stringsFast executes the hot string standard-library calls natively
+	// instead of interpreting their loops one statement at a time.
+	fn stringsFast(member:string, args:[]Value, site:syntax.Node) Value, bool
+	{
+		if member == "Match" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "string"
+		{
+			value, err = regexMatch(args[0].text, args[1].text)
+			values = new([]Value)
+			append(values, self.boolValue(value))
+			append(values, self.errorResult(err))
+			ret self.tupleValue(values), true
+		}
+		if member == "Find" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "string"
+		{
+			value, err = regexFind(args[0].text, args[1].text)
+			ret self.valueError(value, err), true
+		}
+		if member == "Substring" and len(args) == 3 and args[0].kind == "string" and args[1].kind == "int" and args[2].kind == "int"
+		{
+			ret self.stringValue(strings.Substring(args[0].text, args[1].integer, args[2].integer)), true
+		}
+		if member == "ByteAt" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "int"
+		{
+			ret self.intValue(strings.ByteAt(args[0].text, args[1].integer)), true
+		}
+		if member == "Split" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "string"
+		{
+			ret self.stringList(strings.Split(args[0].text, args[1].text)), true
+		}
+		if member == "SplitN" and len(args) == 3 and args[0].kind == "string" and args[1].kind == "string" and args[2].kind == "int"
+		{
+			ret self.stringList(strings.SplitN(args[0].text, args[1].text, args[2].integer)), true
+		}
+		if member == "SplitLines" and len(args) == 1 and args[0].kind == "string"
+		{
+			ret self.stringList(strings.SplitLines(args[0].text)), true
+		}
+		if member == "SplitAfter" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "string"
+		{
+			ret self.stringList(strings.SplitAfter(args[0].text, args[1].text)), true
+		}
+		if member == "SplitAfterN" and len(args) == 3 and args[0].kind == "string" and args[1].kind == "string" and args[2].kind == "int"
+		{
+			ret self.stringList(strings.SplitAfterN(args[0].text, args[1].text, args[2].integer)), true
+		}
+		if member == "Fields" and len(args) == 1 and args[0].kind == "string"
+		{
+			ret self.stringList(strings.Fields(args[0].text)), true
+		}
+		if member == "Join" and len(args) == 2 and args[0].kind == "list" and args[1].kind == "string"
+		{
+			ret self.stringValue(strings.Join(self.listStrings(args[0]), args[1].text)), true
+		}
+		if member == "IndexOf" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "string"
+		{
+			ret self.intValue(strings.IndexOf(args[0].text, args[1].text)), true
+		}
+		if member == "Contains" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "string"
+		{
+			ret self.boolValue(strings.Contains(args[0].text, args[1].text)), true
+		}
+		if member == "HasPrefix" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "string"
+		{
+			ret self.boolValue(strings.HasPrefix(args[0].text, args[1].text)), true
+		}
+		if member == "HasSuffix" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "string"
+		{
+			ret self.boolValue(strings.HasSuffix(args[0].text, args[1].text)), true
+		}
+		if member == "Trim" and len(args) == 1 and args[0].kind == "string"
+		{
+			ret self.stringValue(strings.Trim(args[0].text)), true
+		}
+		if member == "Replace" and len(args) == 3 and args[0].kind == "string" and args[1].kind == "string" and args[2].kind == "string"
+		{
+			ret self.stringValue(strings.Replace(args[0].text, args[1].text, args[2].text)), true
+		}
+		if member == "Repeat" and len(args) == 2 and args[0].kind == "string" and args[1].kind == "int"
+		{
+			ret self.stringValue(strings.Repeat(args[0].text, args[1].integer)), true
+		}
+		if member == "ToUpper" and len(args) == 1 and args[0].kind == "string"
+		{
+			ret self.stringValue(strings.ToUpper(args[0].text)), true
+		}
+		if member == "ToLower" and len(args) == 1 and args[0].kind == "string"
+		{
+			ret self.stringValue(strings.ToLower(args[0].text)), true
+		}
+		ret new Value, false
+	}
+
+	fn intError(value:int64, err:error) Value
+	{
+		values = new([]Value)
+		append(values, self.intValue(value))
+		append(values, self.errorResult(err))
+		ret self.tupleValue(values)
+	}
+
+	fn intsError(items:[]int64, err:error) Value
+	{
+		list = self.listValue()
+		for i = 0; i < len(items); i += 1
+		{
+			append(list.list, self.intValue(items[i]))
+		}
+		values = new([]Value)
+		append(values, list)
+		append(values, self.errorResult(err))
+		ret self.tupleValue(values)
+	}
+
+	fn hostBytes(site:syntax.Node, value:Value) []byte, bool
+	{
+		if value.kind == "bytes"
+		{
+			ret strbytes(value.text), true
+		}
+		self.fail(site, "host function requires bytes")
+		ret bytes(0), false
+	}
+
+	fn storeHostBytes(value:Value, data:[]byte, count:int64)
+	{
+		if count < 0
+		{
+			count = 0
+		}
+		if count > len(data)
+		{
+			count = len(data)
+		}
+		if value.kind == "bytes"
+		{
+			value.text = str(data, 0, count)
+			ret
+		}
+	}
+
+	fn stringList(items:[]string) Value
+	{
+		out = self.listValue()
+		for i = 0; i < len(items); i += 1
+		{
+			append(out.list, self.stringValue(items[i]))
+		}
+		ret out
+	}
+}

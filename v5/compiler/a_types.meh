@@ -1,0 +1,168 @@
+@mod compiler
+@inc utf8
+
+enum TK
+{
+	Invalid
+	Void
+	Bool
+	Int
+	UInt
+	Float
+	Str
+	Err
+	Struct
+	Interface
+	Nil
+	List
+	Chan
+	Map
+	Set
+	Mutex
+	WaitGroup
+	Buffer
+	Tuple
+}
+
+class SType
+{
+	kind:int64
+	width:int64
+	name:string
+	ownership:string
+	nullable:bool
+
+	fn init(kind:int64, width:int64, name:string)
+	{
+		self.kind = kind
+		self.width = width
+		self.name = name
+		self.ownership = ""
+	}
+}
+
+// LinkDirective records an @link directive: the target OS it applies to and
+// the libraries and frameworks to link. Collected from the merged item list by
+// the build driver so it can append the right -l/-framework flags.
+class LinkDirective
+{
+	os:string
+	libs:[]string
+	frameworks:[]string
+
+	fn init(os:string)
+	{
+		self.os = os
+		self.libs = new([]string)
+		self.frameworks = new([]string)
+	}
+}
+
+class AssemblyDirective
+{
+	kind:string
+	symbol:string
+	target:string
+	path:string
+	source:string
+	// Captured known assembly is immutable input; path remains logical.
+	capturedText:string
+	capturedRoot:string
+	captured:bool
+
+	fn init(kind:string, symbol:string, target:string, path:string)
+	{
+		self.kind = kind
+		self.symbol = symbol
+		self.target = target
+		self.path = path
+		self.source = ""
+		self.capturedText = ""
+		self.capturedRoot = ""
+		self.captured = false
+	}
+}
+
+fn makeType(kind:int64) SType
+{
+	ret new SType(kind, 0, "")
+}
+
+fn maxInt(a:int64, b:int64) int64
+{
+	if a > b
+	{
+		ret a
+	}
+	ret b
+}
+
+fn hasSubstr(s:string, sub:string) bool
+{
+	bs = strbytes(s)
+	bb = strbytes(sub)
+	if len(bb) == 0
+	{
+		ret true
+	}
+	for i = 0; i <= len(bs) - len(bb); i += 1
+	{
+		matches = true
+		for j = 0; j < len(bb); j += 1
+		{
+			if bs[i + j] != bb[j]
+			{
+				matches = false
+				break
+			}
+		}
+		if matches
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// strIndexOf returns the byte index of the first occurrence of c in s, or -1.
+fn strIndexOf(s:string, c:string) int64
+{
+	bs = strbytes(s)
+	for i = 0; i < len(bs); i += 1
+	{
+		if str(bs, i, 1) == c
+		{
+			ret i
+		}
+	}
+	ret -1
+}
+
+// sortStrings returns a copy of items sorted byte-wise ascending (insertion
+// sort; module and sibling lists are short).
+fn SortStrings(items:[]string) []string
+{
+	out = new([]string)
+	for i = 0; i < len(items); i += 1
+	{
+		append(out, items[i])
+	}
+	for i = 1; i < len(out); i += 1
+	{
+		key = out[i]
+		j = i - 1
+		for j >= 0 and out[j] > key
+		{
+			out[j + 1] = out[j]
+			j = j - 1
+		}
+		out[j + 1] = key
+	}
+	ret out
+}
+
+// ValidUtf8 reports whether s is canonical UTF-8, retaining the compiler API.
+fn ValidUtf8(s:string) bool
+{
+	ret utf8.Valid(strbytes(s))
+}

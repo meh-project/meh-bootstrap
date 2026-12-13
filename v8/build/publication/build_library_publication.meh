@@ -1,0 +1,211 @@
+@inc os
+@mod mehc
+@inc check
+@inc strings
+@inc archive/ar
+@inc object
+@inc syntax
+
+fn libraryExportedFunctionsFromItems(items:[]syntax.Node, primary:string, libraryName:string, libraryModule:string) []string
+{
+	out = new([]string)
+	seen = new(map[string]bool)
+	root = primary
+	if !os.Isdir(root)
+	{
+		root = dirOf(primary)
+	}
+	for item = items
+	{
+		if item.kind != syntax.N.Function or len(item.text) == 0 or dirOf(item.source) != root
+		{
+			continue
+		}
+		// The embeddable interpreter has a deliberately small C ABI. Keep its
+		// extraction roots in the API module so a script-lib build does not
+		// retain every exported compiler helper.
+		if libraryName == "mehscript" and os.Base(item.source) != "script_api.meh"
+		{
+			continue
+		}
+		// Parsed functions keep ownership overrides in text2; emission nodes
+		// use it for the module. An explicit ownership mode is still a root.
+		if len(item.text2) > 0 and item.text2 != "auto" and item.text2 != "manual" and item.text2 != "main" and item.text2 != libraryModule and item.text2 != libraryName
+		{
+			continue
+		}
+		first = strbytes(item.text)[0]
+		if first < 65 or first > 90 or seen[item.text]
+		{
+			continue
+		}
+		seen[item.text] = true
+		append(out, libraryName + "." + item.text)
+	}
+	ret out
+}
+
+fn populateArchive(archive:ar.Archive, objects:[]string, triple:string) bool
+{
+	for path = objects
+	{
+		data, readError = readBuildCacheBytes(path, buildCacheRecordMaxLimit)
+		if readError != nil
+		{
+			diagnosticMessage("error: could not read object for archive: " + readError.str())
+			ret false
+		}
+		member = ar.NewMember(os.Base(path), data)
+		append(archive.members, member)
+		parsed, parseError = object.Parse(data)
+		if parseError != nil
+		{
+			diagnosticMessage("error: could not inspect archive object " + path + ": " + parseError.str())
+			ret false
+		}
+		if !targetimage.RelocatableObjectMatchesTarget(data, parsed, triple)
+		{
+			diagnosticMessage("error: archive object " + path + " has incompatible format, machine or kind for target '" + triple + "'")
+			ret false
+		}
+		for definition = parsed.symbols
+		{
+			if !definition.defined or !definition.external or len(definition.name) == 0
+			{
+				continue
+			}
+			symbol = new ar.Symbol
+			symbol.name = definition.name
+			symbol.member = len(archive.members) - 1
+			append(archive.symbols, symbol)
+		}
+	}
+	ret true
+}
+
+// linkSharedLibrary publishes the C-facing Meh ABI as a platform shared
+// library. The IR and selected runtime assembly are already PIC, so they can
+// be linked directly without a target-level dependency API.
+fn linkSharedLibrary(o:BuildOptions, triple:string, object:string, nativeObjects:[]string, links:[]check.LinkDirective, dynlibs:[]string, outPath:string, needsCpp:bool, libraryHeader:string) int64
+{
+	tmpDir = buildWorkspace()
+	if os.Mkdirall(tmpDir, 0o755) != nil
+	{
+		diagnosticMessage("error: could not create shared-library build workspace")
+		ret 1
+	}
+	defer cleanupBuildWorkspace(tmpDir)
+	linkOut = os.PathJoin(tmpDir, "meh_link")
+	logicalOutput = outPath
+	if len(o.cacheLogicalOutput) > 0
+	{
+		logicalOutput = o.cacheLogicalOutput
+	}
+	if o.debugInfo and isAppleTarget(triple) and !isDarwinArm64Backend(o)
+	{
+		linkOut = os.PathJoin(tmpDir, os.Base(logicalOutput))
+	}
+	if usesInternalLinuxHosted(o)
+	{
+		o.nativeCpp = needsCpp
+		objects = [object]
+		for path = nativeObjects
+		{
+			append(objects, path)
+		}
+		_, e = inTreeLinuxLink(o, triple, objects, links, dynlibs, logicalOutput, linkOut, true, "")
+		if e != nil and !tryExternalLinker(o, e)
+		{
+			diagnosticMessage("error: " + e.str())
+			ret 1
+		}
+	}
+	if !usesInternalLinuxHosted(o)
+	{
+		args, argumentError = sharedLibraryLinkArguments(o, triple, object, nativeObjects, links, dynlibs, logicalOutput, linkOut, needsCpp)
+		if argumentError != nil
+		{
+			diagnosticMessage("error: " + argumentError.str())
+			ret 1
+		}
+		if !usesInternalDarwinLink(o) and (isAMD64NativeBackend(o) or isARM64ELFBackend(o))
+		{
+			prefix, linkerError = hostedLinkerPrefix(o, tmpDir, isAppleTarget(triple) or nativeELFDriverProvidesTarget(o, triple, args[0]))
+			if linkerError != nil
+			{
+				diagnosticMessage("error: preparing native linker: " + linkerError.str())
+				ret 1
+			}
+			if prefix != ""
+			{
+				append(args, "-B" + prefix)
+			}
+		}
+		if o.darwinDriverPlan != nil
+		{
+			plan = o.darwinDriverPlan
+			policy, policyError = sharedLibraryLinkArguments(o, triple, plan.input, new([]string), links, dynlibs, logicalOutput, plan.output, needsCpp)
+			if policyError != nil
+			{
+				o.cacheOutput = nil
+			}
+			else
+			{
+				objects = [object]
+				for path = nativeObjects
+				{
+					append(objects, path)
+				}
+				args = applyDarwinDriverPlan(o, policy, objects, linkOut, args)
+			}
+		}
+		printVerbose(o, args)
+		permitDarwinDerivedObjects(o, object, nativeObjects)
+		so, se, code, err = runSelectedDarwinLink(o, args)
+		if len(err) > 0 or code != "0"
+		{
+			os.Remove(linkOut)
+			diagnosticMessage("error: linking shared library failed")
+			showOut(so, se)
+			ret 1
+		}
+	}
+	debugBundle = ""
+	if o.debugInfo and isAppleTarget(triple) and !isDarwinArm64Backend(o)
+	{
+		debugBundle = linkOut + ".dSYM"
+		if !generateDarwinDebugBundle(linkOut, debugBundle, o)
+		{
+			ret 1
+		}
+	}
+	if !isDarwinArm64Backend(o)
+	{
+		if (!isARM64ELFBackend(o) and !isAMD64NativeBackend(o) and !stripBinary(linkOut, o)) or !restoreDarwinObjectImage(linkOut, o)
+		{
+			os.Remove(linkOut)
+			ret 1
+		}
+	}
+	if usesInternalDarwinLink(o) and isAMD64NativeBackend(o) and !emitStrippedDarwinImage(o) and !signInternalDarwinImage(o, linkOut)
+	{
+		ret 1
+	}
+	data, readError = readBuildCacheBytes(linkOut, buildCacheRecordMaxLimit)
+	if readError != nil or !targetimage.LinkedImageMatchesTarget(data, triple, true)
+	{
+		os.Remove(linkOut)
+		diagnosticMessage("error: linked shared library has incompatible format or machine for target '" + triple + "'")
+		ret 1
+	}
+	if !publishDarwinDebugImage(linkOut, outPath, data, debugBundle, libraryHeader, o)
+	{
+		os.Remove(linkOut)
+		ret 1
+	}
+	if len(o.cacheLogicalOutput) == 0
+	{
+		reportBuildArtifact(outPath, o)
+	}
+	ret 0
+}

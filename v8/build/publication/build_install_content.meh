@@ -1,0 +1,94 @@
+@mod mehc
+@inc os
+@inc strings
+@inc json
+@inc toolchain
+
+// installAssets copies each declared asset from its host path into the share
+// tree. A directory asset is copied recursively.
+fn installAssets(graph:json.JsonValue, shareRoot:string, baseDir:string, o:BuildOptions) int64
+{
+	assets = graph.Get("assets")
+	if !assets.IsArray()
+	{
+		ret 0
+	}
+	for i = 0; i < assets.Len(); i += 1
+	{
+		a = assets.At(i)
+		from = a.Get("from").Str()
+		to = a.Get("to").Str()
+		if len(from) == 0 or len(to) == 0
+		{
+			diagnosticMessage("error: an asset needs both from and to")
+			ret 1
+		}
+		if !safeInstallDestination(to)
+		{
+			diagnosticMessage("error: invalid asset destination: " + to)
+			ret 1
+		}
+		dest = shareRoot + "/" + to
+		srcPath = from
+		if !os.IsAbs(from)
+		{
+			srcPath = os.PathJoin(baseDir, from)
+		}
+		if !copyPath(srcPath, dest)
+		{
+			diagnosticMessage("error: could not copy asset " + from)
+			ret 1
+		}
+		reportInstallItem("asset", srcPath, dest, o)
+	}
+	ret 0
+}
+
+// installDownloads fetches each declared download, verifies its sha256 and
+// places it in the share tree.
+fn installDownloads(graph:json.JsonValue, shareRoot:string, _:string, o:BuildOptions) int64
+{
+	downloads = graph.Get("downloads")
+	if !downloads.IsArray()
+	{
+		ret 0
+	}
+	for i = 0; i < downloads.Len(); i += 1
+	{
+		d = downloads.At(i)
+		url = d.Get("url").Str()
+		sha = d.Get("sha256").Str()
+		to = d.Get("to").Str()
+		if len(url) == 0 or len(to) == 0
+		{
+			diagnosticMessage("error: a download needs both url and to")
+			ret 1
+		}
+		if !safeInstallDestination(to)
+		{
+			diagnosticMessage("error: invalid download destination: " + to)
+			ret 1
+		}
+		dest = shareRoot + "/" + to
+		if !fetchDownload(url, sha, dest)
+		{
+			diagnosticMessage("error: could not fetch " + url)
+			ret 1
+		}
+		reportInstallItem("download", url, dest, o)
+	}
+	ret 0
+}
+
+// fetchDownload streams url to dest through the shared toolchain downloader,
+// verifying sha256 when given.
+fn fetchDownload(url:string, sha:string, dest:string) bool
+{
+	e = toolchain.Download(url, sha, dest)
+	if e != nil
+	{
+		diagnosticMessage("error: " + e.str())
+		ret false
+	}
+	ret true
+}

@@ -1,0 +1,166 @@
+@mod shape
+@inc os
+@inc syntax
+
+extend class ShapeRun
+{
+	fn formatFiles(files:[]string) int64
+	{
+		problems, parallel = self.formatFilesParallel(files)
+		if parallel
+		{
+			ret problems
+		}
+		ret self.formatFilesSequential(files)
+	}
+
+	fn formatFilesSequential(files:[]string) int64
+	{
+		problems = 0
+		for path = files
+		{
+			problems += self.formatFile(path)
+		}
+		ret problems
+	}
+
+	fn formatFile(path:string) int64
+	{
+		src, re = readSource(path)
+		if re != nil
+		{
+			eprintln("mehc shape: {}: {}", path, re)
+			ret 1
+		}
+		out, items, se = syntax.ShapeParsed(src)
+		if se != nil
+		{
+			eprintln("mehc shape: {}: {}", path, se)
+			ret 1
+		}
+		duplicates = duplicateIncDiagnostics(items, path)
+		for diagnostic = duplicates
+		{
+			eprintln("{}", diagnostic)
+		}
+		problems = len(duplicates)
+		if self.mode == ShapeMode.List
+		{
+			unused = unusedIncDiagnostics(items, path)
+			for diagnostic = unused
+			{
+				eprintln("{}", diagnostic)
+			}
+			problems += len(unused)
+		}
+		out, missing, transformError = self.transform(out, items, self.siblingItemsFor(items, path), self.mode != ShapeMode.Print)
+		if transformError != nil
+		{
+			eprintln("mehc shape: {}: {}", path, transformError)
+			ret problems + 1
+		}
+		ret problems + self.publish(path, src, out, missing)
+	}
+
+	fn transform(out:string, items:[]syntax.Node, siblings:[]syntax.Node, applyImports:bool) string, []string, error
+	{
+		missing = new([]string)
+		if self.fixImports
+		{
+			references = importReferences(items, siblings)
+			missing = missingInc(references, items)
+			if len(missing) > 0 and applyImports
+			{
+				qualified, qe = qualifiedImportSource(out, items, references, missing)
+				if qe != nil
+				{
+					ret "", missing, qe
+				}
+				imports = incNames(items, "inc")
+				needed = new([]string)
+				for owner = missing
+				{
+					if !containsName(imports, owner)
+					{
+						append(needed, owner)
+					}
+				}
+				out = insertDirectives(qualified, needed)
+			}
+		}
+		if self.fixCase
+		{
+			out = fixCaseTypos(out, siblings)
+		}
+		if self.paranoid
+		{
+			out = paranoidTransform(out, siblings)
+		}
+		ret out, missing, nil
+	}
+
+	fn publish(path:string, src:string, out:string, missing:[]string) int64
+	{
+		match self.mode
+		{
+			case ShapeMode.List:
+			{
+				if out != src or len(missing) > 0
+				{
+					ret 1 + writeOut(path, path + "\n")
+				}
+			}
+			case ShapeMode.Diff:
+			{
+				problems = 0
+				if out != src
+				{
+					problems += writeOut(path, lineDiff(src, out) + "\n")
+				}
+				for name = missing
+				{
+					println("+ @inc {}", name)
+				}
+				ret problems
+			}
+			case ShapeMode.Print: ret writeOut(path, out)
+			case ShapeMode.Write:
+			{
+				if path == "-"
+				{
+					ret writeOut(path, out)
+				}
+				if out == src
+				{
+					ret 0
+				}
+				e = os.Writefile(path, out)
+				if e != nil
+				{
+					eprintln("mehc shape: {}: {}", path, e)
+					ret 1
+				}
+				for name = missing
+				{
+					eprintln("{}: qualified @inc {}", path, name)
+				}
+			}
+		}
+		ret 0
+	}
+}
+
+fn FormatBuffer(source:string, siblings:[]syntax.Node, fixImports:bool, fixCase:bool, paranoid:bool) string, error
+{
+	out, items, e = syntax.ShapeParsed(source)
+	if e != nil
+	{
+		ret "", e
+	}
+	run = new ShapeRun
+	run.fixImports = fixImports
+	run.fixCase = fixCase
+	run.paranoid = paranoid
+	formatted, _, transformError = run.transform(out, items, siblings, true)
+	ret formatted, transformError
+}

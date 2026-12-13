@@ -1,0 +1,155 @@
+@mod mehc
+@inc compiler
+@inc asm/arm64
+@inc syntax
+
+fn arm64BufferResult(method:string) compiler.SType
+{
+	if method == "freeze"
+	{
+		ret new compiler.SType(compiler.TK.List, 0, "list:uint8")
+	}
+	if method == "len" or method == "cap"
+	{
+		ret new compiler.SType(compiler.TK.Int, 64, "")
+	}
+	ret new compiler.SType(compiler.TK.Invalid, 0, "")
+}
+
+fn arm64BufferNewCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
+{
+	if len(n.parts) > 1 or (len(n.parts) == 1 and !arm64IntegerType(arm64ExprType(n.parts[0], s)))
+	{
+		s.error = "Darwin/arm64 new buffer requires at most one integer capacity at " + s.sourcePath + ":" + s.sourceLine.str()
+		ret new Arm64Code
+	}
+	code = arm64IntegerCode(0, s)
+	if len(n.parts) == 1
+	{
+		code = arm64ExpressionCode(n.parts[0], s, depth + 1)
+	}
+	ret arm64CodeJoin([code, arm64CallCode("_mehfn.bufferNew")])
+}
+
+fn arm64BufferCallCode(n:syntax.Node, s:Arm64State, depth:int64) Arm64Code
+{
+	symbol = ""
+	arguments = int64(0)
+	match n.text
+	{
+		case "append":
+		{
+			symbol = "bufferAppend"
+			arguments = 1
+		}
+		case "appendByte":
+		{
+			symbol = "bufferAppendByte"
+			arguments = 1
+		}
+		case "reset": symbol = "bufferReset"
+		case "len": symbol = "bufferLen"
+		case "cap": symbol = "bufferCap"
+		case "freeze": symbol = "bufferFreeze"
+	}
+	if len(symbol) == 0 or len(n.parts) != 1 or len(n.extra) != arguments
+	{
+		s.error = "Darwin/arm64 unsupported buffer method '" + n.text + "' or argument count at " + s.sourcePath + ":" + s.sourceLine.str()
+		ret new Arm64Code
+	}
+	if arguments == 1
+	{
+		argumentType = arm64ExprType(n.extra[0], s)
+		valid = arm64IntegerType(argumentType)
+		if n.text == "append"
+		{
+			valid = argumentType.kind == compiler.TK.Nil
+			if arm64ListType(argumentType)
+			{
+				element = arm64ListElement(argumentType)
+				valid = element.kind == compiler.TK.UInt and element.width == 8
+			}
+		}
+		if !valid
+		{
+			s.error = "Darwin/arm64 buffer method '" + n.text + "' has an unsupported argument type at " + s.sourcePath + ":" + s.sourceLine.str()
+			ret new Arm64Code
+		}
+	}
+	base = (s.scratchBase + depth * s.scratchStride) * 8
+	field = n.parts[0]
+	for field.kind == syntax.N.Group and len(field.parts) == 1
+	{
+		field = field.parts[0]
+	}
+	parent:compiler.SType = nil
+	table = int64(-1)
+	code = new Arm64Code
+	if arm64OwnedClassField(field, s) and arm64ClassReleasable(arm64ExprType(field.parts[0], s), s)
+	{
+		parent = arm64ExprType(field.parts[0], s)
+		info = arm64ClassInfo(parent, s)
+		offset = arm64ClassFieldOffset(info, arm64ClassField(parent, field.text, s), s)
+		arm64CodeAppend(code, arm64ExpressionCode(field.parts[0], s, depth + 1))
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + 16, s))
+		if s.cancellationTemporaryStride > 0
+		{
+			table = (s.cancellationTemporaryBase + depth * s.cancellationTemporaryStride) * 8
+			slots = [base / 8 + 2]
+			types = [parent]
+			if n.text == "freeze"
+			{
+				append(slots, base / 8 + 3)
+				append(types, arm64BufferResult(n.text))
+				arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.ZR(64), arm64.SP(64), base + 24, s))
+			}
+			arm64CodeAppend(code, arm64EntryCancellationTableCode(table, slots, types, s.frameSize, s))
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + 16, s))
+		}
+		arm64CodeAppend(code, arm64ClassReceiverGuardCode(field.parts[0], arm64.GPR(0, 64), field, s))
+		arm64CodeAppend(code, arm64TsanReadSavedFieldCode(8, offset, base + 16, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + 16, s))
+		arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.GPR(0, 64), offset, s))
+	}
+	else
+	{
+		code = arm64ExpressionCode(n.parts[0], s, depth + 1)
+	}
+	cleanup:Arm64Code = nil
+	if arguments == 1
+	{
+		arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base, s))
+		arm64CodeAppend(code, arm64ExpressionCode(n.extra[0], s, depth + 1))
+		if n.text == "append"
+		{
+			cleanup = arm64ReleaseCollectionTemporaryCode(n.extra[0], s)
+			if cleanup != nil and len(cleanup.parts) > 0
+			{
+				arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + 8, s))
+				cleanup = arm64CodeJoin([arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + 8, s), cleanup])
+			}
+		}
+		arm64CodeAppend(code, arm64CodeJoin([arm64RawMoveCode(1), arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base, s)]))
+	}
+	arm64CodeAppend(code, arm64CallCode("_mehfn." + symbol))
+	arm64CodeAppend(code, cleanup)
+	if parent != nil
+	{
+		result = arm64BufferResult(n.text)
+		if result.kind != compiler.TK.Invalid
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, true, arm64.GPR(0, 64), arm64.SP(64), base + 24, s))
+		}
+		arm64CodeAppend(code, arm64EntryTakeCleanupSlotCode(base + 16, parent, s))
+		arm64CodeAppend(code, arm64ReleaseClassCode(parent, s))
+		if table >= 0
+		{
+			arm64CodeAppend(code, arm64ForgetCancellationTableCode(table, s))
+		}
+		if result.kind != compiler.TK.Invalid
+		{
+			arm64CodeAppend(code, arm64RawValueCode(8, false, arm64.GPR(0, 64), arm64.SP(64), base + 24, s))
+		}
+	}
+	ret code
+}

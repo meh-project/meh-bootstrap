@@ -1,0 +1,188 @@
+@mod resolver
+@inc strings
+
+// resolver is a small, blocking DNS client. It reads the host's resolver and
+// hosts configuration, sends DNS wire-format queries over socket.UDPConn, and
+// returns numeric A/AAAA candidates. It intentionally does not import net so
+// name resolution cannot become part of the low-level socket layer.
+
+// ResolverQueryRetries sets the number of DNS query retries before failure.
+const ResolverQueryRetries:int64 = 2
+// ResolverQueryTimeout identifies a standard-library constant.
+const ResolverQueryTimeout:int64 = 3
+
+fn resolverNumeric(host:string) bool
+{
+	address, _, _, ok = syscallNetAddress(host, 1)
+	if ok
+	{
+		rawFree(address)
+	}
+	ret ok
+}
+
+fn resolverSearchNames(host:string) []string
+{
+	base = strings.TrimSuffix(host, ".")
+	if base == ""
+	{
+		ret new([]string)
+	}
+	names = new([]string)
+	bytes = strbytes(host)
+	absolute = len(bytes) > 0 and bytes[len(bytes) - 1] == 46
+	hasDot = strings.Contains(base, ".")
+	domains = resolverSearchDomains()
+	if !absolute and !hasDot
+	{
+		for domain = domains
+		{
+			if domain != ""
+			{
+				append(names, base + "." + strings.TrimSuffix(domain, "."))
+			}
+		}
+	}
+	append(names, base)
+	if !absolute and hasDot
+	{
+		for domain = domains
+		{
+			if domain != ""
+			{
+				append(names, base + "." + strings.TrimSuffix(domain, "."))
+			}
+		}
+	}
+	ret names
+}
+
+fn resolveName(host:string, depth:int64, servers:[]string, port:int64) []string, error
+{
+	if len(host) == 0
+	{
+		ret new([]string), error("resolver: empty host")
+	}
+	if resolverNumeric(host)
+	{
+		ret [host], nil
+	}
+	values = resolverHosts(host)
+	if len(values) > 0
+	{
+		ret values, nil
+	}
+	if depth > 3
+	{
+		ret new([]string), error("resolver: CNAME chain too long")
+	}
+	if len(servers) == 0
+	{
+		ret new([]string), error("resolver: no nameserver configured")
+	}
+	lastError:error = error("resolver: lookup failed")
+	hadError = false
+	for server = servers
+	{
+		for attempt = 0; attempt < ResolverQueryRetries; attempt += 1
+		{
+			all = new([]string)
+			alias = ""
+			for kind = [1, 28]
+			{
+				found, cname, e = dnsQuery(server, port, host, kind)
+				if e != nil
+				{
+					if !hadError
+					{
+						lastError = e
+						hadError = true
+					}
+					continue
+				}
+				for value = found
+				{
+					append(all, value)
+				}
+				if cname != ""
+				{
+					alias = cname
+				}
+			}
+			if len(all) > 0
+			{
+				ret all, nil
+			}
+			if alias != ""
+			{
+				returnValues, e = resolveName(alias, depth + 1, servers, port)
+				if e == nil and len(returnValues) > 0
+				{
+					ret returnValues, nil
+				}
+				if e != nil and !hadError
+				{
+					lastError = e
+					hadError = true
+				}
+			}
+		}
+	}
+	ret new([]string), lastError
+}
+
+// Resolve returns numeric IPv4/IPv6 candidates in resolver order. Numeric
+// literals are accepted without touching the configured DNS servers.
+fn Resolve(host:string) []string, error
+{
+	if resolverNumeric(host)
+	{
+		ret [host], nil
+	}
+	names = resolverSearchNames(host)
+	if len(names) == 0
+	{
+		ret new([]string), error("resolver: empty host")
+	}
+	servers = resolverServers()
+	lastError:error = error("resolver: lookup failed")
+	for name = names
+	{
+		values, e = resolveName(name, 0, servers, 53)
+		if e == nil and len(values) > 0
+		{
+			ret values, nil
+		}
+		if e != nil
+		{
+			lastError = e
+		}
+	}
+	ret new([]string), lastError
+}
+
+// ResolveAt resolves host through one explicit numeric DNS server and port.
+// It is useful for applications with a private resolver and for deterministic
+// resolver tests; search-domain expansion is intentionally left to Resolve.
+fn ResolveAt(host:string, server:string, port:int64) []string, error
+{
+	name = strings.TrimSuffix(host, ".")
+	if name == ""
+	{
+		ret new([]string), error("resolver: empty host")
+	}
+	if port <= 0 or port > 65535 or !resolverNumeric(server)
+	{
+		ret new([]string), error("resolver: invalid DNS server")
+	}
+	values, e = resolveName(name, 0, [server], port)
+	ret values, e
+}
+
+// LookupIP is the explicit spelling for callers that want to document that
+// the result contains address literals rather than host names.
+fn LookupIP(host:string) []string, error
+{
+	values, e = Resolve(host)
+	ret values, e
+}

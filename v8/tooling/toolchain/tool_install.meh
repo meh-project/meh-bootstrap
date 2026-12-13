@@ -1,0 +1,128 @@
+@mod mehc
+@inc os
+@inc strings
+@inc toolchain
+
+fn chooseTool() string, error
+{
+	if !os.Isatty(0)
+	{
+		ret "", error("usage: mehc tool install <id> [--reinstall]")
+	}
+	plugins = toolPlugins()
+	println("Choose a toolchain to install")
+	for index, plugin = plugins
+	{
+		state = "available"
+		if installedPluginVersion(plugin.id) != ""
+		{
+			state = "installed"
+		}
+		println("  {}. {} v{} ({})", index + 1, plugin.id, plugin.version, state)
+	}
+	line, e = os.Input("Component number (Enter to cancel): ")
+	if e != nil
+	{
+		ret "", e
+	}
+	line = strings.Trim(line)
+	if line == ""
+	{
+		ret "", nil
+	}
+	choice, valid = parseInt(line)
+	if !valid or (choice < 1) or (choice > len(plugins))
+	{
+		ret "", error("invalid component number '" + line + "'")
+	}
+	ret plugins[choice - 1].id, nil
+}
+
+fn toolInstallError(e:error) int64
+{
+	diagnosticMessage("error: " + e.str())
+	ret 1
+}
+
+fn installTool(id:string, url:string, sha:string, reinstall:bool) int64
+{
+	if id == ""
+	{
+		selected, e = chooseTool()
+		if e != nil
+		{
+			eprintln(e.str())
+			ret 2
+		}
+		if selected == ""
+		{
+			ret 0
+		}
+		id = selected
+	}
+	plugin, found = findPlugin(id)
+	if !found
+	{
+		eprintln("mehc: unknown component '{}'", id)
+		ret 2
+	}
+	opts = new toolchain.InstallOptions
+	opts.url = url
+	opts.sha256 = sha
+	opts.reinstall = reinstall
+	installed, already, e = toolchain.Install(id, opts)
+	if e != nil
+	{
+		ret toolInstallError(e)
+	}
+	if already
+	{
+		println("plugin '{}' is already installed", id)
+		ret 0
+	}
+	println("installed {} v{} at {}", id, plugin.version, installed)
+	ret 0
+}
+
+// promptInstallMissingToolchain offers interactive on-demand installation when
+// a build requires a known cross sysroot that is not yet in the shared cache.
+// Non-interactive builds (CI, pipes, scripts) never prompt or download.
+fn promptInstallMissingToolchain(o:BuildOptions) BuildOptions
+{
+	if (o.missingToolchainID == "") or !os.Isatty(0) or !os.Isatty(2)
+	{
+		ret o
+	}
+	id = o.missingToolchainID
+	target = selectedTarget(o)
+	line, e = os.Input("Missing sysroot for '" + target + "' (" + id + "). Install now? [y/N]: ")
+	if e != nil
+	{
+		ret o
+	}
+	answer = strings.ToLower(strings.Trim(line))
+	if (answer != "y") and (answer != "yes")
+	{
+		ret o
+	}
+	plugin, found = findPlugin(id)
+	opts = new toolchain.InstallOptions
+	installed, _, installError = toolchain.Install(id, opts)
+	if installError != nil
+	{
+		o.toolchainError = "error: " + installError.str()
+		o.missingToolchainID = ""
+		ret o
+	}
+	if found
+	{
+		eprintln("installed {} v{} at {}", id, plugin.version, installed)
+	}
+	else
+	{
+		eprintln("installed {} at {}", id, installed)
+	}
+	o.toolchainError = ""
+	o.missingToolchainID = ""
+	ret prepareBuildTarget(o)
+}

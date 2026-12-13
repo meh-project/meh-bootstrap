@@ -1,0 +1,141 @@
+@mod crypto
+
+// ML-DSA-87, FIPS 204. Shares the parameterised core in mldsa.meh.
+
+// MLDSA87PublicKey describes a standard-library data type.
+class MLDSA87PublicKey
+{
+	encoded:[]byte
+
+	fn init(encoded:[]byte)
+	{
+		self.encoded = encoded
+	}
+}
+
+// MLDSA87PrivateKey describes a standard-library data type.
+class MLDSA87PrivateKey
+{
+	encoded:[]byte
+	publicKey:MLDSA87PublicKey
+
+	fn init(encoded:[]byte, publicKey:MLDSA87PublicKey)
+	{
+		self.encoded = encoded
+		self.publicKey = publicKey
+	}
+}
+
+// MLDSA87KeyPair describes a standard-library data type.
+class MLDSA87KeyPair
+{
+	publicKey:MLDSA87PublicKey
+	privateKey:MLDSA87PrivateKey
+
+	fn init(publicKey:MLDSA87PublicKey, privateKey:MLDSA87PrivateKey)
+	{
+		self.publicKey = publicKey
+		self.privateKey = privateKey
+	}
+}
+
+// MLDSA87SignInternal signs a caller-supplied 64-byte representative.
+fn MLDSA87SignInternal(key:MLDSA87PrivateKey, mu:[]byte, randomness:[]byte) []byte, error
+{
+	if key == nil
+	{
+		ret bytes(0), error("crypto: invalid ML-DSA-87 private key")
+	}
+	signature, e = dsaSignInternalBytes(dsaParams87(), key.encoded, mu, randomness)
+	ret signature, e
+}
+
+// MLDSA87SignWithContext signs message with a context of at most 255 bytes.
+fn MLDSA87SignWithContext(key:MLDSA87PrivateKey, message:[]byte, context:[]byte, randomness:[]byte) []byte, error
+{
+	if key == nil
+	{
+		ret bytes(0), error("crypto: invalid ML-DSA-87 private key")
+	}
+	signature, e = dsaSignWithContextBytes(dsaParams87(), key.encoded, message, context, randomness)
+	ret signature, e
+}
+
+// MLDSA87Sign signs message with an empty context. Randomness must contain 32 bytes.
+fn MLDSA87Sign(key:MLDSA87PrivateKey, message:[]byte, randomness:[]byte) []byte, error
+{
+	signature, e = MLDSA87SignWithContext(key, message, bytes(0), randomness)
+	ret signature, e
+}
+
+// MLDSA87VerifyInternal verifies a signature over a 64-byte representative.
+fn MLDSA87VerifyInternal(key:MLDSA87PublicKey, mu:[]byte, signature:[]byte) bool
+{
+	if key == nil
+	{
+		ret false
+	}
+	ret dsaVerifyInternalBytes(dsaParams87(), key.encoded, mu, signature)
+}
+
+// MLDSA87VerifyWithContext verifies message with a context of at most 255 bytes.
+fn MLDSA87VerifyWithContext(key:MLDSA87PublicKey, message:[]byte, context:[]byte, signature:[]byte) bool
+{
+	if key == nil
+	{
+		ret false
+	}
+	ret dsaVerifyWithContextBytes(dsaParams87(), key.encoded, message, context, signature)
+}
+
+// MLDSA87Verify verifies a signature over message with an empty context.
+fn MLDSA87Verify(key:MLDSA87PublicKey, message:[]byte, signature:[]byte) bool
+{
+	ret MLDSA87VerifyWithContext(key, message, bytes(0), signature)
+}
+
+// MLDSA87KeyGen derives an ML-DSA-87 key pair from a 32-byte seed.
+fn MLDSA87KeyGen(seed:[]byte) MLDSA87KeyPair, error
+{
+	publicBytes, privateBytes, e = dsaKeyGenBytes(dsaParams87(), seed)
+	if e != nil
+	{
+		ret nil, e
+	}
+	publicKey = new MLDSA87PublicKey(publicBytes)
+	ret new MLDSA87KeyPair(publicKey, new MLDSA87PrivateKey(privateBytes, publicKey)), nil
+}
+
+// MLDSA87PublicKeyFromBytes parses an encoded ML-DSA-87 public key.
+fn MLDSA87PublicKeyFromBytes(data:[]byte) MLDSA87PublicKey, error
+{
+	_, _, e = dsaUnpackPublic(dsaParams87(), data)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret new MLDSA87PublicKey(data), nil
+}
+
+// MLDSA87PrivateKeyFromBytes parses an encoded ML-DSA-87 private key.
+fn MLDSA87PrivateKeyFromBytes(data:[]byte) MLDSA87PrivateKey, error
+{
+	publicData, e = dsaDerivePublicFromPrivate(dsaParams87(), data)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret new MLDSA87PrivateKey(data, new MLDSA87PublicKey(publicData)), nil
+}
+
+// NewMLDSA87PrivateKeyPKCS8DER parses a raw or PKCS#8 ML-DSA-87 private key.
+fn NewMLDSA87PrivateKeyPKCS8DER(data:[]byte) MLDSA87PrivateKey, error
+{
+	payload, e = dsaExtractPKCS8Payload(dsaParams87(), data)
+	if e != nil
+	{
+		ret nil, e
+	}
+	key, ke = MLDSA87PrivateKeyFromBytes(payload)
+	ret key, ke
+}

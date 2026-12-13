@@ -1,0 +1,6 @@
+@mod mehc
+
+fn hostMemoryHeadroomBytes() int64
+{
+	ret 0
+}

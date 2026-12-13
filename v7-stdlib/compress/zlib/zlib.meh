@@ -1,0 +1,190 @@
+@mod zlib
+@inc compress/deflate
+@inc io
+
+fn zlibAdler32Scalar(data:[]byte) int64
+{
+	n = len(data)
+	a:int64 = 1
+	b:int64 = 0
+	if n == 0
+	{
+		ret 1
+	}
+	items = rawLoadPtr(rawAddr(data), 24)
+	i:int64 = 0
+	mask = uint(0x00FF00FF00FF00FF)
+	// Defer modulo reduction for up to 5552 bytes per chunk (RFC 1950 / zlib NMAX).
+	for i < n
+	{
+		chunkEnd = i + 5552
+		if chunkEnd > n
+		{
+			chunkEnd = n
+		}
+		for (i + 128) <= chunkEnd
+		{
+			sEven:uint64 = 0
+			sOdd:uint64 = 0
+			bEven:uint64 = 0
+			bOdd:uint64 = 0
+			for step = 0; step < 16; step += 1
+			{
+				w = uint(rawLoad64(items, i))
+				bEven += sEven
+				bOdd += sOdd
+				sEven += w & mask
+				sOdd += (w >> uint(8)) & mask
+				i += 8
+			}
+			beSum = int((bEven & uint(0xFFFF)) + ((bEven >> uint(16)) & uint(0xFFFF)) + ((bEven >> uint(32)) & uint(0xFFFF)) + (bEven >> uint(48)))
+			boSum = int((bOdd & uint(0xFFFF)) + ((bOdd >> uint(16)) & uint(0xFFFF)) + ((bOdd >> uint(32)) & uint(0xFFFF)) + (bOdd >> uint(48)))
+			e0 = int(sEven & uint(0xFFFF))
+			e1 = int((sEven >> uint(16)) & uint(0xFFFF))
+			e2 = int((sEven >> uint(32)) & uint(0xFFFF))
+			e3 = int(sEven >> uint(48))
+			o0 = int(sOdd & uint(0xFFFF))
+			o1 = int((sOdd >> uint(16)) & uint(0xFFFF))
+			o2 = int((sOdd >> uint(32)) & uint(0xFFFF))
+			o3 = int(sOdd >> uint(48))
+			b += (a << 7) + ((beSum + boSum) << 3) + (e0 << 3) + (e1 * 6) + (e2 << 2) + (e3 << 1) + (o0 * 7) + (o1 * 5) + (o2 * 3) + o3
+			a += e0 + e1 + e2 + e3 + o0 + o1 + o2 + o3
+		}
+		for i < chunkEnd
+		{
+			a += rawLoad8(items, i)
+			b += a
+			i += 1
+		}
+		a = a % 65521
+		b = b % 65521
+	}
+	ret (b << 16) | a
+}
+
+fn zlibPut32(data:[]byte, at:int64, value:int64)
+{
+	rawStore8(rawLoadPtr(rawAddr(data), 24), at, (value >> 24) & 255)
+	rawStore8(rawLoadPtr(rawAddr(data), 24), at + 1, (value >> 16) & 255)
+	rawStore8(rawLoadPtr(rawAddr(data), 24), at + 2, (value >> 8) & 255)
+	rawStore8(rawLoadPtr(rawAddr(data), 24), at + 3, value & 255)
+	ret
+}
+
+// Deflate encodes data as an RFC 1950 zlib stream using raw DEFLATE.
+fn Deflate(data:[]byte) []byte
+{
+	raw = deflate.Deflate(data)
+	out = bytes(len(raw) + 6)
+	items = rawLoadPtr(rawAddr(out), 24)
+	rawStore8(items, 0, 0x78)
+	rawStore8(items, 1, 0x9C)
+	if len(raw) > 0
+	{
+		rawItems = rawLoadPtr(rawAddr(raw), 24)
+		bytesMoveRaw(items + uint(2), rawItems, len(raw))
+	}
+	zlibPut32(out, len(raw) + 2, zlibAdler32(data))
+	ret out
+}
+
+// Inflate decodes one complete RFC 1950 zlib stream.
+fn Inflate(data:[]byte) []byte, error
+{
+	out, e = zlib.InflateLimit(data, io.DefaultReadAllLimit)
+	ret out, e
+}
+
+// InflateInto decodes one complete RFC 1950 zlib stream, reusing dst's backing
+// buffer when non-nil and returning the resulting slice.
+fn InflateInto(data:[]byte, dst:[]byte) []byte, error
+{
+	out, e = zlib.InflateLimitInto(data, dst, io.DefaultReadAllLimit)
+	ret out, e
+}
+
+// InflateLimit decodes a zlib stream and bounds decompressed output.
+fn InflateLimit(data:[]byte, limit:int64) []byte, error
+{
+	ret zlib.InflateLimitInto(data, nil, limit)
+}
+
+// Inflater holds reusable DEFLATE decode tables and scratch buffers so callers
+// can decompress repeated zlib streams without per-call table allocations.
+class Inflater
+{
+	raw:deflate.Inflater
+
+	fn InflateInto(data:[]byte, dst:[]byte) []byte, error
+	{
+		ret self.InflateLimitInto(data, dst, io.DefaultReadAllLimit)
+	}
+
+	fn InflateLimitInto(data:[]byte, dst:[]byte, limit:int64) []byte, error
+	{
+		if self.raw == nil
+		{
+			self.raw = new deflate.Inflater
+		}
+		ret zlibInflateLimitInto(data, dst, limit, self.raw)
+	}
+}
+
+// InflateLimitInto decodes a zlib stream into dst (reusing its capacity when
+// non-nil) and bounds decompressed output.
+fn InflateLimitInto(data:[]byte, dst:[]byte, limit:int64) []byte, error
+{
+	ret zlibInflateLimitInto(data, dst, limit, nil)
+}
+
+fn zlibInflateLimitInto(data:[]byte, dst:[]byte, limit:int64, inf:deflate.Inflater) []byte, error
+{
+	if len(data) < 6
+	{
+		ret bytes(0), error("zlib: input too short")
+	}
+	if limit < 0
+	{
+		ret bytes(0), error("zlib: negative decompressed size limit")
+	}
+	cmf = int(data[0])
+	flg = int(data[1])
+	if (cmf & 15) != 8
+	{
+		ret bytes(0), error("zlib: invalid compression method")
+	}
+	windowBits = (cmf >> 4) + 8
+	if windowBits > 15
+	{
+		ret bytes(0), error("zlib: invalid window size")
+	}
+	if ((cmf << 8) | flg) % 31 != 0
+	{
+		ret bytes(0), error("zlib: invalid header checksum")
+	}
+	if (flg & 32) != 0
+	{
+		ret bytes(0), error("zlib: preset dictionary is unsupported")
+	}
+	body = data[2:len(data) - 4]
+	out:[]byte = nil
+	e:error = nil
+	if inf != nil
+	{
+		out, e = inf.InflateWindowLimitInto(body, dst, limit, 1 << windowBits)
+	}
+	else
+	{
+		out, e = deflate.InflateWindowLimitInto(body, dst, limit, 1 << windowBits)
+	}
+	if e != nil
+	{
+		ret bytes(0), e
+	}
+	trailer = (int(data[len(data) - 4]) << 24) | (int(data[len(data) - 3]) << 16) | (int(data[len(data) - 2]) << 8) | int(data[len(data) - 1])
+	if zlibAdler32(out) != trailer
+	{
+		ret bytes(0), error("zlib: Adler-32 mismatch")
+	}
+	ret out, nil
+}

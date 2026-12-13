@@ -1,0 +1,31 @@
+@mod mehc
+@inc os
+
+fn openCompilerCacheLock(path:string) int64, error
+{
+	ret openPosixCompilerCacheLock(path)
+}
+
+fn platformForkWorker() int64
+{
+	ret posixForkWorker()
+}
+
+fn platformExitWorker(code:int64)
+{
+	posixExitWorker(code)
+}
+
+// Preserve the existing cache path on hosts awaiting mapped-image attestation.
+fn beginPlatformCompilerExecution()
+{
+	compilerExecutionDigest, compilerExecutionError = executableContentHash(compilerPath())
+}
+fn renamePlatformCompilerExecution(source:string, destination:string) error
+{
+	if source == "" and destination == ""
+	{
+		ret nil
+	}
+	ret os.Rename(source, destination)
+}

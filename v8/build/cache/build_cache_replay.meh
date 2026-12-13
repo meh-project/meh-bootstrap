@@ -1,0 +1,562 @@
+@mod mehc
+@inc check
+@inc json
+@inc os
+
+const buildReplayLimit:int64 = 4194304
+
+// Replay uses the normal artifact key and publication path. It applies to
+// direct Darwin and internal hosted ELF builds with fixed providers and owned
+// sources. Builds requiring interpreter or backend discovery analyse normally.
+fn buildReplayEligible(o:BuildOptions, specPath:string) bool
+{
+	if o.lockedModules or specPath != "" or o.freestanding or o.debugInfo or o.emitAsm
+	{
+		ret false
+	}
+	if isDarwinArm64Backend(o) and usesDirectDarwinLink(o) and !isDarwinArm64ObjectOnly(o)
+	{
+		ret generatedMehProvider(o) or (!o.libraryWholeObject and (o.staticRuntime or o.externalRuntimePath != ""))
+	}
+	if usesInternalLinuxHosted(o)
+	{
+		ret !o.staticRuntime and !o.libraryWholeObject and !o.sharedLibrary and (isARM64ELFBackend(o) or (isAMD64NativeBackend(o) and !amd64ObjectOnly(o)))
+	}
+	ret false
+}
+
+fn buildReplayContext(primary:string, outPath:string, stdlib:string, o:BuildOptions) string
+{
+	cwd, e = os.Cwd()
+	if e != nil
+	{
+		ret ""
+	}
+	compilerIdentity, identityError = buildCacheCompilerIdentity(o.cacheCompilerEpoch)
+	if identityError != nil
+	{
+		ret ""
+	}
+	value = cacheField("meh-build-replay-v1") + cacheField(compilerIdentity) + cacheField(cwd) + cacheField(primary) + cacheField(outPath) + cacheField(stdlib) + cacheField(workspaceRoot(dirOf(primary))) + cacheField(o.sourceDirectory.str()) + cacheField((o.declaredNativeSources != nil).str())
+	for path = o.declaredNativeSources
+	{
+		value += cacheField(path)
+	}
+	ret moduleDigest(strbytes(value))
+}
+
+fn replayStrings(values:[]string) json.JsonValue
+{
+	out = json.NewArray()
+	for value = values
+	{
+		out.Append(json.NewString(value))
+	}
+	ret out
+}
+
+fn buildReplayPath(cacheDir:string, artifact:string) string
+{
+	ret os.PathJoin(cacheDir, artifact + ".replay")
+}
+
+// The replay description is useful only with the ordinary artifact record
+// having exactly the identity calculated from the replayed inputs.
+fn publishBuildReplay(cacheDir:string, artifact:string, context:string, a:check.Analyzer, o:BuildOptions, links:[]check.LinkDirective, libraryMode:bool, layout:string)
+{
+	inputs = a.sourceInputs
+	if context == "" or !inputs.discoveryEnabled or !inputs.discoveryComplete or len(a.dynlibs) > 0
+	{
+		ret
+	}
+	proof = json.NewObject()
+	proof.Set("identity", json.NewString(o.cacheOutput.identity))
+	proof.Set("roots", replayStrings(inputs.roots))
+	proof.Set("sources", replayStrings(inputs.order))
+	assets = json.NewArray()
+	for path = inputs.assetOrder
+	{
+		asset = json.NewArray()
+		_, bound = inputs.assetBindings[path]
+		asset.Append(json.NewString(path))
+		asset.Append(json.NewBool(bound))
+		assets.Append(asset)
+	}
+	proof.Set("assets", assets)
+	discovery = json.NewArray()
+	for key, value = inputs.discovery
+	{
+		discovery.Append(replayStrings([key, value]))
+	}
+	proof.Set("discovery", discovery)
+	proof.Set("nativeAsm", json.NewBool(o.nativeAsm))
+	proof.Set("module", json.NewString(a.moduleName))
+	proof.Set("library", json.NewBool(libraryMode))
+	proof.Set("layout", json.NewString(layout))
+	directives = json.NewArray()
+	for link = links
+	{
+		row = json.NewArray()
+		row.Append(json.NewString(link.os))
+		row.Append(replayStrings(link.libs))
+		row.Append(replayStrings(link.frameworks))
+		directives.Append(row)
+	}
+	proof.Set("links", directives)
+	record = new BuildCacheRecord
+	record.identity = context
+	record.artifact = strbytes(json.Marshal(proof))
+	// A large discovery graph can still use the ordinary post-analysis cache.
+	if len(record.artifact) < buildReplayLimit - 512
+	{
+		_ = writeBuildCacheRecord(buildReplayPath(cacheDir, artifact), record, buildReplayLimit)
+	}
+}
+
+fn replayDiscovery(observed:json.JsonValue, stdlib:string) bool
+{
+	if !observed.IsArray()
+	{
+		ret false
+	}
+	for i = 0; i < observed.Len(); i += 1
+	{
+		row = observed.At(i)
+		if !row.IsArray() or row.Len() != 2 or !row.At(0).IsString() or !row.At(1).IsString()
+		{
+			ret false
+		}
+		key = row.At(0).Str()
+		if len(key) < 2
+		{
+			ret false
+		}
+		kind = str(strbytes(key), 0, 1)
+		path = str(strbytes(key), 1, len(key) - 1)
+		expected = row.At(1).Str()
+		if kind == "s"
+		{
+			if StdlibModulePath(path, stdlib) != expected
+			{
+				ret false
+			}
+			continue
+		}
+		if !os.IsAbs(path)
+		{
+			ret false
+		}
+		if kind == "p"
+		{
+			binding, e = os.Realpath(path)
+			if e != nil or binding != expected
+			{
+				ret false
+			}
+			continue
+		}
+		if kind == "e" or kind == "d" or kind == "r"
+		{
+			if check.SourceProbe(kind, path).str() != expected
+			{
+				ret false
+			}
+			continue
+		}
+		if kind != "m" and kind != "n" and kind != "a"
+		{
+			ret false
+		}
+		entries, e = check.SourceListing(kind, path)
+		if e != nil or check.SourceListingIdentity(entries) != expected
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn replaySourceInputs(proof:json.JsonValue, roots:check.SourceInputs, stdlib:string) check.SourceInputs
+{
+	recordedRoots = proof.Get("roots")
+	sources = proof.Get("sources")
+	assets = proof.Get("assets")
+	if !recordedRoots.IsArray() or recordedRoots.Len() != len(roots.roots) or !sources.IsArray() or !assets.IsArray()
+	{
+		ret nil
+	}
+	for i, root = roots.roots
+	{
+		if recordedRoots.At(i).Str() != root
+		{
+			ret nil
+		}
+	}
+	if !replayDiscovery(proof.Get("discovery"), stdlib)
+	{
+		ret nil
+	}
+	inputs = new check.SourceInputs
+	for i = 0; i < sources.Len(); i += 1
+	{
+		path = sources.At(i).Str()
+		if !os.IsAbs(path)
+		{
+			ret nil
+		}
+		text, known = roots.contents[path]
+		if known
+		{
+			inputs.contents[path] = text
+			append(inputs.order, path)
+		}
+		else
+		{
+			_, e = inputs.read(path)
+			if e != nil
+			{
+				ret nil
+			}
+		}
+	}
+	for root = roots.roots
+	{
+		inputs.markRoot(root)
+	}
+	for i = 0; i < assets.Len(); i += 1
+	{
+		asset = assets.At(i)
+		if !asset.IsArray() or asset.Len() != 2 or !asset.At(1).IsBool()
+		{
+			ret nil
+		}
+		path = asset.At(0).Str()
+		if !os.IsAbs(path)
+		{
+			ret nil
+		}
+		if asset.At(1).Bool()
+		{
+			_, _, _, e = inputs.readBoundAsset(path)
+			if e != nil
+			{
+				ret nil
+			}
+		}
+		else
+		{
+			_, e = inputs.readAsset(path)
+			if e != nil
+			{
+				ret nil
+			}
+		}
+	}
+	if !inputs.freeze()
+	{
+		ret nil
+	}
+	ret inputs
+}
+
+fn replayDarwinLinks(rows:json.JsonValue) []check.LinkDirective
+{
+	if !rows.IsArray()
+	{
+		ret nil
+	}
+	links = new([]check.LinkDirective)
+	for i = 0; i < rows.Len(); i += 1
+	{
+		row = rows.At(i)
+		if !row.IsArray() or row.Len() != 3 or !row.At(0).IsString() or !row.At(1).IsArray() or !row.At(2).IsArray()
+		{
+			ret nil
+		}
+		link = new check.LinkDirective(row.At(0).Str())
+		libs = row.At(1)
+		frameworks = row.At(2)
+		for j = 0; j < libs.Len(); j += 1
+		{
+			append(link.libs, libs.At(j).Str())
+		}
+		for j = 0; j < frameworks.Len(); j += 1
+		{
+			append(link.frameworks, frameworks.At(j).Str())
+		}
+		append(links, link)
+	}
+	ret links
+}
+
+fn restoreBuildReplay(primary:string, stdlib:string, roots:check.SourceInputs, context:string, o:BuildOptions) bool
+{
+	if o.force or !roots.captured() or context == ""
+	{
+		ret false
+	}
+	outPath = capturedBuildOutput(primary, nil, false, false, o)
+	if sameBuildOutputPath(o.recordPath, outPath)
+	{
+		ret false
+	}
+	cacheDir = buildCacheDir(primary, false, o)
+	artifact = stemName(outPath)
+	if restoreBuildReplayFrom(cacheDir, artifact, outPath, primary, stdlib, roots, context, o)
+	{
+		ret true
+	}
+	// The ordinary producer chooses its directory before pruning assembly
+	// supplied by an external runtime. Its final flags are in the proof.
+	if internalHostedAssembler(o) == ""
+	{
+		ret false
+	}
+	alternate = cloneBuildOptions(o)
+	alternate.nativeAsm = !o.nativeAsm
+	alternateDir = buildCacheDir(primary, false, alternate)
+	ret restoreBuildReplayFrom(alternateDir, artifact, outPath, primary, stdlib, roots, context, o)
+}
+
+fn restoreBuildReplayFrom(cacheDir:string, artifact:string, outPath:string, primary:string, stdlib:string, roots:check.SourceInputs, context:string, o:BuildOptions) bool
+{
+	record = readBuildCacheRecord(buildReplayPath(cacheDir, artifact), context, buildReplayLimit)
+	if record == nil
+	{
+		ret false
+	}
+	proof, e = json.Parse(str(record.artifact))
+	if e != nil or !proof.IsObject() or !proof.Get("library").IsBool() or !proof.Get("nativeAsm").IsBool()
+	{
+		ret false
+	}
+	libraryMode = proof.Get("library").Bool()
+	staticLibrary = libraryMode and !o.sharedLibrary
+	if staticLibrary and !generatedMehProvider(o)
+	{
+		ret false
+	}
+	probe = cloneBuildOptions(o)
+	probe.providerCompanions = o.providerCompanions
+	defer cleanupTemporaryLibraries(probe)
+	probe.nativeDefaultLink = nativeLinkDefaultCandidate(o)
+	probe.nativeAsm = proof.Get("nativeAsm").Bool()
+	probe.arm64Producer = arm64NativeProducer
+	probe.buildOutputPath = outPath
+	probe.trackOutputOwner = !o.cacheOutputOwned and !generatedMehProvider(o)
+	if probe.trackOutputOwner and !buildOutputMayBeReplaced(primary, outPath, probe)
+	{
+		ret false
+	}
+	links = replayDarwinLinks(proof.Get("links"))
+	if links == nil
+	{
+		ret false
+	}
+	inputs = replaySourceInputs(proof, roots, stdlib)
+	if inputs == nil
+	{
+		ret false
+	}
+	previousTools = beginBuildToolInputs(probe)
+	defer restoreBuildToolInputs(previousTools)
+	triple = selectedTarget(probe)
+	flags = ""
+	providers = ""
+	if isDarwinArm64Backend(probe)
+	{
+		probe.darwinImageOutput = !libraryMode or probe.sharedLibrary
+		if probe.staticRuntime and probe.externalRuntimePath == "" and !probe.libraryWholeObject
+		{
+			// The archive is a nested build. Verify or restore it before hashing
+			// the provider bytes that belong to this executable.
+			runtime, code = buildNativeStaticRuntime(probe)
+			if code != 0
+			{
+				ret false
+			}
+			probe.externalRuntimePath = runtime
+		}
+		seedInstallProviderInputs(probe)
+		files = ensureDarwinInputFiles(probe)
+		flags = capturedArtifactFlags(probe, outPath, libraryMode, proof.Get("module").Str(), "", proof.Get("layout").Str(), cacheField("0"))
+		resolved = ""
+		reusable = false
+		if staticLibrary
+		{
+			if files == nil
+			{
+				ret false
+			}
+			resolved, reusable = darwinStaticDependencyIdentity(probe, files)
+		}
+		else
+		{
+			resolved, reusable = darwinResolvedProviderIdentity(probe, triple, links, new([]string), files)
+		}
+		if !reusable or !probe.toolInputs.complete
+		{
+			ret false
+		}
+		providers = resolved
+	}
+	else if usesInternalLinuxHosted(probe)
+	{
+		if libraryMode
+		{
+			ret false
+		}
+		if probe.externalRuntimePath == ""
+		{
+			if !nativeMehTarget(triple)
+			{
+				ret false
+			}
+			runtime, stdlibLibrary = findInstalledMehLibraries(dirOf(outPath), probe, !probe.staticStdlib)
+			if len(runtime) == 0
+			{
+				ret false
+			}
+			probe.externalRuntimePath = runtime
+			probe.externalStdlibPath = stdlibLibrary
+		}
+		if !installedProviderInputsValid(probe) or !runtimeProviderPathsValid(probe)
+		{
+			ret false
+		}
+		flags = capturedArtifactFlags(probe, outPath, false, proof.Get("module").Str(), "", proof.Get("layout").Str(), cacheField("0"))
+		recipe, recipeErr = prepareLinuxHostedRecipe(probe, triple, links, new([]string), outPath, false)
+		if recipeErr != nil
+		{
+			ret false
+		}
+		resolved, providerErr = linuxHostedRecipeIdentity(recipe)
+		if providerErr != nil or !probe.toolInputs.complete
+		{
+			ret false
+		}
+		providers = resolved
+	}
+	else
+	{
+		ret false
+	}
+	identity = capturedArtifactIdentity(inputs, primary, flags + cacheField(providers), probe)
+	if identity != proof.Get("identity").Str()
+	{
+		check.RecordDecision("cache-reject", primary, outPath, "input or build identity changed")
+		ret false
+	}
+	if !cacheArtifactByIdentity(cacheDir, artifact, outPath, identity, triple, libraryMode, staticLibrary, probe.emitAsm, probe.cacheRecordLimit, executingCompilerRename, probe)
+	{
+		ret false
+	}
+	recordBuildSources(primary, inputs)
+	check.RecordDecision("replay", primary, outPath, identity)
+	check.TraceMetric(outPath, "cache-analysis-reused", 1, "modules")
+	reportBuildCached(outPath, o)
+	ret true
+}
+
+fn tryLinuxHostedExecutableCache(a:check.Analyzer, primary:string, outPath:string, triple:string, links:[]check.LinkDirective, assembly:[]check.AssemblyDirective, isProject:bool, o:BuildOptions) bool, int64, string, string, string
+{
+	if !usesInternalLinuxHosted(o) or o.freestanding or o.debugInfo or o.emitAsm or o.staticRuntime or o.libraryWholeObject or !a.sourceInputs.captured()
+	{
+		ret false, 0, "", "", ""
+	}
+	sources = capturedBuildSourcePaths(a, assembly)
+	if cacheForeignInputs(assembly, o.libraryNativeSources, sources, a.runtimeSourcePath)
+	{
+		ret false, 0, "", "", ""
+	}
+	logicalOutput = outPath
+	if o.cacheLogicalOutput != ""
+	{
+		logicalOutput = o.cacheLogicalOutput
+	}
+	recipe, e = prepareLinuxHostedRecipe(o, triple, links, a.dynlibPaths(), logicalOutput, false)
+	if e != nil
+	{
+		ret false, 0, "", "", ""
+	}
+	o.linuxHostedRecipe = recipe
+	providerIdentity, providerError = linuxHostedRecipeIdentity(recipe)
+	if providerError != nil
+	{
+		ret false, 0, "", "", ""
+	}
+	layout = cacheEmbeddedLayout(a.embedNodes)
+	flags = capturedArtifactFlags(o, outPath, false, a.moduleName, "", layout, cacheResolvedBuildValues(a.buildValues)) + cacheField(providerIdentity)
+	if o.toolInputs != nil and !o.toolInputs.complete
+	{
+		ret false, 0, "", "", ""
+	}
+	if !a.sourceInputs.freeze()
+	{
+		ret false, 0, "", "", ""
+	}
+	identity = capturedArtifactIdentity(a.sourceInputs, primary, flags, o)
+	if len(identity) == 0
+	{
+		ret false, 0, "", "", ""
+	}
+	cacheDir = buildCacheDir(primary, isProject, o)
+	artifact = stemName(outPath)
+	o.cacheOutput = new BuildCacheRecord
+	o.cacheOutput.identity = identity
+	o.cacheOutput.publicationRename = executingCompilerRename
+	if !o.force and cacheArtifactByIdentity(cacheDir, artifact, outPath, identity, triple, false, false, false, o.cacheRecordLimit, executingCompilerRename, o)
+	{
+		reportBuildCached(outPath, o)
+		ret true, 0, "", "", ""
+	}
+	o.toolInputs.executing = true
+	ret false, 0, cacheDir, artifact, layout
+}
+
+fn publishLinuxHostedExecutableCache(cacheDir:string, artifact:string, layout:string, a:check.Analyzer, o:BuildOptions, links:[]check.LinkDirective, triple:string, replayContext:string)
+{
+	if o.cacheOutput == nil or len(o.cacheOutput.artifact) == 0 or !a.sourceInputs.valid or !cacheBuildToolsComplete(o)
+	{
+		ret
+	}
+	if publishOwnedBuildCache(cacheDir, artifact, o.cacheOutput, triple, false, false, false, o.cacheRecordLimit)
+	{
+		publishBuildReplay(cacheDir, artifact, replayContext, a, o, links, false, layout)
+	}
+}
+
+fn capturedArtifactFlags(o:BuildOptions, outPath:string, libraryMode:bool, module:string, nativeObjectIdentity:string, layout:string, buildValues:string) string
+{
+	library = ""
+	if libraryMode
+	{
+		library = libraryNameFromOutput(outPath)
+		if o.libraryNameOverride != ""
+		{
+			library = o.libraryNameOverride
+		}
+	}
+	flags = buildFlags(o) + cacheField(library) + cacheField(module) + cacheField(libraryMode.str()) + cacheField(os.Base(outPath))
+	if nativeObjectIdentity != ""
+	{
+		flags += cacheField(nativeObjectIdentity)
+	}
+	ret flags + cacheField(layout) + cacheField(buildValues) + cacheField(o.planIdentity)
+}
+
+fn capturedArtifactIdentity(inputs:check.SourceInputs, primary:string, flags:string, o:BuildOptions) string
+{
+	compilerIdentity, e = buildCacheCompilerIdentity(o.cacheCompilerEpoch)
+	if e != nil
+	{
+		diagnosticMessage("warning: could not identify active compiler for cache: " + e.str())
+		ret ""
+	}
+	version = o.sharedCompilerVersion
+	if version == ""
+	{
+		version = check.SourceVersion(os.Dir(primary))
+	}
+	ret cacheCapturedKey(inputs, flags, version, compilerIdentity)
+}

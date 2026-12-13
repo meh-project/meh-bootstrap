@@ -1,0 +1,18 @@
+@inc os
+@mod mehc
+
+fn freestandingFormatHas(o:BuildOptions, want:string) bool
+{
+	if o.outputFormat == "elf,raw" { ret want == "elf" or want == "raw" }
+	ret o.outputFormat == want
+}
+
+fn freestandingOutputExists(stem:string, o:BuildOptions) bool
+{
+	if freestandingFormatHas(o, "pooka") and os.Exists(stem + ".pook") { ret true }
+	if (freestandingFormatHas(o, "encl") or freestandingFormatHas(o, "encl3")) and os.Exists(stem + ".encl") { ret true }
+	if freestandingFormatHas(o, "elf") and os.Exists(stem + ".elf") { ret true }
+	if freestandingFormatHas(o, "raw") and os.Exists(stem + ".img") { ret true }
+	if freestandingFormatHas(o, "gzip") and os.Exists(stem + ".img") { ret true }
+	ret false
+}

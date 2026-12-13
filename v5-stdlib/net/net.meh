@@ -1,0 +1,62 @@
+@mod net
+@inc resolver
+@inc runtime
+
+// net: stream and datagram sockets. dial() resolves a host and connects, returning a Conn
+// that implements the canonical io.Reader and io.Writer interfaces just like
+// os.File, so it works with io.ReadAll, io.Copy and io.BufferedReader. Reads and writes go
+// through the same file Read/Write intrinsics as regular descriptors.
+
+fn netCandidates(host:string) []string, error
+{
+	if host == ""
+	{
+		ret [""], nil
+	}
+	values, e = resolver.Resolve(host)
+	ret values, e
+}
+
+// DialFd resolves host and connects a TCP socket, returning the descriptor.
+// DNS, address construction and socket decisions all remain in Meh packages.
+fn DialFd(host:string, port:int64, timeout:int64) int64, error
+{
+	candidates, resolveError = netCandidates(host)
+	if resolveError != nil
+	{
+		ret -1, resolveError
+	}
+	lastError:int64 = -22
+	for candidate = candidates
+	{
+		result = syscallNetConnect(candidate, port, timeout)
+		if result >= 0
+		{
+			ret result, nil
+		}
+		lastError = result
+	}
+	ret -1, syscallError(lastError)
+}
+
+// dial connects to host:port over TCP and returns a ready connection. The host
+// may be a DNS name or an IP literal.
+fn Dial(host:string, port:int64) Conn, error
+{
+	c, e = DialTimeout(host, port, 0)
+	ret c, e
+}
+
+// dialTimeout connects with a read/write deadline in seconds; 0 leaves the OS
+// defaults.
+fn DialTimeout(host:string, port:int64, timeout:int64) Conn, error
+{
+	fd, e = DialFd(host, port, timeout)
+	if e != nil
+	{
+		ret nil, e
+	}
+	connection = new Conn(fd, host)
+	connection.timeoutSeconds = timeout
+	ret connection, nil
+}

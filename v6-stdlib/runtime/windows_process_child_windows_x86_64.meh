@@ -1,0 +1,247 @@
+@mod runtime
+@asm windows/amd64 "asm/windows_child_x86_64.s"
+
+extern fn meh_windows_child_table() uint64
+extern fn WaitForSingleObject(handle:uint64, milliseconds:uint32) uint32
+extern fn GetExitCodeProcess(handle:uint64, code:uint64) int32
+extern fn TerminateProcess(handle:uint64, code:uint32) int32
+extern fn K32GetProcessMemoryInfo(handle:uint64, counters:uint64, size:uint32) int32
+
+const windowsChildEntrySize:uint64 = 40
+const windowsChildPidOffset:int64 = 8
+const windowsChildHandleOffset:int64 = 16
+const windowsChildJobOffset:int64 = 24
+const windowsChildReapedOffset:int64 = 32
+const windowsChildWaitTimeout:uint32 = 258
+const windowsChildMemoryCountersBytes:int64 = 72
+const windowsChildUsageBytes:uint64 = 80
+
+fn windowsChildLink(table:uint64, pid:int64) uint64
+{
+	link = table + uint64(8)
+	for
+	{
+		entry = rawLoadPtr(link, 0)
+		if entry == uint64(0) or rawLoad64(entry, windowsChildPidOffset) == pid
+		{
+			ret link
+		}
+		link = entry
+	}
+}
+
+// Adopt the process handle obtained at creation. Keep it open across
+// polls so lookup and termination always address the original child.
+fn windowsChildTrack(pid:int64, handle:uint64, job:uint64) int64
+{
+	if pid <= 0 or pid > 0xffffffff or handle == uint64(0) or handle == WindowsInvalidFileHandle
+	{
+		ret -22
+	}
+	entry = rawAlloc(windowsChildEntrySize)
+	rawStore64(entry, windowsChildPidOffset, pid)
+	rawStorePtr(entry, windowsChildHandleOffset, handle)
+	rawStorePtr(entry, windowsChildJobOffset, job)
+	rawStore64(entry, windowsChildReapedOffset, 0)
+	table = meh_windows_child_table()
+	meh_sched_queue_lock(table)
+	windowsChildPruneGroups(table)
+	link = windowsChildLink(table, pid)
+	if rawLoadPtr(link, 0) != uint64(0)
+	{
+		meh_sched_queue_unlock(table)
+		rawFree(entry)
+		ret -17
+	}
+	rawStorePtr(entry, 0, rawLoadPtr(table, 8))
+	rawStorePtr(table, 8, entry)
+	meh_sched_queue_unlock(table)
+	ret 0
+}
+
+// Windows exposes no group query. Report the creation-time group identity
+// of a tracked leader until it has been reaped.
+fn windowsChildGroup(pid:int64) int64
+{
+	table = meh_windows_child_table()
+	meh_sched_queue_lock(table)
+	entry = rawLoadPtr(windowsChildLink(table, pid), 0)
+	group:int64 = 0
+	if entry != uint64(0) and rawLoad64(entry, windowsChildReapedOffset) == 0 and rawLoadPtr(entry, windowsChildJobOffset) != uint64(0)
+	{
+		group = pid
+	}
+	meh_sched_queue_unlock(table)
+	if group == 0
+	{
+		ret -95
+	}
+	ret group
+}
+
+fn windowsChildRemove(link:uint64, entry:uint64)
+{
+	rawStorePtr(link, 0, rawLoadPtr(entry, 0))
+	job = rawLoadPtr(entry, windowsChildJobOffset)
+	if job != uint64(0)
+	{
+		_ = CloseHandle(job)
+	}
+	_ = CloseHandle(rawLoadPtr(entry, windowsChildHandleOffset))
+	rawFree(entry)
+}
+
+fn windowsChildPruneGroups(table:uint64)
+{
+	link = table + uint64(8)
+	for
+	{
+		entry = rawLoadPtr(link, 0)
+		if entry == uint64(0)
+		{
+			ret
+		}
+		if rawLoad64(entry, windowsChildReapedOffset) != 0 and windowsJobActiveProcesses(rawLoadPtr(entry, windowsChildJobOffset), table) == 0
+		{
+			windowsChildRemove(link, entry)
+		}
+		else
+		{
+			link = entry
+		}
+	}
+}
+
+fn windowsChildJobSignal(group:int64, signal:int64) int64
+{
+	table = meh_windows_child_table()
+	meh_sched_queue_lock(table)
+	link = windowsChildLink(table, group)
+	entry = rawLoadPtr(link, 0)
+	result:int64 = -3
+	if entry != uint64(0)
+	{
+		job = rawLoadPtr(entry, windowsChildJobOffset)
+		if job != uint64(0)
+		{
+			active = windowsJobActiveProcesses(job, table)
+			if active < 0
+			{
+				result = active
+			}
+			else if active > 0
+			{
+				result = 0
+				if signal != 0 and TerminateJobObject(job, uint32(128 + signal)) == 0
+				{
+					result = -windowsFileErrno(GetLastError())
+				}
+			}
+			else if rawLoad64(entry, windowsChildReapedOffset) != 0
+			{
+				windowsChildRemove(link, entry)
+			}
+		}
+	}
+	meh_sched_queue_unlock(table)
+	ret result
+}
+
+// Poll and reap once. Report zero while running, the unsigned native
+// exit code plus one on success, or a negative errno on failure.
+fn windowsChildReap(pid:int64) int64
+{
+	ret windowsChildReapUsage(pid, 0)
+}
+
+// usage, when supplied, holds PROCESS_MEMORY_COUNTERS and an accumulated
+// peak working set in the last eight bytes. Keep the last successful sample
+// if the host no longer reports memory statistics after exit.
+fn windowsChildReapUsage(pid:int64, usage:uint64) int64
+{
+	table = meh_windows_child_table()
+	meh_sched_queue_lock(table)
+	link = windowsChildLink(table, pid)
+	entry = rawLoadPtr(link, 0)
+	if entry == uint64(0) or rawLoad64(entry, windowsChildReapedOffset) != 0
+	{
+		meh_sched_queue_unlock(table)
+		ret -10
+	}
+	handle = rawLoadPtr(entry, windowsChildHandleOffset)
+	waited = WaitForSingleObject(handle, 0)
+	if usage != uint64(0) and (waited == 0 or waited == windowsChildWaitTimeout)
+	{
+		windowsChildMeasure(handle, usage)
+	}
+	if waited == windowsChildWaitTimeout
+	{
+		meh_sched_queue_unlock(table)
+		ret 0
+	}
+	codeAddress = table + uint64(16)
+	if waited != 0 or GetExitCodeProcess(handle, codeAddress) == 0
+	{
+		code = GetLastError()
+		meh_sched_queue_unlock(table)
+		ret -windowsFileErrno(code)
+	}
+	exitCode = int64(uint32(rawLoad32(codeAddress, 0)))
+	job = rawLoadPtr(entry, windowsChildJobOffset)
+	if job == uint64(0) or windowsJobActiveProcesses(job, table) == 0
+	{
+		windowsChildRemove(link, entry)
+	}
+	// Keep the leader handle to prevent its PID from being reused while its
+	// descendants can still be signalled by that group ID.
+	else
+	{
+		rawStore64(entry, windowsChildReapedOffset, 1)
+	}
+	meh_sched_queue_unlock(table)
+	ret exitCode + 1
+}
+
+fn windowsChildMeasure(handle:uint64, usage:uint64)
+{
+	rawStore32(usage, 0, int32(windowsChildMemoryCountersBytes))
+	if K32GetProcessMemoryInfo(handle, usage, uint32(windowsChildMemoryCountersBytes)) == 0
+	{
+		ret
+	}
+	peak = rawLoad64(usage, 8)
+	if peak > rawLoad64(usage, windowsChildMemoryCountersBytes)
+	{
+		rawStore64(usage, windowsChildMemoryCountersBytes, peak)
+	}
+}
+
+// Initiate termination without consuming the eventual wait result.
+fn windowsChildTerminate(pid:int64, exitCode:uint32) int64
+{
+	table = meh_windows_child_table()
+	meh_sched_queue_lock(table)
+	entry = rawLoadPtr(windowsChildLink(table, pid), 0)
+	if entry == uint64(0)
+	{
+		meh_sched_queue_unlock(table)
+		ret -10
+	}
+	if rawLoad64(entry, windowsChildReapedOffset) != 0
+	{
+		meh_sched_queue_unlock(table)
+		ret -3
+	}
+	handle = rawLoadPtr(entry, windowsChildHandleOffset)
+	result:int64 = 0
+	if TerminateProcess(handle, exitCode) == 0
+	{
+		code = GetLastError()
+		if WaitForSingleObject(handle, 0) != 0
+		{
+			result = -windowsFileErrno(code)
+		}
+	}
+	meh_sched_queue_unlock(table)
+	ret result
+}

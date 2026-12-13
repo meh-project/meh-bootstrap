@@ -1,0 +1,171 @@
+@inc os
+@inc strings
+@mod mehc
+
+extern fn flock(fd:int32, operation:int32) int32
+
+fn findInstalledStaticRuntime(o:BuildOptions, stdlib:string) string
+{
+	envLib, hasEnv = os.Getenv("MEH_RUNTIME_LIB")
+	if hasEnv and len(envLib) > 0 and strings.HasSuffix(envLib, ".a") and os.Isreg(envLib)
+	{
+		ret canonicalPath(envLib)
+	}
+	if runtimeDiagnosticsPolicy(o) != 0 or len(o.runtimeDir) > 0
+	{
+		ret ""
+	}
+	if stdlibIsGitWorktree(stdlib)
+	{
+		ret ""
+	}
+	if !nativeMehTarget(selectedTarget(o))
+	{
+		ret ""
+	}
+	candidates = new([]string)
+	append(candidates, os.Clean(exeDir() + "/../lib/libmeh_runtime.a"))
+	if len(stdlib) > 0
+	{
+		append(candidates, os.Clean(stdlib + "/../lib/libmeh_runtime.a"))
+	}
+	append(candidates, "/usr/local/meh/lib/libmeh_runtime.a")
+	append(candidates, "/usr/local/lib/libmeh_runtime.a")
+	for candidate = candidates
+	{
+		if os.Isreg(candidate)
+		{
+			ret canonicalPath(candidate)
+		}
+	}
+	ret ""
+}
+
+// Static callers use the same backend and runtime ownership as shared builds,
+// linking an archive instead of a process dylib.
+fn buildNativeStaticRuntime(o:BuildOptions) string, int64
+{
+	stdlib = stdlibOrDiePath(o.stdlib)
+	envLib, hasEnv = os.Getenv("MEH_RUNTIME_LIB")
+	if hasEnv and len(envLib) > 0 and strings.HasSuffix(envLib, ".a") and os.Isreg(envLib)
+	{
+		installed = canonicalPath(envLib)
+		if (isDarwinArm64Backend(o) or usesInternalDarwinLink(o)) and ensureDarwinInputFiles(o) != nil
+		{
+			_, e = readProviderImage(o, installed)
+			if e != nil
+			{
+				diagnosticMessage("error: reading static runtime archive: " + e.str())
+				ret "", 1
+			}
+		}
+		ret installed, 0
+	}
+	runtimeDir = findRuntimeSourceDir(o.runtimeDir, stdlib)
+	if len(runtimeDir) == 0
+	{
+		installed = findInstalledStaticRuntime(o, stdlib)
+		if len(installed) > 0
+		{
+			if (isDarwinArm64Backend(o) or usesInternalDarwinLink(o)) and ensureDarwinInputFiles(o) != nil
+			{
+				_, e = readProviderImage(o, installed)
+				if e != nil
+				{
+					diagnosticMessage("error: reading static runtime archive: " + e.str())
+					ret "", 1
+				}
+			}
+			ret installed, 0
+		}
+		diagnosticMessage("error: could not find Meh runtime source or installed libmeh_runtime.a; pass --runtime-dir <path> or set MEH_RUNTIME")
+		ret "", 1
+	}
+	no = cloneBuildOptions(o)
+	clearMehkPlan(no)
+	no.sharedLibrary = false
+	no.packRelativeRelocs = false
+	no.force = false
+	no.emitAsm = false
+	if usesInternalDarwinLink(o)
+	{
+		no.debugInfo = false
+	}
+	no.libraryNativeSources = new([]string)
+	no.nativeC = false
+	no.nativeCpp = false
+	no.nativeAsm = false
+	no.nativeObjectiveC = false
+	no.libraryWholeObject = true
+	no.libraryNameOverride = "meh_runtime"
+	no.externalRuntimePath = ""
+	no.externalStdlibPath = ""
+	// System linkage and final-image stripping do not change this archive.
+	no.staticLink = false
+	no.stripMode = "auto"
+	no.staticRuntime = true
+	no.staticStdlib = true
+	no.sharedRuntime = "embedded"
+	// Whole runtime archives use the general structured object producer.
+	no.arm64Producer = arm64NativeProducer
+	no.nativeDefaultLink = o.nativeDefaultLink
+	absolute, pathErr = os.AbsPath(stdlib)
+	if pathErr != nil
+	{
+		diagnosticMessage("error: could not resolve static runtime source: " + pathErr.str())
+		ret "", 1
+	}
+	// Output directories do not change the runtime. Partition by its source
+	// and build configuration; the ordinary build cache checks input contents.
+	flags, flagsStatus = sharedMehBuildFlags(no)
+	if flagsStatus != 0
+	{
+		ret "", flagsStatus
+	}
+	key = cacheField(absolute) + cacheField(flags) + cacheField(compilerAbiValue().str())
+	cache = os.PathJoin(os.PathJoin(os.PathJoin(os.PathJoin(artifactCacheRoot(), "runtime-static"), targetCacheLeaf(selectedTarget(o))), runtimeDiagnosticsFlavour(o)), hashStr(key))
+	directory, lock, directoryError = staticRuntimeBuildDirectory(cache, o)
+	if directoryError != nil
+	{
+		diagnosticMessage("error: could not create temporary static runtime directory: " + directoryError.str())
+		ret "", 1
+	}
+	cache = directory
+	// Closing the descriptor also releases the advisory lock on every return.
+	defer
+	{
+		if lock >= 0
+		{
+			os.Close(lock)
+		}
+	}
+	source = os.PathJoin(cache, "meh_runtime_static.meh")
+	text = "@inc runtime\n@mod runtime\nfn MehCompilerABI() int64 { ret " + compilerAbiValue().str() + " }\n" + runtimeDiagnosticsWrapper("runtime", o)
+	if os.Writefile(source, text) != nil
+	{
+		diagnosticMessage("error: could not write static runtime wrapper")
+		ret "", 1
+	}
+	no.output = os.PathJoin(cache, "libmeh_runtime.a")
+	// The archive belongs to this locked cache, including when its record has
+	// been evicted. Keep force false so a complete warm entry is still reused.
+	no.cacheOutputOwned = true
+	rc = cmdBuildSharedMehLibrary([source], no)
+	if rc != 0
+	{
+		ret "", rc
+	}
+	// Hold the verified archive for the enclosing Darwin build before
+	// releasing the producer lock. Key calculation and linking then see
+	// the same generation even if another compiler rebuilds this path.
+	if (isDarwinArm64Backend(o) or usesInternalDarwinLink(o)) and ensureDarwinInputFiles(o) != nil
+	{
+		_, e = readProviderImage(o, no.output)
+		if e != nil
+		{
+			diagnosticMessage("error: reading static runtime archive: " + e.str())
+			ret "", 1
+		}
+	}
+	ret no.output, 0
+}

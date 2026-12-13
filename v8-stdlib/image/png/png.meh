@@ -1,0 +1,335 @@
+@mod png
+@inc image
+@inc io
+@inc compress/zlib
+
+// Decode decodes a PNG default image using image.DefaultLimit as its total
+// codec allocation budget. For APNG, this is the separate default image or
+// its first frame; DecodeAnimation returns every composited frame.
+fn Decode(data:[]byte) image.Image, error
+{
+	out, e = DecodeLimit(data, image.DefaultLimit)
+	ret out, e
+}
+
+// DecodeLimit decodes a PNG while bounding every allocation made by the codec:
+// compressed aggregation, inflated rows, row scratch storage and owned RGBA8
+// pixels. The caller-owned input slice is not charged.
+fn DecodeLimit(data:[]byte, limit:int64) image.Image, error
+{
+	decoded, e = DecodeWithMetadataLimit(data, limit)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret decoded.image, nil
+}
+
+// DecodeWithMetadata decodes a PNG default image and semantic metadata using
+// image.DefaultLimit as one shared codec allocation budget.
+fn DecodeWithMetadata(data:[]byte) Decoded, error
+{
+	out, e = DecodeWithMetadataLimit(data, image.DefaultLimit)
+	ret out, e
+}
+
+// DecodeWithMetadataLimit applies DecodeLimit's shared allocation budget
+// while retaining typed and raw ancillary metadata.
+fn DecodeWithMetadataLimit(data:[]byte, limit:int64) Decoded, error
+{
+	empty = new Decoded
+	if limit < 0
+	{
+		ret empty, error(pngErrorLimit)
+	}
+	file, e = pngParse(data, limit)
+	if e != nil
+	{
+		ret empty, e
+	}
+	if file.animated
+	{
+		animation, ae = pngDecodeAnimationParsed(data, file, limit)
+		if ae != nil
+		{
+			ret empty, ae
+		}
+		out = new Decoded
+		if animation.thumbnail != nil
+		{
+			out.image = animation.thumbnail
+		}
+		else if len(animation.frames) > 0
+		{
+			out.image = animation.frames[0].image
+		}
+		else
+		{
+			ret empty, error(pngErrorAnimation)
+		}
+		out.metadata = animation.metadata
+		ret out, nil
+	}
+	expected, e = pngExpectedData(file.header)
+	if e != nil
+	{
+		ret empty, e
+	}
+	imageBytes, ok = pngCheckedMul(file.header.width, 4)
+	if !ok
+	{
+		ret empty, error(pngErrorOverflow)
+	}
+	imageBytes, ok = pngCheckedMul(imageBytes, file.header.height)
+	if !ok
+	{
+		ret empty, error(pngErrorOverflow)
+	}
+	largestRow, e = pngLargestRow(file.header)
+	if e != nil
+	{
+		ret empty, e
+	}
+	scratch, ok = pngCheckedMul(largestRow, 2)
+	if !ok
+	{
+		ret empty, error(pngErrorOverflow)
+	}
+	needed, ok = pngCheckedAdd(len(file.idat), expected)
+	if !ok
+	{
+		ret empty, error(pngErrorOverflow)
+	}
+	needed, ok = pngCheckedAdd(needed, imageBytes)
+	if !ok
+	{
+		ret empty, error(pngErrorOverflow)
+	}
+	needed, ok = pngCheckedAdd(needed, scratch)
+	if !ok
+	{
+		ret empty, error(pngErrorOverflow)
+	}
+	needed, ok = pngCheckedAdd(needed, file.metadataBytes)
+	if !ok
+	{
+		ret empty, error(pngErrorOverflow)
+	}
+	if needed > limit
+	{
+		ret empty, error(pngErrorLimitExceeded)
+	}
+	raw, e = zlib.InflateLimit(file.idat, expected)
+	if e != nil
+	{
+		ret empty, error("png: " + e.str())
+	}
+	if len(raw) != expected
+	{
+		ret empty, error(pngErrorPixels)
+	}
+	imageOut, e = image.NewLimit(file.header.width, file.header.height, imageBytes)
+	if e != nil
+	{
+		ret empty, e
+	}
+	e = pngDecodePixels(file, raw, imageOut)
+	if e != nil
+	{
+		ret empty, e
+	}
+	out = new Decoded
+	out.image = imageOut
+	out.metadata = file.metadata
+	ret out, nil
+}
+
+// DecodeReader buffers a PNG's encoded input up to io's default read limit,
+// then decodes it using image.DefaultLimit as the codec allocation budget.
+fn DecodeReader(reader:io.Reader) image.Image, error
+{
+	data, e = io.ReadAllBytes(reader)
+	if e != nil
+	{
+		ret nil, e
+	}
+	out, e = Decode(data)
+	ret out, e
+}
+
+// DecodeReaderLimit buffers at most limit encoded bytes and uses the same
+// numeric limit as the codec allocation budget.
+fn DecodeReaderLimit(reader:io.Reader, limit:int64) image.Image, error
+{
+	if limit < 0
+	{
+		ret nil, error(pngErrorLimit)
+	}
+	data, e = io.ReadAmountBytes(reader, limit)
+	if e != nil
+	{
+		ret nil, e
+	}
+	out, e = DecodeLimit(data, limit)
+	ret out, e
+}
+
+// DecodeWithMetadataReader buffers bounded input before decoding its default
+// image and metadata.
+fn DecodeWithMetadataReader(reader:io.Reader) Decoded, error
+{
+	data, e = io.ReadAllBytes(reader)
+	if e != nil
+	{
+		empty = new Decoded
+		ret empty, e
+	}
+	out, e = DecodeWithMetadata(data)
+	ret out, e
+}
+
+// DecodeWithMetadataReaderLimit uses one numeric bound for encoded input and
+// the codec decode budget.
+fn DecodeWithMetadataReaderLimit(reader:io.Reader, limit:int64) Decoded, error
+{
+	empty = new Decoded
+	if limit < 0
+	{
+		ret empty, error(pngErrorLimit)
+	}
+	data, e = io.ReadAmountBytes(reader, limit)
+	if e != nil
+	{
+		ret empty, e
+	}
+	out, e = DecodeWithMetadataLimit(data, limit)
+	ret out, e
+}
+
+// DecodeInfo validates a complete PNG container and returns metadata without
+// inflating pixel data or allocating an owned image.
+fn DecodeInfo(data:[]byte) Info, error
+{
+	out, e = DecodeInfoLimit(data, image.DefaultLimit)
+	ret out, e
+}
+
+// DecodeInfoLimit bounds retained metadata and compressed chunk aggregation.
+fn DecodeInfoLimit(data:[]byte, limit:int64) Info, error
+{
+	empty = new Info
+	if limit < 0
+	{
+		ret empty, error(pngErrorLimit)
+	}
+	file, e = pngParse(data, limit)
+	if e != nil
+	{
+		ret empty, e
+	}
+	config = new image.Config
+	config.width = file.header.width
+	config.height = file.header.height
+	out = new Info
+	out.config = config
+	out.metadata = file.metadata
+	out.animated = file.animated
+	out.frameCount = 0
+	out.loopCount = 0
+	if file.animated
+	{
+		animation, ae = pngParseAnimation(data, file, limit)
+		if ae != nil
+		{
+			ret empty, ae
+		}
+		out.frameCount = len(animation.frames)
+		out.loopCount = animation.loopCount
+	}
+	ret out, nil
+}
+
+// DecodeInfoReader buffers bounded input before parsing metadata without pixel decoding.
+fn DecodeInfoReader(reader:io.Reader) Info, error
+{
+	data, e = io.ReadAllBytes(reader)
+	if e != nil
+	{
+		empty = new Info
+		ret empty, e
+	}
+	out, e = DecodeInfo(data)
+	ret out, e
+}
+
+// DecodeInfoReaderLimit uses one numeric bound for encoded input and retained metadata.
+fn DecodeInfoReaderLimit(reader:io.Reader, limit:int64) Info, error
+{
+	empty = new Info
+	if limit < 0
+	{
+		ret empty, error(pngErrorLimit)
+	}
+	data, e = io.ReadAmountBytes(reader, limit)
+	if e != nil
+	{
+		ret empty, e
+	}
+	out, e = DecodeInfoLimit(data, limit)
+	ret out, e
+}
+
+// DecodeConfig reads and validates the PNG signature and IHDR only. It does
+// not inspect palette, metadata or compressed pixel data.
+fn DecodeConfig(data:[]byte) image.Config, error
+{
+	header, _, e = pngParseHeader(data)
+	if e != nil
+	{
+		empty = new image.Config
+		ret empty, e
+	}
+	out = new image.Config
+	out.width = header.width
+	out.height = header.height
+	ret out, nil
+}
+
+// DecodeConfigReader consumes only the 33-byte PNG signature and IHDR chunk,
+// leaving a forward-only reader positioned immediately after the IHDR CRC.
+fn DecodeConfigReader(reader:io.Reader) image.Config, error
+{
+	data, e = pngReadExact(reader, 33)
+	if e != nil
+	{
+		empty = new image.Config
+		ret empty, e
+	}
+	config, e = DecodeConfig(data)
+	ret config, e
+}
+
+fn pngReadExact(reader:io.Reader, count:int64) []byte, error
+{
+	if count < 0
+	{
+		ret bytes(0), error(pngErrorInput)
+	}
+	out = bytes(count)
+	offset:int64 = 0
+	for offset < count
+	{
+		part = bytesView(out, offset, count - offset)
+		amount, e = reader.read(part)
+		if e != nil
+		{
+			ret bytes(0), e
+		}
+		if amount <= 0 or amount > len(part)
+		{
+			ret bytes(0), error(pngErrorInput)
+		}
+		offset += amount
+	}
+	ret out, nil
+}

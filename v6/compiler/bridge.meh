@@ -1,0 +1,214 @@
+@mod compiler
+@inc syntax
+@inc os
+@inc strings
+
+// Sibling C interop: meh_bridge.h exposes the owned value types, allocator and
+// runtime accessors to C files living next to the primary source, so extern
+// functions can be implemented in C. Mirrors the C++ driver's bridge header.
+extend class IrGen
+{
+	fn bridgeRuntimeFunction(name:string) bool
+	{
+		ret name == "classAlloc" or name == "retain" or name == "release" or name == "chanNew" or name == "strNew" or name == "strFromCstring" or name == "listNew" or name == "mapNew" or name == "mapSet" or name == "mapGet" or name == "mapDelete" or name == "mapLen" or name == "mapIter" or name == "mapRetain" or name == "mapRelease"
+	}
+
+	// needsBridge reports whether the program declares any extern function;
+	// only then are sibling C sources compiled and linked into the program.
+	fn needsBridge() bool
+	{
+		for _, sig = self.functions
+		{
+			if sig.isExtern
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+
+	// libraryHeader renders the C declarations for the public functions in a
+	// library. The C identifier is deliberately separate from the linker label:
+	// dotted Meh symbols remain ABI-stable while the generated alias is usable
+	// from ordinary C.
+	fn libraryFunctionSignature(n:syntax.Node) FnSig
+	{
+		key = n.text
+		if len(n.text2) > 0 and n.text2 != "main"
+		{
+			key = n.text2 + "." + n.text
+		}
+		sig = self.functions[key]
+		if sig != nil
+		{
+			ret sig
+		}
+		sig = new FnSig
+		sig.paramNames = self.paramNamesFrom(n)
+		sig.resultNames = self.resultNamesFrom(n)
+		sig.module = n.text2
+		ret sig
+	}
+
+	fn libraryFunctionOwn(n:syntax.Node) bool
+	{
+		if len(n.source) == 0 or len(self.programPath) == 0 or os.Dir(n.source) != os.Dir(self.programPath)
+		{
+			ret false
+		}
+		if n.text2 == self.libraryModule or n.text2 == self.libraryName
+		{
+			ret true
+		}
+		ret len(n.text2) == 0 or n.text2 == "main"
+	}
+
+	fn libraryCName(name:string) string
+	{
+		first = strbytes(name)[0]
+		if first >= 65 and first <= 90
+		{
+			lower = bytes(1)
+			lower[0] = first + 32
+			name = str(lower, 0, 1) + strings.Substring(name, 1, len(name) - 1)
+		}
+		ret strings.Replace(self.libraryName + "_" + name, "-", "_")
+	}
+
+	fn libraryHeader(items:[]syntax.Node) string
+	{
+		bridge = new CBridge(self.structs, self.functions, self.enums, self.interfaces)
+		out = "#ifndef MEH_LIBRARY_H\n#define MEH_LIBRARY_H\n\n"
+		out = out + "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n"
+		out = out + "typedef struct { int32_t refcount; char *data; size_t capacity; size_t length; } meh_str;\n"
+		out = out + "typedef struct { int32_t refcount; int64_t length; int64_t capacity; int64_t *items; } meh_list;\n"
+		out = out + "typedef struct meh_chan meh_chan;\ntypedef struct meh_map meh_map;\n"
+		out = out + "typedef struct { void *data; void *itab; } meh_interface;\n\n"
+		out = out + bridge.bridgeStructTypedefs()
+		emitted = new(map[string]bool)
+		validMultiResult = new(map[string]bool)
+		for item = items
+		{
+			if item.kind != syntax.N.Function or len(item.text) == 0
+			{
+				continue
+			}
+			name = item.text
+			sig = self.libraryFunctionSignature(item)
+			if emitted[name] or !self.libraryFunctionOwn(item)
+			{
+				continue
+			}
+			first = strbytes(name)[0]
+			if first < 65 or first > 90
+			{
+				continue
+			}
+			cname = self.libraryCName(name)
+			cname = strings.Replace(cname, ".", "_")
+			if len(sig.resultNames) > 1
+			{
+				fields = ""
+				valid = true
+				for i = 0; i < len(sig.resultNames); i += 1
+				{
+					if i > 0
+					{
+						fields = fields + "; "
+					}
+					ft = bridge.bridgeStorageType(self.typeFromTypeName(sig.resultNames[i]))
+					if len(ft) == 0
+					{
+						valid = false
+						break
+					}
+					fields = fields + ft + " f" + i.str()
+				}
+				if !valid
+				{
+					continue
+				}
+				out = out + "typedef struct { " + fields + "; } " + cname + "_result;\n"
+				validMultiResult[name] = true
+			}
+			emitted[name] = true
+		}
+		out = out + "\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
+		emitted = new(map[string]bool)
+		for item = items
+		{
+			if item.kind != syntax.N.Function or len(item.text) == 0
+			{
+				continue
+			}
+			name = item.text
+			sig = self.libraryFunctionSignature(item)
+			if emitted[name] or !self.libraryFunctionOwn(item)
+			{
+				continue
+			}
+			first = strbytes(name)[0]
+			if first < 65 or first > 90
+			{
+				continue
+			}
+			cname = self.libraryCName(name)
+			cname = strings.Replace(cname, ".", "_")
+			originalCName = strings.Replace(self.libraryName + "_" + name, "-", "_")
+			originalCName = strings.Replace(originalCName, ".", "_")
+			retType = "void"
+			if len(sig.resultNames) == 1
+			{
+				retType = bridge.bridgeStorageType(self.typeFromTypeName(sig.resultNames[0]))
+			}
+			else if len(sig.resultNames) > 1
+			{
+				if validMultiResult[name]
+				{
+					retType = cname + "_result"
+				}
+				else
+				{
+					retType = ""
+				}
+			}
+			if len(retType) == 0
+			{
+				continue
+			}
+			params = ""
+			for i = 0; i < len(sig.paramNames); i += 1
+			{
+				_, pt = splitNameType(sig.paramNames[i])
+				ct = bridge.bridgeStorageType(self.typeFromTypeName(pt))
+				if len(ct) == 0
+				{
+					params = ""
+					break
+				}
+				if i > 0
+				{
+					params = params + ", "
+				}
+				params = params + ct + " arg" + i.str()
+			}
+			if len(sig.paramNames) > 0 and len(params) == 0
+			{
+				continue
+			}
+			if len(params) == 0
+			{
+				params = "void"
+			}
+			declaration = "extern " + retType + " " + cname + "(" + params + ") __asm__(\"" + self.libraryName + "." + name + "\");\n"
+			out = out + "#ifdef __APPLE__\nextern " + retType + " " + cname + "(" + params + ") __asm__(\"_" + self.libraryName + "." + name + "\");\n#else\n" + declaration + "#endif\n"
+			if originalCName != cname
+			{
+				out = out + "#define " + originalCName + " " + cname + "\n"
+			}
+			emitted[name] = true
+		}
+		out = out + "#ifdef __cplusplus\n}\n#endif\n\n#endif\n"
+		ret out
+	}
+}

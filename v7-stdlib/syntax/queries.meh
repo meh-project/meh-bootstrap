@@ -1,0 +1,20 @@
+@mod syntax
+
+// DeclaredNames returns the top-level names a parsed file declares.
+fn DeclaredNames(items:[]Node) []string
+{
+	out = new([]string)
+	for i = 0; i < len(items); i += 1
+	{
+		item = items[i]
+		if item.kind == N.Function or item.kind == N.ExternFn or item.kind == N.Struct or item.kind == N.Class or item.kind == N.Union or item.kind == N.Enum or item.kind == N.Interface or item.kind == N.Extension
+		{
+			append(out, item.text)
+		}
+		else if item.kind == N.VarDecl
+		{
+			append(out, item.text)
+		}
+	}
+	ret out
+}

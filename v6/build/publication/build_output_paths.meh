@@ -1,0 +1,73 @@
+@mod mehc
+@inc os
+@inc strings
+
+// Source-directory builds retain the first selected source's output name.
+fn sourceDirectoryOutput(files:[]string) string
+{
+	if len(files) == 0
+	{
+		ret ""
+	}
+	ret stemName(files[0])
+}
+
+fn libraryHeaderPath(outPath:string) string
+{
+	directory = dirOf(outPath)
+	if len(directory) == 0
+	{
+		directory = "."
+	}
+	ret os.PathJoin(directory, libraryNameFromOutput(outPath) + ".h")
+}
+
+// Generated headers must not replace the library, including on case-folding
+// filesystems. Other explicit output suffixes remain available.
+fn libraryHeaderConflicts(outPath:string) bool
+{
+	ret strings.ToLower(os.Base(outPath)) == strings.ToLower(os.Base(libraryHeaderPath(outPath)))
+}
+
+fn capturedBuildOutput(primary:string, project:Project, isProject:bool, libraryMode:bool, o:BuildOptions) string
+{
+	outPath = o.output
+	if len(outPath) == 0
+	{
+		if isProject
+		{
+			dir = trimTrailingSlash(project.directory)
+			if libraryMode
+			{
+				libName = project.libraryName
+				if len(libName) == 0
+				{
+					libName = project.moduleName
+				}
+				if len(libName) == 0
+				{
+					libName = "library"
+				}
+				outPath = dir + "/" + libName + ".lib"
+			}
+			else
+			{
+				binName = project.binaryName
+				if len(binName) == 0
+				{
+					binName = dirName(dir)
+				}
+				outPath = dir + "/" + binName
+			}
+		}
+		else
+		{
+			outPath = stemName(primary)
+		}
+	}
+	if o.output == "" and !libraryMode and amd64WindowsTarget(selectedTarget(o)) and !strings.HasSuffix(strings.ToLower(outPath), ".exe")
+	{
+		outPath += ".exe"
+	}
+	ret suffixedBuildOutput(outPath, o.outputSuffix)
+}

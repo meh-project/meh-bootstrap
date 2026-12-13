@@ -1,0 +1,323 @@
+@mod webp
+
+// VP8 key-frame reconstruction follows RFC 6386.  Arithmetic partitions and
+// image workspaces are explicitly bounded by the caller's remaining budget.
+class webpVP8
+{
+	width:int64
+	height:int64
+	mbw:int64
+	mbh:int64
+	planeWidth:int64
+	planeHeight:int64
+	planeStride:int64
+	chromaStride:int64
+	y:[]byte
+	u:[]byte
+	v:[]byte
+	coeff:[]int64
+	upMode:[]int64
+	upNZ:[]int64
+	leftMode:[]int64
+	leftNZ:[]int64
+	token:[]int64
+	segmentProb:[]int64
+	segmentQuant:[]int64
+	segmentFilter:[]int64
+	filterLevel:[]int64
+	filterInner:[]bool
+	quantY1DC:[]int64
+	quantY1AC:[]int64
+	quantY2DC:[]int64
+	quantY2AC:[]int64
+	quantUVDC:[]int64
+	quantUVAC:[]int64
+	segment:int64
+	useSegment:bool
+	updateMap:bool
+	relativeDelta:bool
+	filterSimple:bool
+	filterBase:int64
+	filterSharp:int64
+	filterDelta:bool
+	refDelta:[]int64
+	modeDelta:[]int64
+	useSkip:bool
+	skipProb:int64
+	tmp:[]int64
+	fp:webpVP8Part
+	op:[]webpVP8Part
+	nop:int64
+}
+
+fn webpDecodeVP8(data:[]byte, width:int64, height:int64, limit:int64) []byte, error
+{
+	d, e = webpVP8ReadFrame(data, width, height, limit)
+	if e != nil
+	{
+		ret bytes(0), e
+	}
+	for y = 0; y < d.mbh; y += 1
+	{
+		for i = 0; i < 4; i += 1
+		{
+			d.leftMode[i] = 0
+			d.leftNZ[i] = 0
+		}
+		for x = 0; x < d.mbw; x += 1
+		{
+			webpVP8Macroblock(d, x, y)
+			if d.op[y & (d.nop - 1)].bad
+			{
+				ret bytes(0), error(webpBad)
+			}
+		}
+	}
+	if d.fp.bad
+	{
+		ret bytes(0), error(webpBad)
+	}
+	for i = 0; i < len(d.op); i += 1
+	{
+		if d.op[i].bad
+		{
+			ret bytes(0), error(webpBad)
+		}
+	}
+	outBytes, ok = webpFrameBytes(width, height)
+	if !ok or outBytes > limit
+	{
+		ret bytes(0), error(webpErrorLimit)
+	}
+	out = bytes(outBytes)
+	webpVP8ToRGBA(d, out)
+	ret out, nil
+}
+
+fn webpVP8Mode16(d:webpVP8) int64
+{
+	if !webpVP8PartBit(d.fp, 156)
+	{
+		if !webpVP8PartBit(d.fp, 163)
+		{
+			ret 0
+		}
+		ret 2
+	}
+	if !webpVP8PartBit(d.fp, 128)
+	{
+		ret 3
+	}
+	ret 1
+}
+
+fn webpVP8Mode4(d:webpVP8, mbx:int64, j:int64, i:int64) int64
+{
+	top = d.upMode[mbx * 4 + i]
+	left = d.leftMode[j]
+	base = (top * 10 + left) * 9
+	if !webpVP8PartBit(d.fp, int64(webpVP8Intra4Probabilities[base]))
+	{
+		ret 0
+	}
+	if !webpVP8PartBit(d.fp, int64(webpVP8Intra4Probabilities[base + 1]))
+	{
+		ret 1
+	}
+	if !webpVP8PartBit(d.fp, int64(webpVP8Intra4Probabilities[base + 2]))
+	{
+		ret 2
+	}
+	if !webpVP8PartBit(d.fp, int64(webpVP8Intra4Probabilities[base + 3]))
+	{
+		if !webpVP8PartBit(d.fp, int64(webpVP8Intra4Probabilities[base + 4]))
+		{
+			ret 3
+		}
+		if !webpVP8PartBit(d.fp, int64(webpVP8Intra4Probabilities[base + 5]))
+		{
+			ret 4
+		}
+		ret 5
+	}
+	if !webpVP8PartBit(d.fp, int64(webpVP8Intra4Probabilities[base + 6]))
+	{
+		ret 6
+	}
+	if !webpVP8PartBit(d.fp, int64(webpVP8Intra4Probabilities[base + 7]))
+	{
+		ret 7
+	}
+	if !webpVP8PartBit(d.fp, int64(webpVP8Intra4Probabilities[base + 8]))
+	{
+		ret 8
+	}
+	ret 9
+}
+
+fn webpVP8ModeUV(d:webpVP8) int64
+{
+	if !webpVP8PartBit(d.fp, 142)
+	{
+		ret 0
+	}
+	if !webpVP8PartBit(d.fp, 114)
+	{
+		ret 2
+	}
+	if !webpVP8PartBit(d.fp, 183)
+	{
+		ret 3
+	}
+	ret 1
+}
+
+fn webpVP8Macroblock(d:webpVP8, mbx:int64, mby:int64)
+{
+	if d.updateMap
+	{
+		if webpVP8PartBit(d.fp, d.segmentProb[0])
+		{
+			d.segment = webpVP8Uint(d.fp, d.segmentProb[2], 1) + 2
+		}
+		else
+		{
+			d.segment = webpVP8Uint(d.fp, d.segmentProb[1], 1)
+		}
+	}
+	else
+	{
+		d.segment = 0
+	}
+	skip:bool = false
+	if d.useSkip
+	{
+		skip = webpVP8PartBit(d.fp, d.skipProb)
+	}
+	webpVP8ClearCoeff(d)
+	y16 = webpVP8PartBit(d.fp, 145)
+	modes = new([]int64)
+	if y16
+	{
+		mode = webpVP8Mode16(d)
+		for i = 0; i < 4; i += 1
+		{
+			d.upMode[mbx * 4 + i] = mode
+			d.leftMode[i] = mode
+		}
+	}
+	else
+	{
+		for j = 0; j < 4; j += 1
+		{
+			for i = 0; i < 4; i += 1
+			{
+				mode = webpVP8Mode4(d, mbx, j, i)
+				d.upMode[mbx * 4 + i] = mode
+				d.leftMode[j] = mode
+				append(modes, mode)
+			}
+		}
+	}
+	uv = webpVP8ModeUV(d)
+	if !skip
+	{
+		webpVP8Residuals(d, mbx, mby, y16)
+	}
+	else
+	{
+		d.leftNZ[0] = 0
+		d.upNZ[mbx] = 0
+		d.leftNZ[1] = 0
+		d.leftNZ[2] = 0
+	}
+	lumaX = mbx * 16
+	lumaY = mby * 16
+	if y16
+	{
+		mode = d.upMode[mbx * 4]
+		if mode == 0
+		{
+			if mbx == 0 and mby == 0
+			{
+				mode = 12
+			}
+			else if mbx == 0
+			{
+				mode = 11
+			}
+			else if mby == 0
+			{
+				mode = 10
+			}
+		}
+		webpVP8Predict(d, 0, lumaX, lumaY, 16, mode)
+	}
+	for j = 0; j < 4; j += 1
+	{
+		for i = 0; i < 4; i += 1
+		{
+			block = j * 4 + i
+			x = lumaX + i * 4
+			y = lumaY + j * 4
+			if !y16
+			{
+				webpVP8Predict(d, 0, x, y, 4, modes[block])
+			}
+			webpVP8ApplyResidual(d, 0, x, y, block)
+		}
+	}
+
+	chromaX = mbx * 8
+	chromaY = mby * 8
+	uvMode = uv
+	if uvMode == 0
+	{
+		if mbx == 0 and mby == 0
+		{
+			uvMode = 12
+		}
+		else if mbx == 0
+		{
+			uvMode = 11
+		}
+		else if mby == 0
+		{
+			uvMode = 10
+		}
+	}
+	webpVP8Predict(d, 1, chromaX, chromaY, 8, uvMode)
+	webpVP8Predict(d, 2, chromaX, chromaY, 8, uvMode)
+	for j = 0; j < 2; j += 1
+	{
+		for i = 0; i < 2; i += 1
+		{
+			block = j * 2 + i
+			x = chromaX + i * 4
+			y = chromaY + j * 4
+			webpVP8ApplyResidual(d, 1, x, y, 16 + block)
+			webpVP8ApplyResidual(d, 2, x, y, 20 + block)
+		}
+	}
+}
+
+fn webpVP8ToRGBA(d:webpVP8, out:[]byte)
+{
+	for y = 0; y < d.height; y += 1
+	{
+		for x = 0; x < d.width; x += 1
+		{
+			yy = int(d.y[(y + 1) * d.planeStride + x + 1]) - 16
+			u = int(d.u[(y / 2 + 1) * d.chromaStride + x / 2 + 1]) - 128
+			v = int(d.v[(y / 2 + 1) * d.chromaStride + x / 2 + 1]) - 128
+			r = webpVP8Clip((298 * yy + 409 * v + 128) >> 8, 0, 255)
+			g = webpVP8Clip((298 * yy - 100 * u - 208 * v + 128) >> 8, 0, 255)
+			b = webpVP8Clip((298 * yy + 516 * u + 128) >> 8, 0, 255)
+			at = (y * d.width + x) * 4
+			out[at] = uint8(r)
+			out[at + 1] = uint8(g)
+			out[at + 2] = uint8(b)
+			out[at + 3] = 255
+		}
+	}
+}

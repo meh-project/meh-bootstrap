@@ -1,0 +1,273 @@
+@mod watcher
+
+class watchChild
+{
+	name:string
+	isDir:bool
+	fd:int64
+	token:int64
+	size:int64
+	modified:int64
+	mode:int64
+
+	fn init()
+	{
+		self.fd = -1
+	}
+}
+
+class watchEntry
+{
+	path:string
+	isDir:bool
+	fd:int64
+	token:int64
+	active:bool
+	children:[]watchChild
+	snapshotPending:bool
+	contentRead:watchRead
+	parentRead:watchRead
+
+	fn init(path:string, isDir:bool, token:int64)
+	{
+		self.path = path
+		self.isDir = isDir
+		self.token = token
+		self.fd = -1
+		self.active = true
+		self.children = new([]watchChild)
+	}
+}
+
+// Native asynchronous reads keep their buffers alive until completion.
+class watchRead
+{
+	handle:uint64
+	name:string
+	overlapped:[]byte
+	buffer:[]byte
+	pending:bool
+	directories:[]string
+}
+
+class pendingRename
+{
+	cookie:int64
+	path:string
+	isDir:bool
+
+	fn init(cookie:int64, path:string, isDir:bool)
+	{
+		self.cookie = cookie
+		self.path = path
+		self.isDir = isDir
+	}
+}
+
+class watcherState
+{
+	fd:int64
+	closed:bool
+	nextToken:int64
+	watches:[]watchEntry
+	events:[]Event
+	head:int64
+	pending:[]pendingRename
+	buffer:[]byte
+	change:[]byte
+	timeout:[]byte
+
+	fn init()
+	{
+		self.fd = -1
+		self.nextToken = 1
+		self.watches = new([]watchEntry)
+		self.events = new([]Event)
+		self.pending = new([]pendingRename)
+		self.timeout = bytes(16)
+		self.change = bytes(fwKeventSize)
+		if fwKqueueNumber != 0
+		{
+			self.buffer = bytes(16 * fwKeventSize)
+		}
+		else if fwInotifyNewNumber != 0
+		{
+			self.buffer = bytes(65536)
+		}
+	}
+
+	fn deinit()
+	{
+		fwDispose(self)
+	}
+}
+
+fn fwDispose(state:watcherState)
+{
+	if state.closed
+	{
+		ret
+	}
+	state.closed = true
+	fwBackendClose(state)
+	state.watches = new([]watchEntry)
+	state.events = new([]Event)
+	state.pending = new([]pendingRename)
+	state.buffer = bytes(0)
+	state.change = bytes(0)
+	state.timeout = bytes(0)
+}
+
+fn fwEnqueue(state:watcherState, kind:int64, path:string, oldPath:string, isDir:bool, rescan:bool)
+{
+	append(state.events, new Event(kind, path, oldPath, isDir, rescan))
+}
+
+fn fwDequeue(state:watcherState) Event
+{
+	if state.head >= len(state.events)
+	{
+		ret nil
+	}
+	event = state.events[state.head]
+	state.events[state.head] = nil
+	state.head += 1
+	if state.head == len(state.events)
+	{
+		state.events = new([]Event)
+		state.head = 0
+	}
+	ret event
+}
+
+fn fwFindPath(state:watcherState, path:string) watchEntry
+{
+	for watch = state.watches
+	{
+		if watch.path == path
+		{
+			ret watch
+		}
+	}
+	ret nil
+}
+
+fn fwAdd(state:watcherState, path:string) error
+{
+	if state == nil or state.closed
+	{
+		ret error("filewatcher: watcher is closed")
+	}
+	if fwFindPath(state, path) != nil
+	{
+		ret error("filewatcher: path is already registered")
+	}
+	info, e = os.StatInfo(path)
+	if e != nil
+	{
+		ret e
+	}
+	if state.nextToken == 9223372036854775807
+	{
+		ret error("filewatcher: watch limit reached")
+	}
+	watch = new watchEntry(path, info.IsDir(), state.nextToken)
+	state.nextToken += 1
+	append(state.watches, watch)
+	e = fwBackendAdd(state, watch)
+	if e != nil
+	{
+		fwBackendRemove(state, watch)
+		state.watches = state.watches[0:len(state.watches) - 1]
+		ret e
+	}
+	ret nil
+}
+
+fn fwRemove(state:watcherState, path:string) error
+{
+	if state == nil or state.closed
+	{
+		ret error("filewatcher: watcher is closed")
+	}
+	watch = fwFindPath(state, path)
+	if watch == nil
+	{
+		ret error("filewatcher: path is not registered")
+	}
+	fwBackendRemove(state, watch)
+	kept = new([]watchEntry)
+	for candidate = state.watches
+	{
+		if candidate != watch
+		{
+			append(kept, candidate)
+		}
+	}
+	state.watches = kept
+	ret nil
+}
+
+fn fwNext(state:watcherState, timeoutMs:int64) Event, error
+{
+	if state == nil or state.closed
+	{
+		ret nil, error("filewatcher: watcher is closed")
+	}
+	if timeoutMs < -1
+	{
+		ret nil, error("filewatcher: timeout must be -1 or non-negative")
+	}
+	event = fwDequeue(state)
+	if event != nil
+	{
+		ret event, nil
+	}
+	start = runtimeMonotonic()
+	remaining = timeoutMs
+	for
+	{
+		// Recompute after EINTR and irrelevant/stale wakeups rather than
+		// restarting the full timeout. Division before subtraction avoids
+		// overflowing when the caller supplies a very large millisecond count.
+		if timeoutMs > 0
+		{
+			elapsed = (runtimeMonotonic() - start) / uint(1000000)
+			if elapsed >= uint(timeoutMs)
+			{
+				ret nil, nil
+			}
+			remaining = timeoutMs - int(elapsed)
+		}
+		result, e = fwBackendPoll(state, remaining)
+		if e != nil
+		{
+			ret nil, e
+		}
+		if result == -4
+		{
+			if timeoutMs == 0
+			{
+				ret nil, nil
+			}
+			continue
+		}
+		if result < 0
+		{
+			ret nil, syscallError(result)
+		}
+		if result == 0
+		{
+			ret nil, nil
+		}
+		event = fwDequeue(state)
+		if event != nil
+		{
+			ret event, nil
+		}
+		if timeoutMs == 0
+		{
+			ret nil, nil
+		}
+	}
+}

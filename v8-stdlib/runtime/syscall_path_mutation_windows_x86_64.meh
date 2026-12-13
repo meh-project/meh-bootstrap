@@ -1,0 +1,131 @@
+@mod runtime
+
+fn syscallUmask(mask:int64) int64
+{
+	ret windowsSwapFileMask(mask)
+}
+
+fn windowsPathMutationError(code:uint32) error
+{
+	if code == 0
+	{
+		ret nil
+	}
+	ret syscallError(-windowsFileErrno(code))
+}
+
+fn syscallChmodPath(path:string, mode:int64) error
+{
+	wide = windowsFilePath(path)
+	if wide == uint64(0)
+	{
+		ret syscallError(-22)
+	}
+	code = windowsPathChmodWide(wide, mode)
+	rawFree(wide)
+	ret windowsPathMutationError(code)
+}
+
+fn syscallDescriptorChdir(path:string) error
+{
+	wide = windowsFilePath(path)
+	if wide == uint64(0)
+	{
+		ret syscallError(-22)
+	}
+	code:uint32 = 0
+	if SetCurrentDirectoryW(wide) == 0
+	{
+		code = GetLastError()
+	}
+	rawFree(wide)
+	ret windowsPathMutationError(code)
+}
+
+fn syscallRemovePath(path:string) error
+{
+	wide = windowsFilePath(path)
+	if wide == uint64(0)
+	{
+		ret syscallError(-22)
+	}
+	code = windowsPathRemoveWide(wide)
+	rawFree(wide)
+	ret windowsPathMutationError(code)
+}
+
+fn syscallRemoveDirectoryPath(path:string) error
+{
+	wide = windowsFilePath(path)
+	if wide == uint64(0)
+	{
+		ret syscallError(-22)
+	}
+	code:uint32 = 0
+	if RemoveDirectoryW(wide) == 0
+	{
+		code = GetLastError()
+	}
+	rawFree(wide)
+	ret windowsPathMutationError(code)
+}
+
+fn syscallRenamePath(source:string, target:string) error
+{
+	from = windowsFilePath(source)
+	if from == uint64(0)
+	{
+		ret syscallError(-22)
+	}
+	to = windowsFilePath(target)
+	if to == uint64(0)
+	{
+		rawFree(from)
+		ret syscallError(-22)
+	}
+	code = windowsPathRenameWide(from, to)
+	rawFree(to)
+	rawFree(from)
+	ret windowsPathMutationError(code)
+}
+
+fn syscallMkdirPath(path:string, perm:int64) error
+{
+	wide = windowsFilePath(path)
+	if wide == uint64(0)
+	{
+		ret syscallError(-22)
+	}
+	code:uint32 = 0
+	// Windows directory permissions are inherited from the parent ACL.
+	if CreateDirectoryW(wide, 0) == 0
+	{
+		code = GetLastError()
+	}
+	rawFree(wide)
+	ret windowsPathMutationError(code)
+}
+
+fn syscallExecutableAccess(path:string) bool
+{
+	wide = windowsFilePath(path)
+	if wide == uint64(0)
+	{
+		ret false
+	}
+	kind = rawAlloc(4)
+	binary = GetBinaryTypeW(wide, kind) != 0
+	rawFree(kind)
+	handle = WindowsInvalidFileHandle
+	if binary
+	{
+		handle = CreateFileW(wide, 0x20000000, WindowsFileShareAll, 0, WindowsFileOpenExisting, windowsNormalFile, 0)
+	}
+	rawFree(wide)
+	if handle == WindowsInvalidFileHandle
+	{
+		ret false
+	}
+	_ = CloseHandle(handle)
+	ret true
+}

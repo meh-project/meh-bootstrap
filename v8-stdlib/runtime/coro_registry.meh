@@ -1,0 +1,302 @@
+@mod runtime
+
+mut regSlots:uint64 = 0
+mut regCap:int64 = 0
+// Race builds retain a completion word for the release/acquire handshake.
+mut joinCompleted:uint64 = 0
+mut regActiveBits:uint64 = 0
+mut regActivePrev:uint64 = 0
+mut regActiveNext:uint64 = 0
+// Only nonempty bitmap words are linked. Deadlock diagnostics can skip
+// finished IDs without keeping two links for every issued handle.
+mut regActiveHead:int64 = -1
+
+const coroJoinCycleMessage:string = "runtime: cyclic coroutine join rejected"
+// Descriptor addresses are word-aligned. The lifecycle lock protects slot tags.
+const coroRegistryCancelTag:uint64 = 1
+
+// ID 1 belongs to the native startup coroutine.
+mut nextID:int64 = 2
+
+fn coroNextID() int64
+{
+	id = nextID
+	nextID = nextID + 1
+	ret id
+}
+
+fn regGrow(need:int64)
+{
+	cap = regCap
+	newCap = 256
+	if cap > 0
+	{
+		newCap = cap * 2
+	}
+	for newCap < need
+	{
+		newCap = newCap * 2
+	}
+	next = rawAlloc(newCap * 8)
+	nextDone:uint64 = 0
+	if coroRaceEnabled
+	{
+		nextDone = rawAlloc(newCap * 8)
+	}
+	activeBytes = uint(newCap / 8)
+	nextBits = rawAlloc(activeBytes)
+	nextPrev = rawAlloc(activeBytes)
+	nextActive = rawAlloc(activeBytes)
+	usedBytes = uint(cap / 8)
+	meh_memzero_bytes(nextBits + usedBytes, activeBytes - usedBytes)
+	meh_memzero_bytes(nextPrev + usedBytes, activeBytes - usedBytes)
+	meh_memzero_bytes(nextActive + usedBytes, activeBytes - usedBytes)
+	for i = 0; i < newCap; i += 1
+	{
+		rawStorePtr(next, i * 8, uint(0))
+		if coroRaceEnabled
+		{
+			rawStore64(nextDone, i * 8, 0)
+		}
+	}
+	for i = 0; i < cap; i += 1
+	{
+		v = rawLoadPtr(regSlots, i * 8)
+		rawStorePtr(next, i * 8, v)
+		if coroRaceEnabled
+		{
+			rawStore64(nextDone, i * 8, rawLoad64(joinCompleted, i * 8))
+		}
+	}
+	if regSlots != uint(0)
+	{
+		rawFree(regSlots)
+		if coroRaceEnabled
+		{
+			rawFree(joinCompleted)
+		}
+		meh_memmove_bytes(nextBits, regActiveBits, usedBytes)
+		meh_memmove_bytes(nextPrev, regActivePrev, usedBytes)
+		meh_memmove_bytes(nextActive, regActiveNext, usedBytes)
+		rawFree(regActiveBits)
+		rawFree(regActivePrev)
+		rawFree(regActiveNext)
+	}
+	regSlots = next
+	joinCompleted = nextDone
+	regActiveBits = nextBits
+	regActivePrev = nextPrev
+	regActiveNext = nextActive
+	regCap = newCap
+}
+
+fn regSet(id:int64, coro:uint64)
+{
+	if id >= regCap
+	{
+		regGrow(id + 1)
+	}
+	rawStorePtr(regSlots, id * 8, coro)
+	word = id >> 6
+	bits = rawLoadU64(regActiveBits, word * 8)
+	rawStore64(regActiveBits, word * 8, bits | (uint(1) << uint(id & 63)))
+	if bits == uint(0)
+	{
+		head = regActiveHead
+		rawStore64(regActivePrev, word * 8, -1)
+		rawStore64(regActiveNext, word * 8, head)
+		if head >= 0
+		{
+			rawStore64(regActivePrev, head * 8, word)
+		}
+		regActiveHead = word
+	}
+}
+
+// Called by native startup and spawn paths while the lifecycle lock is held.
+fn coroRegister(id:int64, coro:uint64)
+{
+	if id < 0
+	{
+		ret
+	}
+	regSet(id, coro)
+	if runtimeDiagnosticsEnabled
+	{
+		coroTraceDetail(8, coro, uint(id))
+	}
+	if coroRaceEnabled
+	{
+		rawStore64(joinCompleted, id * 8, 0)
+	}
+}
+
+fn coroLookup(id:int64) uint64
+{
+	if id < 0 or id >= regCap or regSlots == uint(0)
+	{
+		ret 0
+	}
+	ret rawLoadPtr(regSlots, id * 8) & ~coroRegistryCancelTag
+}
+
+fn coroUnregister(id:int64)
+{
+	if id < 0 or id >= regCap or regSlots == uint(0)
+	{
+		ret
+	}
+	if runtimeDiagnosticsEnabled
+	{
+		coroTraceDetail(9, coroLookup(id), uint(id))
+	}
+	rawStorePtr(regSlots, id * 8, uint(0))
+	word = id >> 6
+	bits = rawLoadU64(regActiveBits, word * 8)
+	mask = uint(1) << uint(id & 63)
+	if (bits & mask) == uint(0)
+	{
+		ret
+	}
+	bits &= ~mask
+	rawStore64(regActiveBits, word * 8, bits)
+	if bits != uint(0)
+	{
+		ret
+	}
+	previous = rawLoad64(regActivePrev, word * 8)
+	next = rawLoad64(regActiveNext, word * 8)
+	if previous < 0
+	{
+		regActiveHead = next
+	}
+	else
+	{
+		rawStore64(regActiveNext, previous * 8, next)
+	}
+	if next >= 0
+	{
+		rawStore64(regActivePrev, next * 8, previous)
+	}
+}
+
+// Pass -1 to start. The caller holds the lifecycle lock throughout the walk.
+fn coroRegistryNextActive(id:int64) int64
+{
+	word = regActiveHead
+	if id >= 0
+	{
+		word = id >> 6
+		bits = rawLoadU64(regActiveBits, word * 8) & (~uint(1) << uint(id & 63))
+		if bits != uint(0)
+		{
+			ret word * 64 + int(rawCtz64(bits))
+		}
+		word = rawLoad64(regActiveNext, word * 8)
+	}
+	if word < 0
+	{
+		ret -1
+	}
+	ret word * 64 + int(rawCtz64(rawLoadU64(regActiveBits, word * 8)))
+}
+
+fn coroRegistryCap() int64
+{
+	ret regCap
+}
+
+fn coroRegistrySlot(id:int64) uint64
+{
+	ret coroLookup(id)
+}
+
+fn join(id:int64)
+{
+	coroStateLockEnter()
+	// Under the lifecycle lock, completion and clearing the slot are atomic
+	// to waiters. Only race builds need to read the completion word.
+	if id < 0 or id >= regCap or (coroRaceEnabled and rawLoad64(joinCompleted, id * 8) != 0)
+	{
+		if id >= 0 and id < regCap
+		{
+			raceAcquire(joinCompleted + uint(id * 8))
+		}
+		coroStateLockExit()
+		ret
+	}
+	target = rawLoadPtr(regSlots, id * 8)
+	if target == uint(0)
+	{
+		coroStateLockExit()
+		ret
+	}
+	coro = meh_tls_coro_get()
+	currentID = rawLoad64(coro, CoroDescriptorIDOffset)
+	probe = id
+	steps = 0
+	for probe >= 0 and steps <= joinEntryCount
+	{
+		if probe == currentID
+		{
+			eprintln(coroJoinCycleMessage)
+			coroStateLockExit()
+			ret
+		}
+		entry = joinEntry(probe, false)
+		if entry == uint(0)
+		{
+			break
+		}
+		probe = rawLoad64(entry, JoinTargetOffset)
+		steps += 1
+	}
+	if currentID >= 0
+	{
+		rawStore64(joinEntry(currentID, true), JoinTargetOffset, id)
+	}
+	node = waitNodeNew(coro)
+	slot = joinEntry(id, true)
+	rawStorePtr(node, 8, rawLoadPtr(slot, 0))
+	rawStorePtr(slot, 0, node)
+	// Count 1 distinguishes a registered ID from a scoped record (count 0).
+	// Completion may remove the entry while this coroutine is suspended.
+	coroPark(coro, 4, uint(id), 0, 1, node)
+	coroStateLockEnter()
+	joinWaitFinish(currentID, id, node)
+	raceAcquire(joinCompleted + uint(id * 8))
+	coroStateLockExit()
+}
+
+// A bounded wait must let runnable children progress on the same worker.
+// Calls outside a coroutine retain the ordinary OS polling delay.
+fn joinTimeout(id:int64, timeout:int64) bool
+{
+	if timeout < 0
+	{
+		ret false
+	}
+	started = runtimeMonotonic()
+	for
+	{
+		coroStateLockEnter()
+		done = id < 0 or id >= regCap or (coroRaceEnabled and rawLoad64(joinCompleted, id * 8) != 0) or rawLoadPtr(regSlots, id * 8) == uint(0)
+		if done and id >= 0 and id < regCap
+		{
+			raceAcquire(joinCompleted + uint(id * 8))
+		}
+		coroStateLockExit()
+		if done
+		{
+			ret true
+		}
+		if timeout == 0 or (runtimeMonotonic() - started) / uint(1000000) >= uint(timeout)
+		{
+			ret false
+		}
+		if !coroPollingYield()
+		{
+			sleep(1)
+		}
+	}
+}

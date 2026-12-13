@@ -1,0 +1,1041 @@
+@mod mehc
+@inc check
+@inc syntax
+
+fn semanticScalar(t:check.SType) bool
+{
+	ret t != nil and t.name == "" and t.ownership == "" and !t.nullable and (t.kind == check.TK.Bool or t.kind == check.TK.Int or t.kind == check.TK.UInt or t.kind == check.TK.Float)
+}
+
+fn semanticOwnershipAllowed(ownership:string) bool
+{
+	ret ownership == "" or ownership == "borrow:" or ownership == "take:" or syntax.StrHasPrefix(ownership, "borrow(")
+}
+
+fn semanticManagedType(t:check.SType) bool
+{
+	if t == nil or t.nullable or !semanticOwnershipAllowed(t.ownership)
+	{
+		ret false
+	}
+	if t.kind == check.TK.Str
+	{
+		ret t.name == ""
+	}
+	if t.kind == check.TK.List
+	{
+		ret syntax.StrHasPrefix(t.name, "list:")
+	}
+	ret t.kind == check.TK.Struct and t.name != ""
+}
+
+fn semanticCollectionCall(name:string) bool
+{
+	ret name == "len" or name == "cap"
+}
+
+fn semanticOwnershipBuiltin(name:string) bool
+{
+	ret name == "take" or name == "destroy"
+}
+
+fn semanticTakenMask(current:[]syntax.Node, original:[]syntax.Node) []bool, bool
+{
+	if len(current) != len(original)
+	{
+		ret nil, false
+	}
+	taken = new([]bool)
+	for i = 0; i < len(current); i += 1
+	{
+		if current[i] == original[i]
+		{
+			append(taken, false)
+			continue
+		}
+		wrapped = current[i]
+		if wrapped == nil or wrapped.kind != syntax.N.Call or wrapped.text != "take" or len(wrapped.parts) != 1 or wrapped.parts[0] != original[i]
+		{
+			ret nil, false
+		}
+		append(taken, true)
+	}
+	ret taken, true
+}
+
+// A name appearing in the module namespace can change a local declaration
+// into an assignment to a global. Managed reads also depend on element types,
+// class/struct layouts, method tables, generic templates and ownership state.
+class NativeSemanticBody
+{
+	nodes:[]syntax.Node
+	locals:map[string]bool
+	callNames:[]string
+	callGeneric:[]bool
+	callOriginalArgs:[][]syntax.Node
+	managed:bool
+
+	fn init()
+	{
+		self.nodes = new([]syntax.Node)
+		self.locals = new(map[string]bool)
+		self.callNames = new([]string)
+		self.callGeneric = new([]bool)
+		self.callOriginalArgs = new([][]syntax.Node)
+	}
+
+	fn collect(nodes:[]syntax.Node) bool
+	{
+		for n = nodes
+		{
+			k = n.kind
+			if n.boundGlobal != "" or n.boundEnum != "" or n.boundConstant != "" or n.embeddedCaptured
+			{
+				ret false
+			}
+			if k == syntax.N.VarDecl
+			{
+				self.locals[n.text] = true
+			}
+			else if k == syntax.N.Type
+			{
+				if n.text == "string"
+				{
+					self.managed = true
+				}
+			}
+			else if k == syntax.N.StringLit or k == syntax.N.Index
+			{
+				self.managed = true
+			}
+			else if k == syntax.N.New
+			{
+				if len(n.more) + len(n.tail) > 0
+				{
+					ret false
+				}
+				self.managed = true
+			}
+			else if k == syntax.N.Member
+			{
+				if len(n.parts) != 1 or n.parts[0].kind != syntax.N.Name
+				{
+					ret false
+				}
+				self.managed = true
+			}
+			else if k == syntax.N.MemberCall
+			{
+				if len(n.parts) != 1 or n.parts[0].kind != syntax.N.Name or len(n.more) + len(n.tail) > 0
+				{
+					ret false
+				}
+				self.managed = true
+			}
+			else if k == syntax.N.Compound
+			{
+				if len(n.parts) != 2 or n.parts[0].kind != syntax.N.Name
+				{
+					ret false
+				}
+			}
+			else if k == syntax.N.Assign
+			{
+				if len(n.parts) != 2
+				{
+					ret false
+				}
+			}
+			else if k == syntax.N.Call
+			{
+				if len(n.more) + len(n.tail) > 0
+				{
+					ret false
+				}
+			}
+			else if k == syntax.N.Binary
+			{
+				if n.text == "has"
+				{
+					ret false
+				}
+			}
+			else if k == syntax.N.Block
+			{
+				if n.flag or n.value != 0
+				{
+					ret false
+				}
+			}
+			else if k != syntax.N.Return and k != syntax.N.If and k != syntax.N.For and k != syntax.N.Break and k != syntax.N.Continue and k != syntax.N.Group and k != syntax.N.Unary and k != syntax.N.IntLit and k != syntax.N.FloatLit and k != syntax.N.BoolLit and k != syntax.N.RuneLit and k != syntax.N.Name and k != syntax.N.ExprStmt and k != syntax.N.CommentLine
+			{
+				ret false
+			}
+			if len(n.tparams) != 0
+			{
+				ret false
+			}
+			append(self.nodes, n)
+			if k == syntax.N.Call
+			{
+				orig = new([]syntax.Node)
+				for arg = n.parts
+				{
+					append(orig, arg)
+				}
+				append(self.callOriginalArgs, orig)
+			}
+			else if k == syntax.N.MemberCall
+			{
+				orig = new([]syntax.Node)
+				for arg = n.extra
+				{
+					append(orig, arg)
+				}
+				append(self.callOriginalArgs, orig)
+			}
+			if len(n.parts) > 0 and !self.collect(n.parts)
+			{
+				ret false
+			}
+			if k != syntax.N.Call and len(n.extra) > 0 and !self.collect(n.extra)
+			{
+				ret false
+			}
+			if len(n.more) > 0 and !self.collect(n.more)
+			{
+				ret false
+			}
+			if len(n.tail) > 0 and !self.collect(n.tail)
+			{
+				ret false
+			}
+		}
+		ret true
+	}
+
+	fn key(n:syntax.Node, sig:check.FnSig, a:check.Analyzer) string
+	{
+		if !self.collect(n.tail)
+		{
+			ret ""
+		}
+		w = new NativeFragmentWriter
+		seen = new(map[string]bool)
+		w.text(a.primaryModule())
+		w.text(sig.module)
+		if n.kind == syntax.N.Method
+		{
+			selfVar = a.scopes[0]["self"]
+			if selfVar == nil or selfVar.typ == nil or selfVar.typ.kind != check.TK.Struct or syntax.StrHasPrefix(selfVar.typ.name, "__") or len(a.scopes[0]) != 1 + len(n.extra)
+			{
+				ret ""
+			}
+			self.locals["self"] = true
+			w.text("method")
+			w.text(selfVar.typ.name)
+			if !writeSemanticStructInfo(w, selfVar.typ.name, a, seen)
+			{
+				ret ""
+			}
+		}
+		else
+		{
+			w.text("function")
+		}
+		w.text(n.text)
+		w.number(n.line)
+		if !writeSemanticSignature(w, sig, a, seen)
+		{
+			ret ""
+		}
+		for p = n.extra
+		{
+			self.locals[p.text] = true
+			w.text(p.text)
+		}
+		for node = self.nodes
+		{
+			if node.kind == syntax.N.VarDecl
+			{
+				if a.globals[a.globalKey(node.text, a.curModule)] != nil or a.consts[a.constantKey(node.text, a.curModule)] != nil
+				{
+					ret ""
+				}
+			}
+			if node.kind == syntax.N.Type
+			{
+				if !writeSemanticNamedType(w, node.text, a, seen)
+				{
+					ret ""
+				}
+			}
+			if node.kind == syntax.N.New
+			{
+				if !writeSemanticNamedType(w, node.text, a, seen)
+				{
+					ret ""
+				}
+			}
+			if node.kind == syntax.N.Member
+			{
+				receiver = a.findVariable(node.parts[0].text)
+				if receiver != nil
+				{
+					if receiver.typ == nil or receiver.typ.kind != check.TK.Struct or !semanticOwnershipAllowed(receiver.typ.ownership)
+					{
+						ret ""
+					}
+					if !writeSemanticStructInfo(w, receiver.typ.name, a, seen)
+					{
+						ret ""
+					}
+				}
+				else if !self.locals[node.parts[0].text]
+				{
+					ret ""
+				}
+			}
+			if node.kind == syntax.N.MemberCall
+			{
+				receiver = a.findVariable(node.parts[0].text)
+				if receiver != nil
+				{
+					if receiver.typ == nil or receiver.typ.kind != check.TK.Struct or !semanticOwnershipAllowed(receiver.typ.ownership)
+					{
+						ret ""
+					}
+					if !writeSemanticStructInfo(w, receiver.typ.name, a, seen)
+					{
+						ret ""
+					}
+				}
+				else if !self.locals[node.parts[0].text]
+				{
+					ret ""
+				}
+				w.text(node.text)
+			}
+			if node.kind == syntax.N.Call
+			{
+				if self.locals[node.text]
+				{
+					ret ""
+				}
+				if semanticCollectionCall(node.text) or semanticOwnershipBuiltin(node.text)
+				{
+					if a.visibleGlobalCallback(node.text) != nil or len(node.parts) != 1 or len(node.extra) != 0
+					{
+						ret ""
+					}
+					w.text("builtin:" + node.text)
+					append(self.callNames, node.text)
+					append(self.callGeneric, false)
+					continue
+				}
+				target = a.semanticCallName(node.text)
+				if target == ""
+				{
+					ret ""
+				}
+				calleeSig = a.functions[target]
+				w.text(target)
+				if len(calleeSig.typeParams) > 0
+				{
+					for tp = node.extra
+					{
+						if !writeSemanticNamedType(w, tp.text, a, seen)
+						{
+							ret ""
+						}
+					}
+					if !writeSemanticGenericTemplate(w, target, calleeSig, a)
+					{
+						ret ""
+					}
+					append(self.callNames, target)
+					append(self.callGeneric, true)
+					continue
+				}
+				if len(node.extra) != 0
+				{
+					ret ""
+				}
+				if !writeSemanticSignature(w, calleeSig, a, seen)
+				{
+					ret ""
+				}
+				append(self.callNames, target)
+				append(self.callGeneric, false)
+			}
+			if node.kind == syntax.N.Name
+			{
+				if !self.locals[node.text]
+				{
+					ret ""
+				}
+				// An out-of-scope local spelling must not resolve as a
+				// constant, function value, enum or special built-in.
+				if a.findVariable(node.text) == nil and (a.globals[a.globalKey(node.text, a.curModule)] != nil or a.consts[a.constantKey(node.text, a.curModule)] != nil or a.functions[a.directCallName(node.text)] != nil or a.enums[a.localEnumKey(node.text, a.curModule)] != nil or node.text == "argv")
+				{
+					ret ""
+				}
+			}
+		}
+		// Include the input shape after preparation. Generic instances and
+		// compiler rewrites may share the original declaration's source line.
+		if !writeParseNodes(w, n.tail, 0)
+		{
+			ret ""
+		}
+		ret moduleDigest(w.finish())
+	}
+}
+
+fn writeSemanticNamedType(w:NativeFragmentWriter, name:string, a:check.Analyzer, seen:map[string]bool) bool
+{
+	if a.semanticCacheTypeName(name)
+	{
+		w.text("prim:" + name)
+		ret true
+	}
+	if syntax.StrHasPrefix(name, "list:")
+	{
+		w.text("list:")
+		ret writeSemanticNamedType(w, name[5:nil], a, seen)
+	}
+	if a.structs[name] != nil
+	{
+		w.text("struct:" + name)
+		ret writeSemanticStructInfo(w, name, a, seen)
+	}
+	if a.curModule != "" and a.structs[a.curModule + "." + name] != nil
+	{
+		full = a.curModule + "." + name
+		w.text("struct:" + full)
+		ret writeSemanticStructInfo(w, full, a, seen)
+	}
+	ret false
+}
+
+fn writeSemanticStructInfo(w:NativeFragmentWriter, name:string, a:check.Analyzer, seen:map[string]bool) bool
+{
+	if seen[name]
+	{
+		w.text("seen:" + name)
+		ret true
+	}
+	info = a.structs[name]
+	if info == nil or info.isUnion or info.isVariant or a.enums[name] != nil or a.deferCellTypes[name] != nil
+	{
+		ret false
+	}
+	seen[name] = true
+	w.text("struct-def:" + name)
+	w.text(info.source)
+	w.flag(info.isClass)
+	w.number(len(info.fields))
+	for field = info.fields
+	{
+		w.text(field.name)
+		if !writeSemanticType(w, field.typ)
+		{
+			ret false
+		}
+		if field.typ.kind == check.TK.List and !writeSemanticNamedType(w, field.typ.name[5:nil], a, seen)
+		{
+			ret false
+		}
+		if field.typ.kind == check.TK.Struct and !writeSemanticStructInfo(w, field.typ.name, a, seen)
+		{
+			ret false
+		}
+	}
+	methodNames = new([]string)
+	for mname, _ = info.methods
+	{
+		append(methodNames, mname)
+	}
+	methodNames = check.SortStrings(methodNames)
+	w.number(len(methodNames))
+	for mname = methodNames
+	{
+		w.text(mname)
+		if !writeSemanticSignature(w, info.methods[mname], a, seen)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn writeSemanticGenericTemplate(w:NativeFragmentWriter, target:string, sig:check.FnSig, a:check.Analyzer) bool
+{
+	node = a.functionNodes[target]
+	if node == nil
+	{
+		ret false
+	}
+	w.text("generic")
+	w.text(sig.ownership)
+	w.flag(sig.noreturn)
+	w.flag(sig.unsafe)
+	w.number(sig.borrowResultParameter)
+	w.numbers(sig.borrowResultParameters)
+	for group = [sig.typeParams, sig.typeConstraints, sig.paramNames, sig.resultNames]
+	{
+		w.number(len(group))
+		for entry = group
+		{
+			w.text(entry)
+		}
+	}
+	ret writeParseNodes(w, node.tail, 0)
+}
+
+fn writeSemanticSignature(w:NativeFragmentWriter, sig:check.FnSig, a:check.Analyzer, seen:map[string]bool) bool
+{
+	if sig == nil or len(sig.typeParams) > 0
+	{
+		ret false
+	}
+	w.text(sig.ownership)
+	w.flag(sig.noreturn)
+	w.flag(sig.unsafe)
+	w.number(sig.borrowResultParameter)
+	w.numbers(sig.borrowResultParameters)
+	for group = [sig.params, sig.results]
+	{
+		w.number(len(group))
+		for t = group
+		{
+			if !writeSemanticType(w, t) or t == nil
+			{
+				ret false
+			}
+			if semanticScalar(t)
+			{
+				continue
+			}
+			if t.kind == check.TK.List and !writeSemanticNamedType(w, t.name[5:nil], a, seen)
+			{
+				ret false
+			}
+			if t.kind == check.TK.Struct and !writeSemanticStructInfo(w, t.name, a, seen)
+			{
+				ret false
+			}
+		}
+	}
+	for group = [sig.paramNames, sig.resultNames]
+	{
+		w.number(len(group))
+		for name = group
+		{
+			w.text(name)
+		}
+	}
+	ret true
+}
+
+fn writeSemanticType(w:NativeFragmentWriter, t:check.SType) bool
+{
+	if t == nil
+	{
+		w.number(0)
+		ret true
+	}
+	if semanticScalar(t)
+	{
+		w.number(t.kind)
+		w.number(t.width)
+		ret true
+	}
+	if !semanticManagedType(t)
+	{
+		ret false
+	}
+	w.number(t.kind)
+	w.number(t.width)
+	w.text(t.name)
+	w.text(t.ownership)
+	ret true
+}
+
+fn readSemanticType(r:NativeFragmentReader) check.SType
+{
+	kind = r.number()
+	if kind == 0
+	{
+		ret nil
+	}
+	t = new check.SType(kind, r.number(), "")
+	if !semanticScalar(t)
+	{
+		t.name = r.text()
+		t.ownership = r.text()
+		if !semanticManagedType(t)
+		{
+			r.failed = true
+		}
+	}
+	ret t
+}
+
+fn storeSemanticBody(body:NativeSemanticBody, a:check.Analyzer, warnings:[]syntax.Diagnostic, instantiations:[]check.CheckedInstantiation, base:int64) []byte
+{
+	w = new NativeFragmentWriter
+	w.flag(a.currentReturns)
+	w.flag(a.flowContinues)
+	w.number(a.curLine)
+	w.number(a.nextManualBindingIdentity - base)
+	w.number(len(warnings))
+	for d = warnings
+	{
+		w.text(d.message)
+		w.text(d.file)
+		w.number(d.line)
+		w.number(d.column)
+		w.flag(d.precise)
+	}
+	w.number(len(instantiations))
+	for inst = instantiations
+	{
+		w.text(inst.name)
+		w.number(len(inst.typeArgs))
+		for arg = inst.typeArgs
+		{
+			w.text(arg)
+		}
+	}
+	scope = a.scopes[0]
+	w.number(len(scope))
+	for name, v = scope
+	{
+		w.text(name)
+		w.flag(a.readBindings[v.bindingIdentity])
+		w.flag(v.constant)
+		w.flag(v.owned)
+		w.flag(v.moved)
+		w.flag(v.maybeMoved)
+		w.flag(v.unique)
+		w.text(v.ownership)
+		w.text(v.borrowSource)
+		w.text(v.borrowReturnSource)
+		w.number(len(v.borrowSources))
+		for bs = v.borrowSources
+		{
+			w.text(bs)
+		}
+		w.number(v.bindingIdentity - base)
+		w.number(v.declarationLine)
+		if !writeSemanticType(w, v.typ)
+		{
+			ret nil
+		}
+	}
+	call = 0
+	argIdx = 0
+	for n = body.nodes
+	{
+		if n.kind == syntax.N.VarDecl
+		{
+			w.text(n.text2)
+		}
+		if n.kind == syntax.N.Call
+		{
+			target = a.scalarExpressionTypes.CallTarget(n)
+			isBuiltin = semanticOwnershipBuiltin(body.callNames[call])
+			if semanticCollectionCall(body.callNames[call]) and a.scalarExpressionTypes.CollectionBuiltin(n)
+			{
+				target = body.callNames[call]
+			}
+			if !body.callGeneric[call] and !isBuiltin and target != body.callNames[call]
+			{
+				ret nil
+			}
+			w.text(n.text)
+			w.text(n.text2)
+			w.text(target)
+			w.flag(len(n.extra) == 0)
+			taken, ok = semanticTakenMask(n.parts, body.callOriginalArgs[argIdx])
+			if !ok
+			{
+				ret nil
+			}
+			w.number(len(taken))
+			for flag = taken
+			{
+				w.flag(flag)
+			}
+			call += 1
+			argIdx += 1
+		}
+		if n.kind == syntax.N.MemberCall
+		{
+			w.text(a.scalarExpressionTypes.CallTarget(n))
+			w.flag(a.scalarExpressionTypes.MethodCall(n))
+			taken, ok = semanticTakenMask(n.extra, body.callOriginalArgs[argIdx])
+			if !ok
+			{
+				ret nil
+			}
+			w.number(len(taken))
+			for flag = taken
+			{
+				w.flag(flag)
+			}
+			argIdx += 1
+		}
+		t = a.scalarExpressionTypes.Type(n)
+		if !writeSemanticType(w, t)
+		{
+			ret nil
+		}
+		b = a.scalarExpressionTypes.Binding(n)
+		if b == nil
+		{
+			w.number(0)
+		}
+		else
+		{
+			if !writeSemanticType(w, b.typ)
+			{
+				ret nil
+			}
+			w.number(b.identity - base)
+		}
+	}
+	ret w.finish()
+}
+
+fn restoreSemanticBody(body:NativeSemanticBody, a:check.Analyzer, data:[]byte) bool
+{
+	if data == nil
+	{
+		ret false
+	}
+	r = new NativeFragmentReader(data)
+	returns = r.number() != 0
+	flows = r.number() != 0
+	line = r.number()
+	base = a.nextManualBindingIdentity
+	delta = r.number()
+	warnings = new([]syntax.Diagnostic)
+	count = r.count()
+	for i = 0; i < count and !r.failed; i += 1
+	{
+		message = r.text()
+		path = r.text()
+		dl = r.number()
+		column = r.number()
+		append(warnings, new syntax.Diagnostic("warning", message, path, dl, column, r.number() != 0))
+	}
+	instantiations = new([]check.CheckedInstantiation)
+	count = r.count()
+	for i = 0; i < count and !r.failed; i += 1
+	{
+		inst = new check.CheckedInstantiation
+		inst.name = r.text()
+		inst.typeArgs = new([]string)
+		argCount = r.count()
+		for j = 0; j < argCount and !r.failed; j += 1
+		{
+			append(inst.typeArgs, r.text())
+		}
+		append(instantiations, inst)
+	}
+	scope = new(map[string]check.VarInfo)
+	readNames = new([]string)
+	count = r.count()
+	for i = 0; i < count and !r.failed; i += 1
+	{
+		name = r.text()
+		used = r.number() != 0
+		constant = r.number() != 0
+		owned = r.number() != 0
+		moved = r.number() != 0
+		maybeMoved = r.number() != 0
+		unique = r.number() != 0
+		ownership = r.text()
+		borrowSource = r.text()
+		borrowReturnSource = r.text()
+		bsCount = r.count()
+		borrowSources:[]string = nil
+		if bsCount > 0
+		{
+			borrowSources = new([]string)
+			for j = 0; j < bsCount and !r.failed; j += 1
+			{
+				append(borrowSources, r.text())
+			}
+		}
+		id = r.number()
+		decl = r.number()
+		t = readSemanticType(r)
+		if t == nil or !body.locals[name]
+		{
+			ret false
+		}
+		v = new check.VarInfo(t, constant)
+		v.owned = owned
+		v.moved = moved
+		v.maybeMoved = maybeMoved
+		v.unique = unique
+		v.ownership = ownership
+		v.borrowSource = borrowSource
+		v.borrowReturnSource = borrowReturnSource
+		v.borrowSources = borrowSources
+		v.bindingIdentity = base + id
+		v.declarationSource = a.currentSource
+		v.declarationLine = decl
+		scope[name] = v
+		if used
+		{
+			append(readNames, name)
+		}
+	}
+	// Validate the complete record before attaching anything to the live analyser.
+	facts = r.at
+	for n = body.nodes
+	{
+		if n.kind == syntax.N.VarDecl
+		{
+			_ = r.text()
+		}
+		if n.kind == syntax.N.Call
+		{
+			_ = r.text()
+			_ = r.text()
+			_ = r.text()
+			_ = r.number()
+			takenCount = r.count()
+			if takenCount != len(n.parts)
+			{
+				ret false
+			}
+			for j = 0; j < takenCount and !r.failed; j += 1
+			{
+				_ = r.number()
+			}
+		}
+		if n.kind == syntax.N.MemberCall
+		{
+			_ = r.text()
+			_ = r.number()
+			takenCount = r.count()
+			if takenCount != len(n.extra)
+			{
+				ret false
+			}
+			for j = 0; j < takenCount and !r.failed; j += 1
+			{
+				_ = r.number()
+			}
+		}
+		_ = readSemanticType(r)
+		b = readSemanticType(r)
+		if b != nil
+		{
+			_ = r.number()
+		}
+	}
+	if !r.complete() or delta < 0
+	{
+		ret false
+	}
+	for d = warnings
+	{
+		a.recordDiagnostic(d)
+	}
+	for name, v = scope
+	{
+		existing = a.scopes[0][name]
+		if existing == nil
+		{
+			a.scopes[0][name] = v
+		}
+		else
+		{
+			existing.owned = v.owned
+			existing.moved = v.moved
+			existing.maybeMoved = v.maybeMoved
+			existing.unique = v.unique
+			existing.ownership = v.ownership
+			existing.borrowSource = v.borrowSource
+			existing.borrowReturnSource = v.borrowReturnSource
+			existing.borrowSources = v.borrowSources
+		}
+	}
+	for name = readNames
+	{
+		a.recordBindingRead(a.scopes[0][name])
+	}
+	r.at = facts
+	call = 0
+	takenNodes = new([]syntax.Node)
+	takenSlots = new([]int64)
+	takenIsMember = new([]bool)
+	for n = body.nodes
+	{
+		if n.kind == syntax.N.VarDecl
+		{
+			n.text2 = r.text()
+		}
+		if n.kind == syntax.N.Call
+		{
+			finalText = r.text()
+			finalText2 = r.text()
+			finalTarget = r.text()
+			clearExtra = r.number() != 0
+			takenCount = r.count()
+			for j = 0; j < takenCount; j += 1
+			{
+				if r.number() != 0
+				{
+					append(takenNodes, n)
+					append(takenSlots, j)
+					append(takenIsMember, false)
+				}
+			}
+			isBuiltin = semanticOwnershipBuiltin(body.callNames[call])
+			n.text = finalText
+			n.text2 = finalText2
+			if clearExtra and len(n.extra) > 0
+			{
+				n.extra = new([]syntax.Node)
+			}
+			if semanticCollectionCall(body.callNames[call]) and finalTarget == body.callNames[call]
+			{
+				a.scalarExpressionTypes.recordCollectionBuiltin(n)
+			}
+			else if !isBuiltin and finalTarget != ""
+			{
+				a.usedFunctions[finalTarget] = true
+				a.scalarExpressionTypes.recordCall(n)
+			}
+			call += 1
+		}
+		if n.kind == syntax.N.MemberCall
+		{
+			target = r.text()
+			isMethod = r.number() != 0
+			takenCount = r.count()
+			for j = 0; j < takenCount; j += 1
+			{
+				if r.number() != 0
+				{
+					append(takenNodes, n)
+					append(takenSlots, j)
+					append(takenIsMember, true)
+				}
+			}
+			if target != ""
+			{
+				if isMethod
+				{
+					a.scalarExpressionTypes.recordMethodCall(n, target)
+				}
+				else
+				{
+					a.scalarExpressionTypes.recordModuleCall(n, target)
+				}
+			}
+		}
+		t = readSemanticType(r)
+		if t != nil
+		{
+			a.scalarExpressionTypes.record(n, t)
+		}
+		b = readSemanticType(r)
+		if b != nil
+		{
+			a.scalarExpressionTypes.restoreLocalBinding(n, b, base + r.number())
+		}
+	}
+	// Apply taken-argument AST wrappers after all child expression types are restored
+	// so takenBindingExpression copies the restored argument type onto the wrapper.
+	for i = 0; i < len(takenNodes); i += 1
+	{
+		callNode = takenNodes[i]
+		slot = takenSlots[i]
+		if takenIsMember[i]
+		{
+			callNode.extra[slot] = a.takenBindingExpression(callNode.extra[slot])
+		}
+		else
+		{
+			callNode.parts[slot] = a.takenBindingExpression(callNode.parts[slot])
+		}
+	}
+	a.currentReturns = returns
+	a.flowContinues = flows
+	a.curLine = line
+	a.nextManualBindingIdentity = base + delta
+	for inst = instantiations
+	{
+		a.instantiate(inst.name, inst.typeArgs)
+	}
+	ret true
+}
+
+fn runNativeSemanticAnalysis(a:check.Analyzer, items:[]syntax.Node, o:BuildOptions) bool
+{
+	table = a.scalarExpressionTypes
+	if table == nil or a.profileFunctions or a.collectCoverage or a.assignmentTypes != nil or a.nilCheck or !a.sourceInputs.captured()
+	{
+		ret a.run(items)
+	}
+	config = cacheField(table.compact.str()) + cacheField(table.unrollBindings.str()) + cacheField(a.runtimeBasic.str()) + cacheField(a.freestanding.str()) + cacheField(a.testMode.str())
+	files = new NativeSourceObjects(a.sourceInputs, o, "checked-body-v5/" + a.primaryPath, config)
+	a.checkedBody = fn (analyser:check.Analyzer, n:syntax.Node, sig:check.FnSig) bool
+	{
+		if (n.kind != syntax.N.Function and n.kind != syntax.N.Method) or sig.compilerPrivate or sig.naked or sig.unsafe or len(sig.typeParams) > 0 or len(analyser.errors) > 0 or len(n.tail) == 0 or len(analyser.scopes) != 1 or analyser.expectedType == nil or analyser.expectedType.kind != check.TK.Invalid
+		{
+			ret false
+		}
+		body = new NativeSemanticBody
+		key = body.key(n, sig, analyser)
+		if key == ""
+		{
+			ret false
+		}
+		source = analyser.currentSource
+		if source == ""
+		{
+			source = n.source
+		}
+		file = files.file(source)
+		if file == nil
+		{
+			ret false
+		}
+		if restoreSemanticBody(body, analyser, file.read(key))
+		{
+			check.RecordDecision("reuse-checked-body", source, n.text, "")
+			ret true
+		}
+		base = analyser.nextManualBindingIdentity
+		prevWarnings = analyser.checkedWarnings
+		prevInstantiations = analyser.checkedInstantiations
+		analyser.checkedWarnings = new([]syntax.Diagnostic)
+		analyser.checkedInstantiations = new([]check.CheckedInstantiation)
+		analyser.analyseStatements(n.tail)
+		warnings = analyser.checkedWarnings
+		instantiations = analyser.checkedInstantiations
+		analyser.checkedWarnings = prevWarnings
+		analyser.checkedInstantiations = prevInstantiations
+		if len(analyser.errors) == 0
+		{
+			file.store(key, storeSemanticBody(body, analyser, warnings, instantiations, base))
+		}
+		ret true
+	}
+	ok = a.run(items)
+	a.checkedBody = nil
+	if ok
+	{
+		files.publish()
+	}
+	ret ok
+}

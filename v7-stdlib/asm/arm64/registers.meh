@@ -1,0 +1,242 @@
+@mod arm64
+
+const RegisterGPR:int64 = 1
+const RegisterZero:int64 = 2
+const RegisterSP:int64 = 3
+const RegisterSIMD:int64 = 4
+
+// Register preserves the architectural role of encoded register number 31.
+// GPR numbers are 0..30; Zero and SP require number 31. SIMD numbers are 0..31.
+// Width is in bits and selects B/H/S/D/Q for memory. Vector computation uses
+// total widths 64/128 and an explicit elementWidth on its Instruction.
+// Constructors retain invalid input so Encode can diagnose it consistently.
+class Register
+{
+	number:int64
+	width:int64
+	kind:int64
+}
+
+fn makeRegister(number:int64, width:int64, kind:int64) Register
+{
+	r = new Register
+	r.number = number
+	r.width = width
+	r.kind = kind
+	ret r
+}
+
+fn buildRegisterTable(kind:int64, width:int64, count:int64) []Register
+{
+	table = new([]Register)
+	for i = 0; i < count; i += 1
+	{
+		append(table, makeRegister(i, width, kind))
+	}
+	ret table
+}
+
+mut registerCacheReady:bool = false
+mut gpr32Registers:[]Register = nil
+mut gpr64Registers:[]Register = nil
+mut zr32Register:Register = nil
+mut zr64Register:Register = nil
+mut sp32Register:Register = nil
+mut sp64Register:Register = nil
+mut simd8Registers:[]Register = nil
+mut simd16Registers:[]Register = nil
+mut simd32Registers:[]Register = nil
+mut simd64Registers:[]Register = nil
+mut simd128Registers:[]Register = nil
+
+fn initRegisterCache()
+{
+	if registerCacheReady
+	{
+		ret
+	}
+	gpr32Registers = buildRegisterTable(RegisterGPR, 32, 31)
+	gpr64Registers = buildRegisterTable(RegisterGPR, 64, 31)
+	zr32Register = makeRegister(31, 32, RegisterZero)
+	zr64Register = makeRegister(31, 64, RegisterZero)
+	sp32Register = makeRegister(31, 32, RegisterSP)
+	sp64Register = makeRegister(31, 64, RegisterSP)
+	simd8Registers = buildRegisterTable(RegisterSIMD, 8, 32)
+	simd16Registers = buildRegisterTable(RegisterSIMD, 16, 32)
+	simd32Registers = buildRegisterTable(RegisterSIMD, 32, 32)
+	simd64Registers = buildRegisterTable(RegisterSIMD, 64, 32)
+	simd128Registers = buildRegisterTable(RegisterSIMD, 128, 32)
+	registerCacheReady = true
+}
+
+// GPR constructs a general-purpose register, excluding SP and ZR.
+fn GPR(number:int64, width:int64) Register
+{
+	if number >= 0 and number < 31
+	{
+		if !registerCacheReady
+		{
+			initRegisterCache()
+		}
+		if width == 64
+		{
+			ret gpr64Registers[number]
+		}
+		if width == 32
+		{
+			ret gpr32Registers[number]
+		}
+	}
+	ret makeRegister(number, width, RegisterGPR)
+}
+
+// ZR constructs the zero register of the requested width.
+fn ZR(width:int64) Register
+{
+	if width == 64 or width == 32
+	{
+		if !registerCacheReady
+		{
+			initRegisterCache()
+		}
+		if width == 64
+		{
+			ret zr64Register
+		}
+		ret zr32Register
+	}
+	ret makeRegister(31, width, RegisterZero)
+}
+
+// SP constructs the stack pointer of the requested width.
+fn SP(width:int64) Register
+{
+	if width == 64 or width == 32
+	{
+		if !registerCacheReady
+		{
+			initRegisterCache()
+		}
+		if width == 64
+		{
+			ret sp64Register
+		}
+		ret sp32Register
+	}
+	ret makeRegister(31, width, RegisterSP)
+}
+
+// SIMD constructs a B/H/S/D/Q view of an SIMD/FP register, including register 31.
+fn SIMD(number:int64, width:int64) Register
+{
+	if number >= 0 and number < 32
+	{
+		if !registerCacheReady
+		{
+			initRegisterCache()
+		}
+		if width == 64
+		{
+			ret simd64Registers[number]
+		}
+		if width == 128
+		{
+			ret simd128Registers[number]
+		}
+		if width == 32
+		{
+			ret simd32Registers[number]
+		}
+		if width == 16
+		{
+			ret simd16Registers[number]
+		}
+		if width == 8
+		{
+			ret simd8Registers[number]
+		}
+	}
+	ret makeRegister(number, width, RegisterSIMD)
+}
+
+fn validSIMD(r:Register) bool
+{
+	if r == nil or r.kind != RegisterSIMD or r.number < 0 or r.number > 31
+	{
+		ret false
+	}
+	ret r.width == 8 or r.width == 16 or r.width == 32 or r.width == 64 or r.width == 128
+}
+
+fn validGPR(r:Register, width:int64, stack:bool, zero:bool) bool
+{
+	if r == nil or r.width != width or (width != 32 and width != 64)
+	{
+		ret false
+	}
+	if r.kind == RegisterGPR
+	{
+		ret r.number >= 0 and r.number < 31
+	}
+	if r.number != 31
+	{
+		ret false
+	}
+	ret (stack and r.kind == RegisterSP) or (zero and r.kind == RegisterZero)
+}
+
+fn decodedGPR(number:int64, width:int64, stack:bool) Register
+{
+	if number != 31
+	{
+		ret GPR(number, width)
+	}
+	if stack
+	{
+		ret SP(width)
+	}
+	ret ZR(width)
+}
+
+fn registerName(r:Register) string
+{
+	if r.kind == RegisterSIMD
+	{
+		prefix = "q"
+		if r.width == 8
+		{
+			prefix = "b"
+		}
+		if r.width == 16
+		{
+			prefix = "h"
+		}
+		if r.width == 32
+		{
+			prefix = "s"
+		}
+		if r.width == 64
+		{
+			prefix = "d"
+		}
+		ret prefix + r.number.str()
+	}
+	prefix = "x"
+	if r.width == 32
+	{
+		prefix = "w"
+	}
+	if r.kind == RegisterZero
+	{
+		ret prefix + "zr"
+	}
+	if r.kind == RegisterSP
+	{
+		if r.width == 32
+		{
+			ret "wsp"
+		}
+		ret "sp"
+	}
+	ret prefix + r.number.str()
+}

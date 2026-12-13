@@ -1,0 +1,1058 @@
+@inc os
+@mod mehc
+@inc args
+@inc check
+@inc args/completion
+@inc shape
+
+// cli: the mehc command tree. Each command declares only its own flags and
+// positionals, so `-h`/`--help` at any level prints that command's subset of
+// options instead of the whole program's. Handlers fill a BuildOptions from
+// the parsed flags, call the existing cmd* functions and exit with their
+// return code, so per-command exit codes survive RunApp.
+fn buildCli(boundary:[]int64) args.Command
+{
+	root = new args.Command("mehc", "The Meh compiler")
+
+	checkCmd = new args.Command("check", "Type-check files or a directory, reporting unused declarations")
+	checkCmd.addStr("", "stdlib", "Use <path> as the standard library root", "")
+	checkCmd.addTargetChoice("T", "target", "Select sources for one target (default: host)", "", targetChoices())
+	checkCmd.addFlag("", "nil", "Reject possibly-nil dereferences")
+	checkCmd.addPosList("file", "Source files or project directory")
+	checkCmd.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		options = new CheckOptions
+		options.stdlib = opt.getStr("stdlib")
+		options.target = hostTriple()
+		if opt.wasSet("T")
+		{
+			target, failure = canonicalTriple(opt.getStr("T"))
+			if failure != ""
+			{
+				ret error(failure)
+			}
+			options.target = target
+		}
+		options.nilCheck = opt.getBool("nil")
+		rc = cmdCheckFiles(opt.getPosStrList("file"), options)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(checkCmd)
+
+	formatter = new args.Command("shape", "Format Meh source (default: rewrite in place)")
+	shape.AddFormatFlags(formatter)
+	formatter.addFlag("", "lint", "Analyse sources and report semantic findings without writing files")
+	formatter.addFlag("", "check", "Fail if lint reports warnings")
+	formatter.addStr("T", "target", "Select the lint target (default: host)", "")
+	formatter.addStr("", "stdlib", "Select the standard library for lint", "")
+	formatter.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		if opt.getBool("lint")
+		{
+			diagnosticExit(cmdShapeLint(opt))
+			ret nil
+		}
+		if opt.wasSet("check") or opt.wasSet("T") or opt.wasSet("stdlib")
+		{
+			ret error("--check, --target and --stdlib require --lint")
+		}
+		if opt.getBool("V")
+		{
+			println(versionString())
+			ret nil
+		}
+		diagnosticExit(shape.Format(opt))
+		ret nil
+	})
+	root.addCommand(formatter)
+
+	modules = new args.Command("modules", "List the resolved Meh modules and source files required by a source tree")
+	modules.addStr("", "stdlib", "Use <path> as the standard library root", "")
+	modules.addStr("", "target", "Select source files for <target> (default: host)", "")
+	modules.addFlag("", "freestanding", "Resolve without the hosted runtime prelude")
+	modules.addFlag("", "json", "Print the stable mehc-modules/v1 JSON representation")
+	modules.addFlag("", "packages", "Inspect locked releases, root aliases, supported targets and documentation")
+	modules.addPos("path", "Source file or directory (default: .)", false)
+	modules.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		if opt.getBool("packages")
+		{
+			diagnosticExit(cmdPackageInventory(opt.getPosStr("path"), opt.getStr("target"), opt.getBool("json")))
+			ret nil
+		}
+		rc = cmdModules(opt.getPosStr("path"), opt.getStr("stdlib"), opt.getStr("target"), opt.getBool("freestanding"), opt.getBool("json"))
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(modules)
+
+	dump = new args.Command("dump-ast", "Print a canonical tree dump of a single file")
+	dump.addAlias("dump")
+	dump.addPos("file", "Source file", true)
+	dump.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		rc = cmdDump(opt.getPosStr("file"))
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(dump)
+
+	testify = new args.Command("testify", "List functions that look unit-testable")
+	testify.addPos("file", "Source file", true)
+	testify.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		rc = cmdTestify(opt.getPosStr("file"))
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(testify)
+
+	docs = new args.Command("docs", "Render API documentation or list legacy exports")
+	docs.addStr("", "format", "Render semantic documentation as json, markdown or html", "")
+	docs.addStr("", "stdlib", "Use <path> as the standard library root", "")
+	docs.addStr("T", "target", "Select source files for <target>", "")
+	docs.addPos("file", "Source file or project directory", true)
+	exports = new args.Command("exports", "Print the legacy JSON export inventory")
+	exports.addPos("file", "Source file or project directory", true)
+	exports.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		diagnosticExit(cmdDocs(opt.getPosStr("file")))
+		ret nil
+	})
+	docs.addCommand(exports)
+	docs.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		rc = 0
+		if opt.wasSet("format")
+		{
+			rc = cmdSemanticDocs(opt.getPosStr("file"), opt.getStr("format"), opt.getStr("stdlib"), opt.getStr("T"))
+		}
+		else
+		{
+			if opt.wasSet("T") or opt.wasSet("stdlib")
+			{
+				ret error("--target and --stdlib require semantic documentation: use --format json, markdown or html")
+			}
+			rc = cmdDocs(opt.getPosStr("file"))
+		}
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(docs)
+
+	lib = new args.Command("lib", "Inspect Meh shared-library interfaces")
+	libAbi = new args.Command("abi", "Print the embedded Meh ABI contract of a shared library")
+	libAbi.addPos("path", "Shared library path", true)
+	libAbi.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		rc = cmdLibAbi(opt.getPosStr("path"))
+		diagnosticExit(rc)
+		ret nil
+	})
+	lib.addCommand(libAbi)
+	root.addCommand(lib)
+
+	scriptCmd = new args.Command("script", "Run a trusted Meh script through the host interpreter")
+	scriptCmd.addStr("", "stdlib", "Use <dir> as the standard library for 'script'", "")
+	scriptCmd.addPos("file", "Script source file", true)
+	scriptCmd.addPosList("args", "Arguments passed to the script")
+	scriptCmd.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		rc = cmdScript(opt.getPosStr("file"), opt.getStr("stdlib"), opt.getPosStrList("args"))
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(scriptCmd)
+
+	scriptLibrary = new args.Command("script-lib", "Build the static mehscript interpreter archive from this source checkout")
+	addBuildFlags(scriptLibrary)
+	scriptLibrary.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		o = new BuildOptions
+		fillBuild(o, opt)
+		rc = cmdScriptLibrary(o)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(scriptLibrary)
+
+	ir = new args.Command("emit-ir", "Emit WASI LLVM IR to <name>.ll")
+	ir.addAlias("ir")
+	addBuildFlags(ir)
+	ir.addPos("file", "Source file or project directory", true)
+	ir.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		o = new BuildOptions
+		fillBuild(o, opt)
+		rc = cmdEmitIr(opt.getPosStr("file"), o)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(ir)
+
+	build = new args.Command("build", "Compile and link a native executable")
+	addBuildFlags(build)
+	build.addFlag("", "locked", "Require the locked release graph and preserve module metadata")
+	build.addFlag("", "offline", "Use only verified cached modules and root-local aliases")
+	build.addStr("", "record", "Write compiler decisions to a new JSON file", "")
+	build.addChoice("", "format", "Freestanding output format", "elf", ["elf", "raw", "elf,raw", "gzip", "encl", "encl3", "pooka"])
+	addImageFormatFlag(build)
+	build.addPosList("file", "Source file or project directory")
+	build.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		o = new BuildOptions
+		fillBuild(o, opt)
+		o.offlineModules = opt.getBool("offline")
+		o.lockedModules = o.offlineModules or opt.getBool("locked")
+		paths = opt.getPosStrList("file")
+		path = "."
+		if len(paths) > 0
+		{
+			path = paths[0]
+		}
+		record = opt.getStr("record")
+		stage = ""
+		if opt.wasSet("record")
+		{
+			e:error
+			stage, e = stageCommandReport(record)
+			if e != nil
+			{
+				ret e
+			}
+			o.recordPath = record
+			check.StartBuildRecord()
+		}
+		reportCommandStart("build", path, o)
+		rc = cmdBuildTargets(paths, o)
+		if stage != ""
+		{
+			rc = finishDecisionRecord(stage, record, rc)
+			_ = os.Remove(stage)
+		}
+		reportCommandResult("build", path, rc, o)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(build)
+
+	plan = new args.Command("plan", "Print the resolved, read-only declarative build plan")
+	addResolutionFlags(plan, false)
+	addImageFormatFlag(plan)
+	plan.addFlag("", "json", "Print the stable mehc-plan/v1 JSON representation")
+	plan.addPos("dir", "Project directory (default: .)", false)
+	plan.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		o = new BuildOptions
+		fillResolutionOptions(o, opt)
+		if o.toolchainError != ""
+		{
+			ret error(o.toolchainError)
+		}
+		dir = opt.getPosStr("dir")
+		if len(dir) == 0
+		{
+			dir = "."
+		}
+		rc = cmdPlan(dir, o, opt.getBool("json"))
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(plan)
+
+	install = new args.Command("install", "Build and install under a prefix")
+	addBuildFlags(install)
+	install.addStr("", "prefix", "Install under <path> instead of the default prefix", "")
+	install.addStr("", "from-artifact", "Install the named prebuilt artifact", "")
+	install.addPos("file", "Source file or project directory", false)
+	install.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		o = new BuildOptions
+		fillBuild(o, opt)
+		o.prefix = opt.getStr("prefix")
+		if opt.wasSet("from-artifact")
+		{
+			if opt.wasSet("o")
+			{
+				ret error("choose either --from-artifact or --output")
+			}
+			o.output = opt.getStr("from-artifact")
+			info, e = os.Lstat(o.output)
+			if e != nil or !info.IsRegular()
+			{
+				ret error("--from-artifact requires an existing regular file")
+			}
+		}
+		path = opt.getPosStr("file")
+		reportCommandStart("install", path, o)
+		rc = cmdInstall(path, o)
+		reportCommandResult("install", path, rc, o)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(install)
+
+	package = new args.Command("package", "Build and package a project")
+	addBuildFlags(package)
+	package.addStr("", "prefix", "Stage under <path> before packaging", "")
+	package.addChoice("", "format", "Package format", "tgz", ["tgz", "tar.gz", "zip", "pkg", "pkg-signed"])
+	package.addChoice("", "archive-format", "Archive format", "tgz", ["tgz", "tar.gz", "zip", "pkg", "pkg-signed"])
+	package.addPos("file", "Source file or project directory", false)
+	package.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		o = new BuildOptions
+		imageFormat = o.outputFormat
+		fillBuild(o, opt)
+		o.prefix = opt.getStr("prefix")
+		o.packageFormat = opt.getStr("format")
+		o.packageFormatExplicit = opt.wasSet("format")
+		if opt.wasSet("archive-format")
+		{
+			if o.packageFormatExplicit and canonicalPackageFormat(o.packageFormat) != canonicalPackageFormat(opt.getStr("archive-format"))
+			{
+				ret error("--format and --archive-format disagree")
+			}
+			o.packageFormat = opt.getStr("archive-format")
+			o.packageFormatExplicit = true
+		}
+		// This command's format selects the archive, not the target image.
+		o.outputFormat = imageFormat
+		o.formatExplicit = false
+		o.output = opt.getStr("o")
+		path = opt.getPosStr("file")
+		rc = cmdPackage(path, o)
+		reportCommandResult("package", path, rc, o)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(package)
+
+	dist = new args.Command("dist", "Package a module release or build a compiler distribution")
+	dist.addChoice("", "format", "Distribution format", "tar.gz", ["tar.gz", "pkg", "signed-darwin"])
+	dist.addStr("", "output", "Write the distribution to <path>", "")
+	dist.addStr("", "prefix", "Stage the distribution under <path>", "")
+	dist.addStr("", "tag", "Upload signed artifacts to this GitHub release tag", "")
+	dist.addFlag("l", "list", "List module release tags")
+	dist.addStr("r", "release", "Package the named module release", "")
+	dist.addFlag("", "all", "Package every module release")
+	dist.addPos("directory", "Module directory (default: .)", false)
+	dist.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		dir = opt.getPosStr("directory")
+		if len(dir) == 0
+		{
+			dir = "."
+		}
+		rc = 0
+		if os.Exists(dir + "/meh.mod")
+		{
+			choices = 0
+			if opt.getBool("l")
+			{
+				choices += 1
+			}
+			if opt.wasSet("r")
+			{
+				choices += 1
+			}
+			if opt.getBool("all")
+			{
+				choices += 1
+			}
+			if choices > 1 or opt.wasSet("format") or opt.wasSet("output") or opt.wasSet("prefix") or opt.wasSet("tag")
+			{
+				diagnosticMessage("error: module dist options cannot be combined with compiler distribution options or each other")
+				rc = 1
+			}
+			else
+			{
+				rc = cmdModuleDist(dir, opt.getBool("l"), opt.getStr("r"), opt.getBool("all"))
+			}
+		}
+		else if opt.getBool("l") or opt.wasSet("r") or opt.getBool("all") or len(opt.getPosStr("directory")) > 0
+		{
+			diagnosticMessage("error: module distribution requires meh.mod")
+			rc = 1
+		}
+		else
+		{
+			rc = cmdDist(opt.getStr("format"), opt.getStr("output"), opt.getStr("prefix"), opt.getStr("tag"))
+		}
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(dist)
+
+	update = new args.Command("update", "Update module releases")
+	update.addPos("module", "Module path (default: all compatible modules)", false)
+	update.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		rc = cmdModuleMaintenance(".", opt.getPosStr("module"), false)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(update)
+
+	tidy = new args.Command("tidy", "Reconcile imports and module requirements")
+	tidy.setHandler(fn (_:args.ArgParser, _:[]string) error
+	{
+		rc = cmdModuleMaintenance(".", "", true)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(tidy)
+	root.addCommand(buildModuleCli())
+
+	run = new args.Command("run", "Build and run a program")
+	addBuildFlags(run)
+	run.addFlag("", "leakcheck", "Build then run the program with reference-counting leak reporting forced on")
+	run.addStr("", "binary", "Select a named project binary", "")
+	run.addPos("file", "Source file or project directory", true)
+	run.addPosList("args", "Arguments passed to the program")
+	run.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		o = new BuildOptions
+		fillBuild(o, opt)
+		o.leakcheck = opt.getBool("leakcheck")
+		o.runBinary = opt.getStr("binary")
+		separator = boundary[0]
+		o.runLegacyTarget = !opt.wasSet("binary") and (separator < 0 or separator > 1)
+		if opt.wasSet("binary") and o.runBinary == ""
+		{
+			ret error("--binary requires a target name")
+		}
+		if o.target != ""
+		{
+			target, failure = canonicalTriple(o.target)
+			if failure != ""
+			{
+				ret error(failure)
+			}
+			if !hostCanRunMehTarget(target)
+			{
+				ret error("run cannot execute target '" + o.target + "' on this host")
+			}
+		}
+		o.positional = new([]string)
+		append(o.positional, opt.getPosStr("file"))
+		extra = opt.getPosStrList("args")
+		for i = 0; i < len(extra); i += 1
+		{
+			append(o.positional, extra[i])
+		}
+		rc = cmdRun(o.positional[0], o)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(run)
+
+	test = new args.Command("test", "Discover and run testXxx functions")
+	addBuildFlags(test)
+	addHarnessFlags(test)
+	test.addFlag("", "allocations", "Measure scoped allocation counts and byte budgets")
+	test.addInt("", "seed", "Set the property-test seed", 1)
+	test.addInt("", "replay", "Replay one property or fuzz case seed", 0)
+	test.addStr("", "coverage", "Write function coverage to a new JSON file (Darwin ARM64)", "")
+	test.addPos("file", "Source file or project directory", true)
+	test.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		o = new BuildOptions
+		fillBuild(o, opt)
+		fillHarness(o, opt)
+		if opt.getBool("allocations")
+		{
+			o.runtimeMode = "full"
+			o.runtimeExplicit = true
+		}
+		if opt.wasSet("seed") and opt.wasSet("replay")
+		{
+			ret error("select either --seed or --replay")
+		}
+		o.caseReplay = opt.wasSet("replay")
+		o.caseSeed = harnessInt(opt, "seed")
+		if o.caseReplay
+		{
+			o.caseSeed = harnessInt(opt, "replay")
+		}
+		if o.caseSeed < 1 or o.caseSeed >= 2147483647
+		{
+			ret error("seed must be in 1..2147483646")
+		}
+		stage = ""
+		if opt.wasSet("coverage")
+		{
+			o.coverage = new HarnessCoverage(opt.getStr("coverage"))
+			e:error
+			stage, e = stageCommandReport(o.coverage.path)
+			if e != nil
+			{
+				ret e
+			}
+			o.profileFunctions = true
+		}
+		rc = cmdTest(opt.getPosStr("file"), o)
+		if stage != ""
+		{
+			rc = finishHarnessCoverage(o.coverage, stage, rc)
+			_ = os.Remove(stage)
+		}
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(test)
+
+	bench = new args.Command("bench", "Discover and run benchXxx functions")
+	addBuildFlags(bench)
+	addHarnessFlags(bench)
+	bench.addStr("", "observations", "Write repeated nanosecond observations to a new JSON-lines file", "")
+	compare = new args.Command("compare", "Compare repeated benchmark observations")
+	compare.addPos("before", "Baseline observations", true)
+	compare.addPos("after", "Candidate observations", true)
+	compare.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		ret compareBenchmarks(opt.getPosStr("before"), opt.getPosStr("after"))
+	})
+	bench.addCommand(compare)
+	bench.addPos("file", "Source file or project directory", true)
+	bench.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		o = new BuildOptions
+		fillBuild(o, opt)
+		fillHarness(o, opt)
+		report = ""
+		if opt.wasSet("observations")
+		{
+			report = opt.getStr("observations")
+			stage, e = stageCommandReport(report)
+			if e != nil
+			{
+				ret e
+			}
+			o.benchSamples = stage
+			if !opt.wasSet("count")
+			{
+				o.count = 15
+			}
+		}
+		rc = cmdBench(opt.getPosStr("file"), o)
+		if report != ""
+		{
+			if rc == 0
+			{
+				e = os.Link(o.benchSamples, report)
+				if e != nil
+				{
+					diagnosticMessage("error: benchmarks completed but could not publish observations: " + e.str())
+					rc = 1
+				}
+			}
+			_ = os.Remove(o.benchSamples)
+		}
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(bench)
+
+	clean = new args.Command("clean", "Remove owned build outputs")
+	clean.addStr("", "stdlib", "Use <path> as the standard library root", "")
+	clean.addStr("", "runtime-dir", "Use <path> as the runtime root or interface", "")
+	clean.addFlag("", "dry-run", "List outputs eligible for removal")
+	clean.addFlag("F", "force", "Also remove untracked regular files at expected output paths")
+	clean.addPos("dir", "Project directory (default: .)", false)
+	clean.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		dir = opt.getPosStr("dir")
+		if len(dir) == 0
+		{
+			dir = "."
+		}
+		o = new BuildOptions
+		o.stdlib = opt.getStr("stdlib")
+		o.runtimeDir = opt.getStr("runtime-dir")
+		o.force = opt.getBool("F")
+		o.cleanPreview = opt.getBool("dry-run")
+		rc = cmdClean(dir, o)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(clean)
+
+	newProject = new args.Command("new", "Create a new Meh project and initialise Git")
+	newProject.addChoice("t", "template", "Project template (default: plain)", "plain", ["plain", "args", "library", "lib", "shared", "web"])
+	newProject.addFlag("L", "list-templates", "List available project templates")
+	newProject.addPos("directory", "New project directory (required unless listing templates)", false)
+	newProject.addPos("module", "Module path (default: local/<directory>)", false)
+	newProject.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		if opt.getBool("L")
+		{
+			if opt.wasSet("t") or len(opt.getPosStr("directory")) > 0 or len(opt.getPosStr("module")) > 0
+			{
+				diagnosticMessage("error: --list-templates cannot be combined with a template or project arguments")
+				diagnosticExit(1)
+			}
+			scaffoldPrintTemplates()
+			ret nil
+		}
+		if len(opt.getPosStr("directory")) == 0
+		{
+			diagnosticMessage("error: project directory is required unless --list-templates is used")
+			diagnosticExit(1)
+		}
+		rc = cmdNew(opt.getPosStr("directory"), opt.getPosStr("module"), opt.getStr("t"))
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(newProject)
+
+	initProject = new args.Command("init", "Scaffold a Meh project in an existing directory")
+	initProject.addChoice("t", "template", "Project template (default: plain)", "plain", ["plain", "args", "library", "lib", "shared", "web"])
+	initProject.addFlag("L", "list-templates", "List available project templates")
+	initProject.addPos("directory", "Project directory (default: .)", false)
+	initProject.addPos("module", "Module path (default: local/<directory>)", false)
+	initProject.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		if opt.getBool("L")
+		{
+			if opt.wasSet("t") or len(opt.getPosStr("directory")) > 0 or len(opt.getPosStr("module")) > 0
+			{
+				diagnosticMessage("error: --list-templates cannot be combined with a template or project arguments")
+				diagnosticExit(1)
+			}
+			scaffoldPrintTemplates()
+			ret nil
+		}
+		dir = opt.getPosStr("directory")
+		module = opt.getPosStr("module")
+		if opt.wasSet("t") and module == "" and validModulePath(dir)
+		{
+			ret error("--template applies to projects; use mehc module init to create only meh.mod")
+		}
+		rc = cmdInit(dir, module, opt.getStr("t"))
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(initProject)
+
+	doctor = new args.Command("doctor", "Check the toolchain")
+	doctor.addStr("T", "target", "Build for an OS/arch target", "")
+	doctor.addStr("", "stdlib", "Use <path> as the standard library root", "")
+	doctor.addStr("", "runtime-dir", "Use <path> as the runtime root or interface", "")
+	doctor.addStr("", "sysroot", "Use <path> as the target system root", "")
+	doctor.addStr("", "linker", "Use <name or path>; mld is built in and the default for supported pure builds", "")
+	doctor.addStr("", "cc", "Select the C and Objective-C compiler", "")
+	doctor.addStr("", "cxx", "Select the C++ and Objective-C++ compiler", "")
+	doctor.addFlag("", "static", "Link a static executable")
+	doctor.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		o = new BuildOptions
+		o.target = opt.getStr("T")
+		o.stdlib = opt.getStr("stdlib")
+		o.runtimeDir = opt.getStr("runtime-dir")
+		o.sysroot = opt.getStr("sysroot")
+		o.linker = opt.getStr("linker")
+		o.cc = opt.getStr("cc")
+		o.cxx = opt.getStr("cxx")
+		o.staticLink = opt.getBool("static")
+		rc = cmdDoctor(o)
+		diagnosticExit(rc)
+		ret nil
+	})
+	root.addCommand(doctor)
+
+	ver = new args.Command("version", "Print the version and exit")
+	ver.addAlias("ver")
+	ver.addAlias("-v")
+	ver.addAlias("--version")
+	ver.setHandler(fn (_:args.ArgParser, _:[]string) error
+	{
+		println(versionString())
+		ret nil
+	})
+	root.addCommand(ver)
+	completion.Install("mehc", root)
+
+	cache = buildCacheCli()
+	root.addCommand(cache)
+
+	tool = buildToolCli()
+	root.addCommand(tool)
+
+	groupTitles:[]string = ["Project setup", "Inspect and validate", "Build and exercise", "Module management", "Publish", "Maintain environment", "Advanced scripting", "Help and information"]
+	groupCommands = new([][]string)
+	projectSetup:[]string = ["new", "init"]
+	inspect:[]string = ["check", "shape", "modules", "plan", "dump-ast", "emit-ir", "docs", "lib"]
+	buildAndExercise:[]string = ["build", "run", "testify", "test", "bench"]
+	publish:[]string = ["install", "package", "dist"]
+	maintain:[]string = ["clean", "cache", "doctor", "tool"]
+	scripting:[]string = ["script", "script-lib"]
+	information:[]string = ["help", "version", "completion"]
+	append(groupCommands, projectSetup)
+	append(groupCommands, inspect)
+	append(groupCommands, buildAndExercise)
+	moduleCommands:[]string = ["module", "update", "tidy"]
+	append(groupCommands, moduleCommands)
+	append(groupCommands, publish)
+	append(groupCommands, maintain)
+	append(groupCommands, scripting)
+	append(groupCommands, information)
+	root.setCommandGroups(groupTitles, groupCommands)
+
+	ret root
+}
+
+// addBuildFlags declares the flag subset shared by the build-family commands:
+// output, force, sanitizers, optimisation level, debug, target and link
+// options. Optimisation, debug information, sanitizers and stripping are
+// independent build policies.
+fn addBuildFlags(c:args.Command)
+{
+	addResolutionFlags(c, c.name == "build")
+	c.addInt("", "workers", "Fix the scheduler worker count (1-256; omit for dynamic)", 0)
+	c.addInt("", "cache-record-limit", "Limit each complete cache record in MiB (1-" + buildCacheRecordMaxMiB.str() + ")", buildCacheRecordDefaultLimit / buildCacheMiB)
+	c.addStr("", "cache-compiler-epoch", "Reuse cached compilation across compatible compiler builds with this value", "")
+	c.addStr("o", "output", "Write the output to <path> instead of the default", "")
+	c.addFlag("F", "force", "Overwrite an existing output file")
+	c.addStrList("D", "define", "Define an assembly preprocessor macro (NAME or NAME=VALUE)")
+	c.addFlag("", "emit-asm", "Write generated assembly to <output>.s for supported native backends (Darwin ARM64/AMD64 and hosted Linux ARM64/AMD64)")
+	c.addFlag("", "pack-relative-relocs", "Pack hosted Linux relocations with mld (requires musl 1.2.4 or later)")
+	c.addFlag("v", "verbose", "Show the compiler and linker commands")
+	c.addFlag("q", "quiet", "Suppress non-essential progress output")
+}
+
+fn addImageFormatFlag(c:args.Command)
+{
+	c.addChoice("", "image-format", "Select the freestanding output image format", "elf", ["elf", "raw", "elf,raw", "gzip", "encl", "encl3", "pooka"])
+}
+
+// Build and plan use the same resolution options and defaults.
+fn addResolutionFlags(c:args.Command, multipleTargets:bool)
+{
+	c.addFlag("", "override", "Let explicit command-line settings override mehkfile declarations")
+	c.addStrList("", "sanitize", "Enable a sanitizer: address, undefined or thread (repeatable)")
+	c.addChoice("O", "opt", "Select Meh optimisation mode", "balanced", ["none", "debug", "balanced", "speed", "size", "aggressive"])
+	c.addFlag("", "debug-info", "Emit DWARF debug information")
+	c.addChoice("", "strip", "Select symbol stripping behaviour", "auto", ["auto", "always", "never"])
+	c.addFlag("", "profile-functions", "Instrument application calls on Darwin ARM64")
+	c.addFlag("", "profile-symbols", "Emit symbols with normal optimisation for profiling")
+	targetHelp = "Select an OS/arch target (default: host)"
+	if multipleTargets
+	{
+		targetHelp = "Select one or comma-separated OS/arch targets (default: host)"
+	}
+	c.addTargetChoice("T", "target", targetHelp, "", targetChoices())
+	c.addChoice("", "cpu", "Select CPU instruction policy (Cortex-A76 requires ARM64)", "generic", ["generic", "cortex-a76"])
+	c.addStr("", "macos-version", "Set the macOS deployment target (minimum 15.0)", "")
+	c.addStr("", "sysroot", "Use <path> as the target system root", "")
+	c.addStr("", "linker", "Use <name or path>; mld is built in and the default for supported pure builds", "")
+	c.addStr("", "cc", "Select the C and Objective-C compiler (overrides CC)", "")
+	c.addStr("", "cxx", "Select the C++ and Objective-C++ compiler (overrides CXX)", "")
+	c.addStr("", "stdlib", "Use <path> as the standard library root", "")
+	c.addStr("", "runtime-dir", "Use <path> as the runtime root or interface", "")
+	c.addStr("", "module-path", "Set the project module path for shared-library identities", "")
+	c.addFlag("", "freestanding", "Build without a hosted operating-system runtime")
+	c.addFlag("", "kernel", "Alias for --freestanding")
+	c.addStr("", "entry", "Set the freestanding linker entry symbol", "_start")
+	c.addStr("", "linker-script", "Use <path> as the freestanding linker script", "")
+	c.addFlag("", "static", "Embed both Meh libraries and request static system linking")
+	c.addFlag("", "dynamic", "Link against external Meh libraries and dynamic system libraries")
+	c.addFlag("", "static-native", "Link native system libraries statically (musl targets)")
+	c.addFlag("", "static-runtime", "Embed the Meh runtime")
+	c.addFlag("", "static-stdlib", "Embed the Meh standard library")
+	c.addStr("", "profile", "Select declarative CompileFlags and LinkFlags profile", "release")
+	c.addChoice("", "runtime", "Select enabled Meh runtime capabilities", "auto", ["auto", "full", "minimal", "basic", "none"])
+	c.addChoice("", "shared-runtime", "Select the shared runtime mode", "external", ["embedded", "external"])
+	c.addChoice("", "runtime-link", "Select an embedded or external Meh runtime", "external", ["embedded", "external"])
+	c.addChoice("", "stdlib-link", "Select an embedded or external Meh standard library", "external", ["embedded", "external"])
+	c.addChoice("", "system-link", "Select native system-library linking", "dynamic", ["static", "dynamic"])
+}
+
+fn fillResolutionOptions(o:BuildOptions, opt:args.ArgParser)
+{
+	o.overrideDeclarations = opt.getBool("override")
+	o.sanitizers = opt.getStrList("sanitize")
+	o.optimisation = opt.getStr("O")
+	o.optExplicit = opt.wasSet("O")
+	o.debugInfo = opt.getBool("debug-info")
+	o.stripMode = opt.getStr("strip")
+	o.profileFunctions = opt.getBool("profile-functions")
+	o.profileSymbols = opt.getBool("profile-symbols")
+	o.profile = opt.getStr("profile")
+	o.target = opt.getStr("T")
+	o.cpu = opt.getStr("cpu")
+	o.cpuExplicit = opt.wasSet("cpu")
+	o.targetExplicit = opt.wasSet("T")
+	o.macosVersion = opt.getStr("macos-version")
+	o.macosVersionExplicit = opt.wasSet("macos-version")
+	o.sysroot = opt.getStr("sysroot")
+	o.sysrootExplicit = opt.wasSet("sysroot")
+	o.linker = opt.getStr("linker")
+	o.linkerExplicit = opt.wasSet("linker")
+	o.cc = opt.getStr("cc")
+	o.cxx = opt.getStr("cxx")
+	o.stdlib = opt.getStr("stdlib")
+	o.runtimeDir = opt.getStr("runtime-dir")
+	o.modulePath = opt.getStr("module-path")
+	o.modulePathExplicit = opt.wasSet("module-path")
+	o.runtimeMode = opt.getStr("runtime")
+	o.runtimeExplicit = opt.wasSet("runtime")
+	o.sharedRuntime = opt.getStr("shared-runtime")
+	o.sharedRuntimeExplicit = opt.wasSet("shared-runtime")
+	o.staticLink = opt.getBool("static")
+	o.staticNative = opt.getBool("static-native")
+	o.staticRuntime = opt.getBool("static-runtime")
+	o.staticStdlib = opt.getBool("static-stdlib")
+	o.staticExplicit = opt.wasSet("static")
+	o.freestanding = opt.getBool("freestanding") or opt.getBool("kernel")
+	o.freestandingExplicit = opt.wasSet("freestanding") or opt.wasSet("kernel")
+	o.entry = opt.getStr("entry")
+	o.entryExplicit = opt.wasSet("entry")
+	o.linkerScript = opt.getStr("linker-script")
+	o.linkerScriptExplicit = opt.wasSet("linker-script")
+	o.outputFormat = "elf"
+	if opt.wasSet("format")
+	{
+		o.outputFormat = opt.getStr("format")
+		o.formatExplicit = true
+	}
+	if opt.wasSet("image-format")
+	{
+		imageFormat = opt.getStr("image-format")
+		if o.formatExplicit and imageFormat != o.outputFormat
+		{
+			o.toolchainError = "--format and --image-format disagree"
+		}
+		o.outputFormat = imageFormat
+		o.formatExplicit = true
+	}
+	applyCliLinkPolicy(o, opt)
+}
+
+// fillBuild copies the parsed build-family flags into a BuildOptions.
+fn fillBuild(o:BuildOptions, opt:args.ArgParser)
+{
+	fillResolutionOptions(o, opt)
+	cacheLimit, cacheLimitError = opt.getInt("cache-record-limit")
+	if cacheLimitError != nil or cacheLimit < 1 or cacheLimit > buildCacheRecordMaxMiB
+	{
+		diagnosticMessage("error: --cache-record-limit must be an integer from 1 to " + buildCacheRecordMaxMiB.str() + " MiB")
+		diagnosticExit(1)
+	}
+	o.cacheRecordLimit = cacheLimit * buildCacheMiB
+	o.cacheCompilerEpoch = opt.getStr("cache-compiler-epoch")
+	o.packRelativeRelocs = opt.getBool("pack-relative-relocs")
+	o.emitAsm = opt.getBool("emit-asm")
+	o.output = opt.getStr("o")
+	o.force = opt.getBool("F")
+	o.asmDefines = opt.getStrList("define")
+	o.verbose = opt.getBool("v")
+	o.quiet = opt.getBool("q")
+	workerValue, workerErr = opt.getInt("workers")
+	o.fixedWorkers = workerValue
+	if workerErr != nil
+	{
+		o.toolchainError = "invalid --workers value; expected an integer from 1 to 256"
+		o.fixedWorkers = -1
+	}
+	else if opt.wasSet("workers") and (o.fixedWorkers < 1 or o.fixedWorkers > 256)
+	{
+		o.toolchainError = "invalid --workers value; expected an integer from 1 to 256"
+	}
+	if len(o.toolchainError) > 0
+	{
+		diagnosticMessage("error: " + o.toolchainError)
+		diagnosticExit(1)
+	}
+}
+
+// addHarnessFlags declares the test/bench-only flags. The old -run/-count/
+// -timeout short forms become --run/--count/--timeout because the args
+// short-option parser is single-character.
+fn addHarnessFlags(c:args.Command)
+{
+	c.addFlag("v", "verbose", "Show verbose output")
+	c.addFlag("q", "quiet", "Suppress non-essential output")
+	c.addStr("", "run", "Only run functions matching the filter", "")
+	c.addInt("", "count", "Run each function this many times", 1)
+	c.addInt("", "timeout", "Abort a run after this many seconds", 0)
+}
+
+fn fillHarness(o:BuildOptions, opt:args.ArgParser)
+{
+	o.verbose = opt.getBool("v")
+	o.quiet = opt.getBool("q")
+	o.runFilter = opt.getStr("run")
+	o.count = harnessInt(opt, "count")
+	if o.count < 1
+	{
+		diagnosticMessage("mehc: --count must be positive")
+		diagnosticExit(1)
+	}
+	seconds = harnessInt(opt, "timeout")
+	if seconds < 0 or seconds > 9223372036854775
+	{
+		diagnosticMessage("mehc: --timeout must be from 0 to 9223372036854775 seconds")
+		diagnosticExit(1)
+	}
+	o.timeoutMs = seconds * 1000
+}
+
+// harnessInt reads an int option, exiting on a non-integer value.
+fn harnessInt(opt:args.ArgParser, name:string) int64
+{
+	match opt.getInt(name)
+	{
+		OK(v): ret v
+		Err(e):
+		{
+			diagnosticMessage("mehc: " + e.str())
+			diagnosticExit(1)
+		}
+	}
+	ret 0
+}
+
+// buildCacheCli builds the nested cache command tree: the parent has a list
+// handler and children for the build-cache, module-cache and plugin-dir scopes,
+// each with their own clear subcommand.
+fn buildCacheCli() args.Command
+{
+	cache = new args.Command("cache", "Inspect or clear caches")
+	cache.addPos("dir", "Project directory (default: .)", false)
+	cache.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		dir = opt.getPosStr("dir")
+		if len(dir) == 0
+		{
+			dir = "."
+		}
+		rc = cmdCacheList(dir)
+		diagnosticExit(rc)
+		ret nil
+	})
+
+	clear = new args.Command("clear", "Clear project build entries and generated library caches")
+	clear.addPos("dir", "Project directory (default: .)", false)
+	clear.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		dir = opt.getPosStr("dir")
+		if len(dir) == 0
+		{
+			dir = "."
+		}
+		rc = cmdCacheClear(dir)
+		diagnosticExit(rc)
+		ret nil
+	})
+	cache.addCommand(clear)
+
+	modules = new args.Command("modules", "Inspect or clear the module cache")
+	modules.setHandler(fn (_:args.ArgParser, _:[]string) error
+	{
+		rc = cacheListDir(moduleCacheRoot(), "meh cache (modules)")
+		diagnosticExit(rc)
+		ret nil
+	})
+	modulesClear = new args.Command("clear", "Clear the module cache")
+	modulesClear.setHandler(fn (_:args.ArgParser, _:[]string) error
+	{
+		rc = cacheClearDir(moduleCacheRoot())
+		diagnosticExit(rc)
+		ret nil
+	})
+	modules.addCommand(modulesClear)
+	cache.addCommand(modules)
+
+	plugins = new args.Command("plugins", "Inspect or clear the plugin directory")
+	plugins.setHandler(fn (_:args.ArgParser, _:[]string) error
+	{
+		rc = cacheListDir(pluginRoot(), "meh plugins (root")
+		diagnosticExit(rc)
+		ret nil
+	})
+	pluginsClear = new args.Command("clear", "Clear the plugin directory")
+	pluginsClear.setHandler(fn (_:args.ArgParser, _:[]string) error
+	{
+		rc = clearInstalledPlugins()
+		diagnosticExit(rc)
+		ret nil
+	})
+	plugins.addCommand(pluginsClear)
+	cache.addCommand(plugins)
+
+	ret cache
+}
+
+// buildToolCli builds the nested tool command tree. Each subcommand carries its
+// own flags.
+fn buildToolCli() args.Command
+{
+	tool = new args.Command("tool", "Manage downloadable components (plugins)")
+
+	listCmd = new args.Command("list", "List known components")
+	listCmd.setHandler(fn (_:args.ArgParser, _:[]string) error
+	{
+		rc = cmdTool(["list"])
+		diagnosticExit(rc)
+		ret nil
+	})
+	tool.addCommand(listCmd)
+
+	install = new args.Command("install", "Download and install a component")
+	install.addStr("", "url", "Override the download URL", "")
+	install.addStr("", "sha256", "Expected SHA-256 of the archive", "")
+	install.addFlag("", "reinstall", "Download, verify and replace an installed component")
+	install.addPos("id", "Component id (omit to choose interactively)", false)
+	install.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		rc = installTool(opt.getPosStr("id"), opt.getStr("url"), opt.getStr("sha256"), opt.getBool("reinstall"))
+		diagnosticExit(rc)
+		ret nil
+	})
+	tool.addCommand(install)
+
+	remove = new args.Command("remove", "Remove an installed component")
+	remove.addPos("id", "Component id", true)
+	remove.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		rc = cmdTool(["remove", opt.getPosStr("id")])
+		diagnosticExit(rc)
+		ret nil
+	})
+	tool.addCommand(remove)
+
+	status = new args.Command("status", "Show the status of a component")
+	status.addFlag("", "path", "Print only the selected installed component path (requires an id)")
+	status.addPos("id", "Component id", false)
+	status.setHandler(fn (opt:args.ArgParser, _:[]string) error
+	{
+		pos = new([]string)
+		append(pos, "status")
+		id = opt.getPosStr("id")
+		if opt.getBool("path")
+		{
+			if id == ""
+			{
+				ret error("--path requires a component id")
+			}
+			path, _ = installedPlugin(id)
+			if path == ""
+			{
+				ret error("component '" + id + "' is not installed")
+			}
+			println(path)
+			ret nil
+		}
+		if len(id) > 0
+		{
+			append(pos, id)
+		}
+		rc = cmdTool(pos)
+		diagnosticExit(rc)
+		ret nil
+	})
+	tool.addCommand(status)
+
+	ret tool
+}

@@ -1,0 +1,73 @@
+@mod mehc
+@inc check
+@inc syntax
+
+// EditorTarget resolves the same host default and target aliases as check.
+fn EditorTarget(target:string) string, string
+{
+	if target == ""
+	{
+		target = hostTriple()
+	}
+	ret canonicalTriple(target)
+}
+
+// EditorSourceRoot resolves the source unit that owns an opened path.
+fn EditorSourceRoot(path:string) string
+{
+	root = groupedSourceRoot(path)
+	if root != ""
+	{
+		ret root
+	}
+	ret dirOf(path)
+}
+
+fn EditorAnalyzer(path:string, target:string, stdlib:string, buffers:map[string]string) check.Analyzer, string
+{
+	base = EditorSourceRoot(path)
+	library = findStdlib(stdlib)
+	a = new check.Analyzer(library, base, workspaceRoot(base), path)
+	if library == ""
+	{
+		ret a, "Could not locate the Meh standard library beside the toolchain or in the configured stdlib directory"
+	}
+	compatibility = stdlibCompatibilityError(stdlibVersionOf(library, stdlib != ""))
+	if compatibility != ""
+	{
+		ret a, compatibility
+	}
+	a.sourceInputs.editorBuffers = buffers
+	a.sourceInputs.editorView = true
+	a.setTarget(target)
+	if isFreestandingArm64Target(target) or target == "x86_64-none-elf"
+	{
+		a.setFreestanding(true)
+	}
+	if base == dirOf(path)
+	{
+		a.markProjectLoaded([path])
+	}
+	_ = a.CaptureScalarExpressionTypes()
+	root = moduleRootFor(base)
+	if root != ""
+	{
+		sources, message = cachedModuleSources(root, target)
+		if message != ""
+		{
+			ret a, message
+		}
+		a.setModuleSources(sources)
+	}
+	ret a, ""
+}
+
+fn EditorLint(a:check.Analyzer, items:[]syntax.Node, paths:[]string) []syntax.Diagnostic
+{
+	ret collectShapeLint(a, items, paths).findings
+}
+
+fn EditorFiles(paths:[]string, target:string) []string
+{
+	ret check.SelectSourceVariants(paths, target)
+}

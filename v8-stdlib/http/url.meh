@@ -1,0 +1,336 @@
+// URL is the parsed form of an absolute HTTP URL or an origin-form request
+// target. Path remains escaped; Query contains decoded query values.
+@mod http
+@inc net/url
+@inc strings
+
+// URL describes a standard-library data type.
+class URL
+{
+	scheme:string
+	host:string
+	port:int64
+	path:string
+	query:string
+	fragment:string
+	Query:QueryValues
+
+	fn init()
+	{
+		self.scheme = ""
+		self.host = ""
+		self.port = 0
+		self.path = "/"
+		self.query = ""
+		self.fragment = ""
+		self.Query = new QueryValues
+	}
+}
+
+// QueryPair is one decoded query key and value.
+class QueryPair
+{
+	key:string
+	value:string
+}
+
+// QueryValues preserves repeated decoded query values.
+class QueryValues
+{
+	pairs:[]QueryPair
+
+	fn init()
+	{
+		self.pairs = new([]QueryPair)
+	}
+
+	// Get returns the first value for key, or an empty string.
+	fn Get(key:string) string
+	{
+		for pair = self.pairs
+		{
+			if pair.key == key
+			{
+				ret pair.value
+			}
+		}
+		ret ""
+	}
+
+	// All returns every value for key in wire order.
+	fn All(key:string) []string
+	{
+		out = new([]string)
+		for pair = self.pairs
+		{
+			if pair.key == key
+			{
+				append(out, pair.value)
+			}
+		}
+		ret out
+	}
+
+	// Has reports whether key was present, including an empty value.
+	fn Has(key:string) bool
+	{
+		for pair = self.pairs
+		{
+			if pair.key == key
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+}
+
+fn httpSchemePrefix(text:string, prefix:string) bool
+{
+	if len(text) < len(prefix)
+	{
+		ret false
+	}
+	for i = int64(0); i < len(prefix); i += 1
+	{
+		b = int64(text[i])
+		if b >= 65 and b <= 90
+		{
+			b += 32
+		}
+		if b != int64(prefix[i])
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn httpQueryFromURL(src:url.QueryValues) QueryValues
+{
+	values = new QueryValues
+	if src == nil
+	{
+		ret values
+	}
+	for p = src.pairs
+	{
+		pair = new QueryPair
+		pair.key = p.key
+		pair.value = p.value
+		append(values.pairs, pair)
+	}
+	ret values
+}
+
+fn httpErrorFromURL(e:error) error
+{
+	msg = e.str()
+	if strings.HasPrefix(msg, "url: ")
+	{
+		ret error("http: " + strings.Substring(msg, 5, len(msg) - 5))
+	}
+	ret error("http: " + msg)
+}
+
+fn httpDecode(text:string, plusSpace:bool) string, error
+{
+	if plusSpace
+	{
+		value, e = url.QueryUnescape(text)
+		if e != nil
+		{
+			ret "", httpErrorFromURL(e)
+		}
+		ret value, nil
+	}
+	value, e = url.PathUnescape(text)
+	if e != nil
+	{
+		ret "", httpErrorFromURL(e)
+	}
+	ret value, nil
+}
+
+// ParseQuery decodes a query string and preserves repeated keys.
+fn ParseQuery(text:string) QueryValues, error
+{
+	q, e = url.ParseQuery(text)
+	if e != nil
+	{
+		ret nil, httpErrorFromURL(e)
+	}
+	ret httpQueryFromURL(q), nil
+}
+
+// ParseURL parses an absolute HTTP URL or origin-form request target.
+// Raw ASCII controls, spaces and DEL are rejected; percent escapes remain intact.
+// Bracketed hosts require IPv6; userinfo is unsupported. Explicit ports contain
+// decimal digits and must be in 1..65535. Percent escapes require two hex digits.
+// The supported http and https scheme names are ASCII case-insensitive.
+fn ParseURL(text:string) URL, error
+{
+	if len(text) == 0
+	{
+		ret nil, error("http: unsupported URL '" + text + "'")
+	}
+	absolute = httpSchemePrefix(text, "http://") or httpSchemePrefix(text, "https://")
+	if !absolute and text[0] != 47
+	{
+		ret nil, error("http: unsupported URL '" + text + "'")
+	}
+	if !absolute and strings.Contains(text, "#")
+	{
+		ret nil, error("http: fragment is not valid in a request target")
+	}
+	// Reject origin-form targets that look like scheme-relative authority ("//host").
+	if !absolute and strings.HasPrefix(text, "//")
+	{
+		// In HTTP origin-form, "//foo" is a path starting with "//", not an authority.
+		parsed, pe = url.Parse("http://placeholder" + text)
+		if pe != nil
+		{
+			ret nil, httpErrorFromURL(pe)
+		}
+		u = new URL
+		u.path = parsed.path
+		u.query = parsed.query
+		u.Query = httpQueryFromURL(parsed.Query)
+		ret u, nil
+	}
+	parsed, pe = url.Parse(text)
+	if pe != nil
+	{
+		ret nil, httpErrorFromURL(pe)
+	}
+	u = new URL
+	if absolute
+	{
+		if parsed.hasUserinfo or parsed.userinfo != ""
+		{
+			ret nil, error("http: invalid or unsupported host in URL '" + text + "'")
+		}
+		if parsed.host == ""
+		{
+			ret nil, error("http: no host in URL '" + text + "'")
+		}
+		u.scheme = parsed.scheme
+		u.host = parsed.host
+		if parsed.port > 0
+		{
+			u.port = parsed.port
+		}
+		else if u.scheme == "https"
+		{
+			u.port = 443
+		}
+		else
+		{
+			u.port = 80
+		}
+		u.fragment = parsed.fragment
+	}
+	if parsed.path == ""
+	{
+		u.path = "/"
+	}
+	else
+	{
+		u.path = parsed.path
+	}
+	if u.path != "*" and u.path[0] != 47
+	{
+		ret nil, error("http: request path must start with '/'")
+	}
+	u.query = parsed.query
+	u.Query = httpQueryFromURL(parsed.Query)
+	ret u, nil
+}
+
+// parseURL splits a URL into scheme, host, port (defaulted) and path.
+fn parseURL(raw:string) string, string, int64, string, error
+{
+	u, e = ParseURL(raw)
+	if e != nil
+	{
+		ret "", "", 0, "", e
+	}
+	path = u.path
+	if u.query != ""
+	{
+		path = path + "?" + u.query
+	}
+	ret u.scheme, u.host, u.port, path, nil
+}
+
+// resolveURL resolves a Location header against the request's components.
+fn resolveURL(scheme:string, host:string, port:int64, path:string, loc:string) string, error
+{
+	if httpSchemePrefix(loc, "http://") or httpSchemePrefix(loc, "https://")
+	{
+		ret loc, nil
+	}
+	if strings.HasPrefix(loc, "//")
+	{
+		ret scheme + ":" + loc, nil
+	}
+	base = formatURL(scheme, host, port)
+	if strings.HasPrefix(loc, "/")
+	{
+		ret base + loc, nil
+	}
+	pathOnly = path
+	queryAt = strings.IndexOf(pathOnly, "?")
+	if queryAt >= 0
+	{
+		pathOnly = str(strbytes(pathOnly), 0, queryAt)
+	}
+	if strings.HasPrefix(loc, "?")
+	{
+		if pathOnly == ""
+		{
+			pathOnly = "/"
+		}
+		ret base + pathOnly + loc, nil
+	}
+	ret base + httpDirOf(pathOnly) + loc, nil
+}
+
+fn httpURLAuthority(scheme:string, host:string, port:int64) string
+{
+	hostText = host
+	if strings.Contains(host, ":") and !strings.HasPrefix(host, "[")
+	{
+		hostText = "[" + host + "]"
+	}
+	if (scheme == "https" and port != 443) or (scheme == "http" and port != 80)
+	{
+		hostText = hostText + ":" + port.str()
+	}
+	ret hostText
+}
+
+fn formatURL(scheme:string, host:string, port:int64) string
+{
+	ret scheme + "://" + httpURLAuthority(scheme, host, port)
+}
+
+// dirOf returns the directory portion of a path, including the trailing slash.
+fn httpDirOf(path:string) string
+{
+	bs = strbytes(path)
+	last = int64(-1)
+	for i = len(bs) - 1; i >= 0; i -= 1
+	{
+		if bs[i] == 47
+		{
+			last = i
+			break
+		}
+	}
+	if last <= 0
+	{
+		ret "/"
+	}
+	ret str(bs, 0, last + 1)
+}

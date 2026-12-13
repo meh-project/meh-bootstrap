@@ -1,0 +1,98 @@
+@mod utf8
+@inc utf8/wire
+
+// DecodeRune decodes the rune at offset and rejects malformed UTF-8.
+fn DecodeRune(data:[]byte, offset:int64) int64, int64, error
+{
+	if offset < 0 or offset >= len(data)
+	{
+		ret 0, 0, error("utf8: offset out of range")
+	}
+	address = rawLoadPtr(rawAddr(data), 24) + uint64(offset)
+	value, width = utf8wire.DecodeRune(address, len(data) - offset)
+	if width == 0
+	{
+		ret 0, 0, error("utf8: invalid encoding")
+	}
+	ret value, width, nil
+}
+
+// EncodeRune returns the canonical UTF-8 encoding of r.
+fn EncodeRune(r:rune) []byte, error
+{
+	value = int(r)
+	if value < 0 or value > 0x10FFFF or (value >= 0xD800 and value <= 0xDFFF)
+	{
+		ret bytes(0), error("utf8: invalid rune")
+	}
+	width:int64 = 1
+	if value >= 0x80
+	{
+		width = 2
+	}
+	if value >= 0x800
+	{
+		width = 3
+	}
+	if value >= 0x10000
+	{
+		width = 4
+	}
+	out = bytes(width)
+	items = rawLoadPtr(rawAddr(out), 24)
+	if width == 1
+	{
+		rawStore8(items, 0, value)
+	}
+	else if width == 2
+	{
+		rawStore8(items, 0, 0xC0 | (value >> 6))
+		rawStore8(items, 1, 0x80 | (value & 0x3F))
+	}
+	else if width == 3
+	{
+		rawStore8(items, 0, 0xE0 | (value >> 12))
+		rawStore8(items, 1, 0x80 | ((value >> 6) & 0x3F))
+		rawStore8(items, 2, 0x80 | (value & 0x3F))
+	}
+	else
+	{
+		rawStore8(items, 0, 0xF0 | (value >> 18))
+		rawStore8(items, 1, 0x80 | ((value >> 12) & 0x3F))
+		rawStore8(items, 2, 0x80 | ((value >> 6) & 0x3F))
+		rawStore8(items, 3, 0x80 | (value & 0x3F))
+	}
+	ret out, nil
+}
+
+// Valid reports whether data contains only canonical UTF-8.
+fn Valid(data:[]byte) bool
+{
+	for pos = 0; pos < len(data); pos += 1
+	{
+		_, width, e = DecodeRune(data, pos)
+		if e != nil
+		{
+			ret false
+		}
+		pos = pos + width - 1
+	}
+	ret true
+}
+
+// RuneCount counts validated UTF-8 code points in data, or returns -1.
+fn RuneCount(data:[]byte) int64
+{
+	count:int64 = 0
+	for pos = 0; pos < len(data); pos += 1
+	{
+		_, width, e = DecodeRune(data, pos)
+		if e != nil
+		{
+			ret -1
+		}
+		pos = pos + width - 1
+		count += 1
+	}
+	ret count
+}

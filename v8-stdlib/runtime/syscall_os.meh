@@ -1,0 +1,108 @@
+@mod runtime
+
+// syscallError converts the raw Linux/Darwin convention (-errno) into the
+// public Meh error value. The number is retained in the message until the
+// errno-name table is moved into the platform layer.
+fn syscallError(result:int64) error
+{
+	if result >= 0
+	{
+		ret nil
+	}
+	ret error("errno " + (-result).str())
+}
+
+// Kernel descriptors, process identifiers and scalar controls are signed ints.
+// Reject narrowing aliases while retaining native negative process selectors.
+fn syscallNativeInt(value:int64) bool
+{
+	ret value >= -2147483648 and value <= 2147483647
+}
+
+// C pointers are fields in the managed Meh headers. These offsets are part of
+// the runtime ABI: meh.str.data is 8 and meh.list.items is 24.
+fn syscallStringData(value:string) uint64
+{
+	addr = rawAddr(value)
+	if addr == uint(0)
+	{
+		ret 0
+	}
+	ret rawLoadPtr(addr, 8)
+}
+
+fn syscallListData(value:[]byte) uint64
+{
+	addr = rawAddr(value)
+	if addr == uint(0)
+	{
+		ret 0
+	}
+	ret rawLoadPtr(addr, 24)
+}
+
+fn syscallListLength(value:[]byte) int64
+{
+	addr = rawAddr(value)
+	if addr == uint(0)
+	{
+		ret 0
+	}
+	ret rawLoad64(addr, 8)
+}
+
+// Filesystem paths are native C strings; suffixes after NUL must never alias
+// another path. Keep this separate from binary string writes.
+fn syscallPathValid(path:string) bool
+{
+	if rawAddr(path) == uint(0)
+	{
+		ret false
+	}
+	for i = 0; i < len(path); i += 1
+	{
+		if path[i] == 0
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn runtimeWriteLiteral(fd:int64, address:uint64, count:int64)
+{
+	for count > 0
+	{
+		written = runtimeWriteRaw(fd, address, count)
+		if written == -4
+		{
+			continue
+		} // EINTR on supported native targets.
+		if written <= 0
+		{
+			// Literal storage and raw output keep failure reporting independent
+			// of allocation, formatting and the failed destination.
+			message = "runtime: print write failed\n"
+			data = syscallStringData(message)
+			remaining = len(message)
+			for remaining > 0
+			{
+				n = runtimeWriteRaw(2, data, remaining)
+				if n == -4
+				{
+					continue
+				}
+				if n <= 0
+				{
+					break
+				}
+				data += uint(n)
+				remaining -= n
+			}
+			runtimeExit(1)
+			ret
+		}
+		address += uint(written)
+		count -= written
+	}
+}

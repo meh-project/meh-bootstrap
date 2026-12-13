@@ -1,0 +1,211 @@
+@mod ansi
+
+// Canonical SGR escape sequences. These values contain raw ANSI bytes and do
+// not inspect the terminal or NO_COLOR; print and println own that policy.
+const Reset:string = "\e[0m"
+// Black selects the normal black foreground.
+const Black:string = "\e[30m"
+// Red selects the normal red foreground.
+const Red:string = "\e[31m"
+// Green selects the normal green foreground.
+const Green:string = "\e[32m"
+// Yellow selects the normal yellow foreground.
+const Yellow:string = "\e[33m"
+// Blue selects the normal blue foreground.
+const Blue:string = "\e[34m"
+// Magenta selects the normal magenta foreground.
+const Magenta:string = "\e[35m"
+// Cyan selects the normal cyan foreground.
+const Cyan:string = "\e[36m"
+// White selects the normal white foreground.
+const White:string = "\e[37m"
+// Grey selects the bright-black foreground.
+const Grey:string = "\e[90m"
+// BrightBlack selects the bright black foreground.
+const BrightBlack:string = "\e[90m"
+// BrightRed selects the bright red foreground.
+const BrightRed:string = "\e[91m"
+// BrightGreen selects the bright green foreground.
+const BrightGreen:string = "\e[92m"
+// BrightYellow selects the bright yellow foreground.
+const BrightYellow:string = "\e[93m"
+// BrightBlue selects the bright blue foreground.
+const BrightBlue:string = "\e[94m"
+// BrightMagenta selects the bright magenta foreground.
+const BrightMagenta:string = "\e[95m"
+// BrightCyan selects the bright cyan foreground.
+const BrightCyan:string = "\e[96m"
+// BrightWhite selects the bright white foreground.
+const BrightWhite:string = "\e[97m"
+// BackgroundBlack selects the black background.
+const BackgroundBlack:string = "\e[40m"
+// BackgroundRed selects the red background.
+const BackgroundRed:string = "\e[41m"
+// BackgroundGreen selects the green background.
+const BackgroundGreen:string = "\e[42m"
+// BackgroundYellow selects the yellow background.
+const BackgroundYellow:string = "\e[43m"
+// BackgroundBlue selects the blue background.
+const BackgroundBlue:string = "\e[44m"
+// BackgroundMagenta selects the magenta background.
+const BackgroundMagenta:string = "\e[45m"
+// BackgroundCyan selects the cyan background.
+const BackgroundCyan:string = "\e[46m"
+// BackgroundWhite selects the white background.
+const BackgroundWhite:string = "\e[47m"
+// BackgroundGrey selects the bright-black background.
+const BackgroundGrey:string = "\e[100m"
+// BackgroundBrightBlack selects the bright black background.
+const BackgroundBrightBlack:string = "\e[100m"
+// BackgroundBrightRed selects the bright red background.
+const BackgroundBrightRed:string = "\e[101m"
+// BackgroundBrightGreen selects the bright green background.
+const BackgroundBrightGreen:string = "\e[102m"
+// BackgroundBrightYellow selects the bright yellow background.
+const BackgroundBrightYellow:string = "\e[103m"
+// BackgroundBrightBlue selects the bright blue background.
+const BackgroundBrightBlue:string = "\e[104m"
+// BackgroundBrightMagenta selects the bright magenta background.
+const BackgroundBrightMagenta:string = "\e[105m"
+// BackgroundBrightCyan selects the bright cyan background.
+const BackgroundBrightCyan:string = "\e[106m"
+// BackgroundBrightWhite selects the bright white background.
+const BackgroundBrightWhite:string = "\e[107m"
+// Bold enables bold text.
+const Bold:string = "\e[1m"
+// Dim enables dim text.
+const Dim:string = "\e[2m"
+// Italic enables italic text.
+const Italic:string = "\e[3m"
+// Underline enables underlined text.
+const Underline:string = "\e[4m"
+// Blink enables slow blinking text.
+const Blink:string = "\e[5m"
+// FastBlink enables fast blinking text.
+const FastBlink:string = "\e[6m"
+// Inverse exchanges foreground and background colours.
+const Inverse:string = "\e[7m"
+// Hidden conceals text.
+const Hidden:string = "\e[8m"
+// Strike enables strikethrough text.
+const Strike:string = "\e[9m"
+// ResetBoldDim disables bold and dim intensity.
+const ResetBoldDim:string = "\e[22m"
+// ResetItalic disables italic text.
+const ResetItalic:string = "\e[23m"
+// ResetUnderline disables underlining.
+const ResetUnderline:string = "\e[24m"
+// ResetBlink disables blinking.
+const ResetBlink:string = "\e[25m"
+// ResetInverse disables inverse video.
+const ResetInverse:string = "\e[27m"
+// ResetHidden disables concealed text.
+const ResetHidden:string = "\e[28m"
+// ResetStrike disables strikethrough.
+const ResetStrike:string = "\e[29m"
+// ResetForeground restores the default foreground colour.
+const ResetForeground:string = "\e[39m"
+// ResetBackground restores the default background colour.
+const ResetBackground:string = "\e[49m"
+// Danger selects bold red text.
+const Danger:string = "\e[31m\e[1m"
+// Warning selects bold yellow text.
+const Warning:string = "\e[33m\e[1m"
+// Info selects blue text.
+const Info:string = "\e[34m"
+// Success selects green text.
+const Success:string = "\e[32m"
+// Muted selects dim text.
+const Muted:string = "\e[2m"
+
+// Token returns an SGR sequence by formatter-token name. Compatibility
+// spellings are accepted so existing format strings keep their byte output.
+fn Token(name:string) string, error
+{
+	match name
+	{
+		case "@", "reset": ret Reset, nil
+		case "black": ret Black, nil
+		case "red": ret Red, nil
+		case "green": ret Green, nil
+		case "yellow": ret Yellow, nil
+		case "blue": ret Blue, nil
+		case "magenta": ret Magenta, nil
+		case "cyan": ret Cyan, nil
+		case "white": ret White, nil
+		case "grey", "gray": ret Grey, nil
+		case "brightgrey", "brightgray", "brightblack": ret BrightBlack, nil
+		case "brightred": ret BrightRed, nil
+		case "brightgreen": ret BrightGreen, nil
+		case "brightyellow": ret BrightYellow, nil
+		case "brightblue": ret BrightBlue, nil
+		case "brightmagenta": ret BrightMagenta, nil
+		case "brightcyan": ret BrightCyan, nil
+		case "brightwhite": ret BrightWhite, nil
+		case "bgblack": ret BackgroundBlack, nil
+		case "bgred": ret BackgroundRed, nil
+		case "bggreen": ret BackgroundGreen, nil
+		case "bgyellow": ret BackgroundYellow, nil
+		case "bgblue": ret BackgroundBlue, nil
+		case "bgmagenta": ret BackgroundMagenta, nil
+		case "bgcyan": ret BackgroundCyan, nil
+		case "bgwhite": ret BackgroundWhite, nil
+		case "bggrey", "bggray", "bgbrightblack", "bgbrightgrey", "bgbrightgray": ret BackgroundGrey, nil
+		case "bgbrightred": ret BackgroundBrightRed, nil
+		case "bgbrightgreen": ret BackgroundBrightGreen, nil
+		case "bgbrightyellow": ret BackgroundBrightYellow, nil
+		case "bgbrightblue": ret BackgroundBrightBlue, nil
+		case "bgbrightmagenta": ret BackgroundBrightMagenta, nil
+		case "bgbrightcyan": ret BackgroundBrightCyan, nil
+		case "bgbrightwhite": ret BackgroundBrightWhite, nil
+		case "bold": ret Bold, nil
+		case "dim": ret Dim, nil
+		case "italic": ret Italic, nil
+		case "underline", "under": ret Underline, nil
+		case "blink": ret Blink, nil
+		case "fast": ret FastBlink, nil
+		case "inverse", "invert": ret Inverse, nil
+		case "hidden", "conceal", "concealed": ret Hidden, nil
+		case "strike", "strikethrough": ret Strike, nil
+		case "danger": ret Danger, nil
+		case "warning": ret Warning, nil
+		case "info": ret Info, nil
+		case "success": ret Success, nil
+		case "muted": ret Muted, nil
+		default: ret "", error("ansi: unknown token " + name)
+	}
+}
+
+// Foreground returns the 256-colour foreground SGR sequence for index.
+fn Foreground(index:int64) string, error
+{
+	if index < 0 or index > 255 { ret "", error("ansi: foreground index must be 0..255") }
+	ret "\e[38;5;" + index.str() + "m", nil
+}
+
+// Background returns the 256-colour background SGR sequence for index.
+fn Background(index:int64) string, error
+{
+	if index < 0 or index > 255 { ret "", error("ansi: background index must be 0..255") }
+	ret "\e[48;5;" + index.str() + "m", nil
+}
+
+// ForegroundRGB returns a 24-bit foreground colour sequence.
+fn ForegroundRGB(red:int64, green:int64, blue:int64) string, error
+{
+	if red < 0 or red > 255 or green < 0 or green > 255 or blue < 0 or blue > 255
+	{
+		ret "", error("ansi: RGB components must be 0..255")
+	}
+	ret "\e[38;2;" + red.str() + ";" + green.str() + ";" + blue.str() + "m", nil
+}
+
+// BackgroundRGB returns a 24-bit background colour sequence.
+fn BackgroundRGB(red:int64, green:int64, blue:int64) string, error
+{
+	if red < 0 or red > 255 or green < 0 or green > 255 or blue < 0 or blue > 255
+	{
+		ret "", error("ansi: RGB components must be 0..255")
+	}
+	ret "\e[48;2;" + red.str() + ";" + green.str() + ";" + blue.str() + "m", nil
+}

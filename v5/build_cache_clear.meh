@@ -1,0 +1,61 @@
+@mod mehc
+@inc os
+
+fn cacheClearDir(cacheDir:string) int64
+{
+	info, e = os.Lstat(cacheDir); present = e == nil
+	status = cacheClearContents(cacheDir)
+	if status == 0 { if present { eprintln("cleared") } else { eprintln("nothing cached") } }
+	ret status
+}
+
+// cacheClearContents empties a cache root, including temporary directories left by
+// native and controller builds.
+fn cacheClearContents(cacheDir:string) int64
+{
+	info, statError = os.Lstat(cacheDir)
+	if statError == nil and info.IsSymlink()
+	{
+		err = os.Remove(cacheDir)
+		if err != nil { diagnosticMessage("error: could not clear " + cacheDir + ": " + err.str()); ret 1 }; ret 0
+	}
+	if !os.Isdir(cacheDir)
+	{
+		ret 0
+	}
+	entries, e = os.Readdir(cacheDir)
+	if e != nil
+	{
+		diagnosticMessage("error: " + e.str())
+		ret 1
+	}
+	for i = 0; i < len(entries); i += 1
+	{
+		full = cacheDir + "/" + entries[i]
+		if os.Isdir(full)
+		{
+			out, runErr = os.Run(["rm", "-rf", full])
+			if runErr != nil
+			{
+				diagnosticMessage("error: " + "could not clear " + full + ": " + runErr.str())
+				ret 1
+			}
+			if len(out) < 3 or atoi(out[2]) != 0
+			{
+				diagnosticMessage("error: " + "could not clear " + full)
+				ret 1
+			}
+		}
+		else
+		{
+			e = os.Remove(full)
+			if e != nil
+			{
+				diagnosticMessage("error: " + "could not clear " + full + ": " + e.str())
+				ret 1
+			}
+		}
+	}
+	ret 0
+}
+

@@ -1,0 +1,160 @@
+@mod mehc
+@inc check
+@inc syntax
+@inc os
+
+fn analyseCapturedBuild(items:[]syntax.Node, primary:string, specPath:string, o:BuildOptions, loaded:[]string, sourceInputs:check.SourceInputs, stdlib:string) check.Analyzer, Project
+{
+	isProject = len(specPath) > 0
+	project = new Project
+	moduleSources = new(map[string]string)
+	if isProject
+	{
+		project, perr = sourceProject(specPath)
+		if len(perr) > 0
+		{
+			diagnosticMessage("error: " + perr)
+			ret nil, nil
+		}
+		if o.lockedModules
+		{
+			if len(project.requires) > 0 and !os.Exists(specPath + "/meh.mod")
+			{
+				diagnosticMessage("error: locked requirements need a meh.mod manifest")
+				ret nil, nil
+			}
+			moduleSources = o.verifiedSources
+		}
+		else if os.Exists(specPath + "/meh.mod")
+		{
+			moduleSources, moduleError = resolveBuildModuleGraph(specPath, items, selectedTarget(o))
+			if len(moduleError) > 0
+			{
+				diagnosticMessage("error: " + moduleError)
+				ret nil, nil
+			}
+		}
+		else
+		{
+			moduleSources, moduleErrors = resolveModules(project)
+			for i = 0; i < len(moduleErrors); i += 1
+			{
+				diagnosticMessage("error: " + moduleErrors[i])
+			}
+			if len(moduleErrors) > 0
+			{
+				ret nil, nil
+			}
+		}
+	}
+	else if o.lockedModules
+	{
+		moduleSources = o.verifiedSources
+	}
+	else if o.sourceDirectory and sourceInputs.sourceProbe("e", dirOf(primary) + "/meh.mod")
+	{
+		sourceInputs.discoveryComplete = false
+		moduleSources, moduleError = resolveBuildModuleGraph(dirOf(primary), items, selectedTarget(o))
+		if len(moduleError) > 0
+		{
+			diagnosticMessage("error: " + moduleError)
+			ret nil, nil
+		}
+	}
+	baseDir = primary
+	if !isProject
+	{
+		baseDir = dirOf(primary)
+	}
+	a = new check.Analyzer(stdlib, baseDir, workspaceRoot(baseDir), primary)
+	a.runtimeDir = findRuntime(o.runtimeDir, stdlib)
+	// The general ARM64 lowerer also uses analysed binding identities for
+	// affine buffers that remain owned across a suspension.
+	arm64 = isDarwinArm64Backend(o) or isARM64ELFBackend(o)
+	if arm64 or isAMD64NativeBackend(o)
+	{
+		a.CaptureScalarExpressionTypes()
+	}
+	// Hosted ARM64 ELF and non-debug Darwin use the general producer. It
+	// needs call classifications and affine buffer identities, but resolves
+	// expression types directly when lowering.
+	if (isDarwinArm64Backend(o) and !o.debugInfo) or (isARM64ELFBackend(o) and arm64ELFHosted(o))
+	{
+		a.scalarExpressionTypes.compact = true
+		if nativeLoopUnrollMode(o) != "" or (o.optimisation == "size" and !o.profileSymbols and !o.debugInfo and len(o.sanitizers) == 0)
+		{
+			a.scalarExpressionTypes.unrollBindings = true
+		}
+	}
+	a.sourceInputs = sourceInputs
+	if o.coverage != nil
+	{
+		a.collectCoverage = true
+		a.coverageSites = o.coverage.suite
+	}
+	a.profileFunctions = o.profileFunctions and !generatedMehProvider(o)
+	a.setTarget(selectedTarget(o))
+	a.setFreestanding(o.freestanding)
+	a.runtimeOmitPrelude = (isARM64ELFBackend(o) and !o.freestanding) or (amd64WindowsTarget(selectedTarget(o)) and o.runtimeMode == "none")
+	a.setRuntimeMinimal(o.runtimeMode == "minimal")
+	a.setRuntimeBasic(o.runtimeMode == "basic")
+	a.setTestMode(o.testMode)
+	a.setModuleSources(moduleSources)
+	blocks = collectBuildBlocks(items)
+	if len(blocks) > 0
+	{
+		sourceInputs.discoveryComplete = false
+	}
+	if o.freestanding and len(blocks) > 0
+	{
+		diagnosticMessage("error: @build blocks are not available in freestanding mode")
+		ret nil, nil
+	}
+	buildValues, blockError = runBuildBlocks(blocks, primary, o)
+	if len(blockError) > 0
+	{
+		diagnosticMessage("error: " + blockError)
+		ret nil, nil
+	}
+	a.setBuildValues(buildValues)
+	if isProject or o.sourceDirectory or len(loaded) > 0 or o.declaredNativeSources != nil
+	{
+		a.skipSiblings = true
+	}
+	if len(loaded) > 0
+	{
+		a.markProjectLoaded(loaded)
+	}
+	else if o.sourceDirectory
+	{
+		// Plain directories are parsed as one unit before analysis.  Mark every
+		// source path as loaded so an @inc of a sibling does not register it
+		// again.
+		files = new([]string)
+		for i = 0; i < len(items); i += 1
+		{
+			if len(items[i].source) > 0
+			{
+				append(files, items[i].source)
+			}
+		}
+		a.markProjectLoaded(files)
+	}
+	if isProject
+	{
+		files, ferr = projectFiles(baseDir, selectedTarget(o))
+		if len(ferr) > 0
+		{
+			diagnosticMessage("error: " + ferr)
+			ret nil, nil
+		}
+		a.markProjectLoaded(files)
+	}
+	aok = runNativeSemanticAnalysis(a, items, o)
+	if !aok
+	{
+		diagnosticAnalysisFailure(a)
+		ret nil, nil
+	}
+	ret a, project
+}

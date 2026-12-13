@@ -1,0 +1,38 @@
+@mod mehc
+@inc toolchain
+
+fn installedPlugin(id:string) string, string
+{
+	ret toolchain.Installed(id)
+}
+
+fn installedPluginVersion(id:string) string
+{
+	ret toolchain.InstalledVersion(id)
+}
+
+fn removeInstalledPlugin(id:string) int64
+{
+	removed, e = toolchain.Remove(id)
+	if e != nil
+	{
+		ret toolInstallError(e)
+	}
+	if !removed
+	{
+		println("plugin '{}' is not installed", id)
+		ret 0
+	}
+	println("removed {}", id)
+	ret 0
+}
+
+fn clearInstalledPlugins() int64
+{
+	e = toolchain.Clear()
+	if e != nil
+	{
+		ret toolInstallError(e)
+	}
+	ret 0
+}

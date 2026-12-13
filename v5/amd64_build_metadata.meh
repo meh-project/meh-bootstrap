@@ -1,0 +1,39 @@
+@mod mehc
+@inc compiler
+@inc syntax
+@inc os
+
+fn amd64BuildMetadataCall(n:syntax.Node, types:compiler.ScalarExpressionTypes) bool
+{
+	if n.kind!=syntax.N.MemberCall or len(n.parts)!=1 { ret false }
+	receiver=n.parts[0]
+	ret receiver.kind==syntax.N.Name and receiver.text=="build" and types.Binding(receiver)==nil and
+		receiver.boundGlobal=="" and receiver.boundConstant=="" and types.CallTarget(n)=="" and types.Callable(n)==nil
+}
+
+extend class AMD64LeafCode
+{
+	fn buildMetadata(n:syntax.Node) bool
+	{
+		if !amd64BuildMetadataCall(n,self.types) { ret false }
+		if len(n.extra)!=0 { self.fail(n,"native build metadata accepts no arguments"); ret true }
+		value=""
+		if n.text=="OS" { value=compiler.BuildTargetOS(self.module.buildMetadataTarget) }
+		else if n.text=="Arch" { value=compiler.BuildTargetArch(self.module.buildMetadataTarget) }
+		else if n.text=="Time" { value=Format("%Y-%m-%d %H:%M:%S",now()) }
+		else if n.text=="Version"
+		{
+			// Query only when used: ordinary scalar emission must not discover Git.
+			if self.module.sourceVersion=="" { self.module.sourceVersion=compiler.SourceVersion(os.Dir(self.module.analyser.primaryPath)) }
+			value=self.module.sourceVersion
+		}
+		else
+		{
+			// Presence matters: an evaluated build key may have an empty value.
+			present:bool
+			value,present=self.module.analyser.buildValues[n.text]
+			if !present { self.fail(n,"unknown native build metadata value"); ret true }
+		}
+		self.stringLiteral(value); ret true
+	}
+}

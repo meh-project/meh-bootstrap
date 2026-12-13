@@ -1,0 +1,49 @@
+@mod runtime
+
+// coroLockAcquire and coroLockRelease protect short Meh-owned metadata
+// sections. The holder must never park, allocate a coroutine stack or call a
+// scheduler operation while the lock is held.
+fn coroLockAcquire(lock:uint64)
+{
+	failures:int64 = 0
+	for
+	{
+		if rawAtomicLoad32(lock) != 0
+		{
+			failures += 1
+			if (failures & 127) == 0 and build.OS() != "wasi" and build.OS() != "none" and build.OS() != "ennui"
+			{
+				_ = sched_yield()
+			}
+			else
+			{
+				rawCpuRelax()
+			}
+			continue
+		}
+		result = rawAtomicCAS32(lock, 0, 1)
+		if result == 0
+		{
+			if runtimeDiagnosticsEnabled and schedStatsEnabled
+			{
+				schedStatsAdd(SchedStatsLockCASFailure, failures)
+				schedStatsAdd(SchedStatsLockAcquire, 1)
+			}
+			ret
+		}
+		failures += 1
+		if (failures & 127) == 0 and build.OS() != "wasi" and build.OS() != "none" and build.OS() != "ennui"
+		{
+			_ = sched_yield()
+		}
+		else
+		{
+			rawCpuRelax()
+		}
+	}
+}
+
+fn coroLockRelease(lock:uint64)
+{
+	rawAtomicStore32(lock, 0)
+}
